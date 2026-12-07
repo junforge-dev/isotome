@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "affine_pixel_center_case": {
+    "origin_lps_mm": [10.0, 20.0, 30.0],
+    "row_direction_lps": [0.0, 1.0, 0.0],
+    "col_direction_lps": [1.0, 0.0, 0.0],
+    "normal_direction_lps": [0.0, 0.0, 1.0],
+    "row_spacing_mm": 0.9,
+    "col_spacing_mm": 0.4,
+    "pixel_col": 3,
+    "pixel_row": 2,
+    "expected_lps_mm": [11.2, 21.8, 30.0],
+    "tolerance_mm": 1e-9
+  },
+  "ramp_fwhm_gaussian_phantom": {
+    "sample_count": 41,
+    "rows": 9,
+    "sigma_px": 3.0,
+    "row_spacing_mm": 0.9,
+    "column_spacing_mm": 0.4,
+    "theoretical_fwhm_mm": 2.8257845977721107,
+    "half_height_expected_mm": 2.8361087813712035,
+    "half_height_tolerance_mm": 1e-4,
+    "gaussian_fit_tolerance_mm": 1e-3,
+    "swapped_spacing_half_height_expected_mm": 6.381244758085208,
+    "swapped_spacing_tolerance_mm": 1e-3
+  },
+  "duplicate_sop_identity_case": {
+    "series_instance_uid": "2.25.999",
+    "sop_instance_uid": "2.25.100",
+    "instances": [
+      {
+        "media_storage_sop_instance_uid": "2.25.101",
+        "instance_number": 1,
+        "slice_location_z_mm": 3.0,
+        "pixel_value": 100
+      },
+      {
+        "media_storage_sop_instance_uid": "2.25.102",
+        "instance_number": 2,
+        "slice_location_z_mm": 6.0,
+        "pixel_value": 200
+      }
+    ]
+  },
+  "nrrd_server_default_limits": {
+    "max_voxels": 256000000,
+    "max_uncompressed_bytes": 1073741824,
+    "max_header_bytes": 1048576
+  }
+}

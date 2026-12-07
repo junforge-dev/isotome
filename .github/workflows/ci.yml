@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Python and workspace dependencies
+        run: |
+          uv python install 3.13
+          uv sync --locked
+      - name: Run standalone workspace tests
+        run: uv run pytest
+      - name: Build wheels and verify isolated wheel install
+        run: |
+          uv build --wheel --package radforge-core --out-dir dist-check
+          uv build --wheel --package radforge-pacs --out-dir dist-check
+          uv build --wheel --package radforge-ai --out-dir dist-check
+          uv venv /tmp/radforge-wheel-venv --python 3.13
+          uv pip install --python /tmp/radforge-wheel-venv/bin/python dist-check/*.whl "numpy==2.4.3" "pytest>=8.4"
+          /tmp/radforge-wheel-venv/bin/pytest tests/test_radforge_standalone.py

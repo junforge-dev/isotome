@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/junforge-dev/radforge/contracts/slice_v1.schema.json",
+  "title": "RadForge slice-v1 & Remote Frame Contract",
+  "type": "object",
+  "required": [
+    "protocol",
+    "viewId",
+    "requestId",
+    "generation",
+    "frameId",
+    "dataVersion",
+    "byteOrder",
+    "geometry",
+    "layers",
+    "metadata"
+  ],
+  "properties": {
+    "protocol": {
+      "const": "slice-v1"
+    },
+    "viewId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requestId": {
+      "type": "string"
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "frameId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "dataVersion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "byteOrder": {
+      "const": "little"
+    },
+    "geometry": {
+      "oneOf": [
+        { "$ref": "#/$defs/planarGeometry" },
+        { "$ref": "#/$defs/curvedGeometry" },
+        { "$ref": "#/$defs/unreferencedGeometry" }
+      ]
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["key", "dtype", "channels", "byteOffset", "byteLength", "unit", "monochrome1"],
+        "properties": {
+          "key": { "enum": ["image", "ct", "pet"] },
+          "dtype": { "enum": ["float32", "uint8"] },
+          "channels": { "enum": [1, 3] },
+          "byteOffset": { "type": "integer", "minimum": 0 },
+          "byteLength": { "type": "integer", "minimum": 1 },
+          "unit": { "type": ["string", "null"] },
+          "monochrome1": { "type": "boolean" }
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "mprSamplingRevision": { "type": ["integer", "null"], "minimum": 0 },
+        "fusionRevision": { "type": ["integer", "null"], "minimum": 0 },
+        "maskPlane": {
+          "type": ["object", "null"],
+          "required": ["frameId", "dataVersion"],
+          "properties": {
+            "frameId": { "type": "string", "minLength": 1 },
+            "dataVersion": { "type": "string", "minLength": 1 },
+            "revision": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "matrix4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": { "type": "number" }
+      }
+    },
+    "planarGeometry": {
+      "type": "object",
+      "required": ["kind", "width", "height", "pixelToPatient", "patientToPixel", "spacing"],
+      "properties": {
+        "kind": { "const": "planar" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "pixelToPatient": { "$ref": "#/$defs/matrix4" },
+        "patientToPixel": { "$ref": "#/$defs/matrix4" },
+        "spacing": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "frameOfReferenceUid": { "type": ["string", "null"] }
+      }
+    },
+    "curvedGeometry": {
+      "type": "object",
+      "required": [
+        "kind", "width", "height", "pixelToPatient", "patientToPixel",
+        "pathId", "pathRevision", "centers", "laterals", "distancesMm", "offsetsMm"
+      ],
+      "properties": {
+        "kind": { "const": "curved" },
+        "width": { "type": "integer", "minimum": 2 },
+        "height": { "type": "integer", "minimum": 1 },
+        "pixelToPatient": { "type": "null" },
+        "patientToPixel": { "type": "null" },
+        "pathId": { "type": "string", "minLength": 1 },
+        "pathRevision": { "type": "integer", "minimum": 1 },
+        "centers": { "type": "array", "items": { "$ref": "#/$defs/vec3" } },
+        "laterals": { "type": "array", "items": { "$ref": "#/$defs/vec3" } },
+        "distancesMm": { "type": "array", "items": { "type": "number" } },
+        "offsetsMm": { "type": "array", "items": { "type": "number" } },
+        "frameOfReferenceUid": { "type": ["string", "null"] }
+      }
+    },
+    "unreferencedGeometry": {
+      "type": "object",
+      "required": ["kind", "width", "height", "sourceFrameId", "pixelToPatient", "patientToPixel"],
+      "properties": {
+        "kind": { "const": "unreferenced" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "sourceFrameId": { "type": "string", "minLength": 1 },
+        "pixelToPatient": { "type": "null" },
+        "patientToPixel": { "type": "null" },
+        "spacing": {
+          "type": ["array", "null"],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    }
+  }
+}

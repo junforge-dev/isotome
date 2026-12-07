@@ -1,0 +1,26 @@
+[project]
+name = "radforge-workspace"
+version = "0.1.0"
+description = "Headless medical imaging computation, PACS, and AI workspace."
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.15"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "radforge-core",
+    "radforge-pacs",
+    "radforge-ai",
+    "pytest>=8.4",
+]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+radforge-core = { workspace = true }
+radforge-pacs = { workspace = true }
+radforge-ai = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
