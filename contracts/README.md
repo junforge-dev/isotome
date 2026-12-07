@@ -5,6 +5,7 @@ This directory defines the canonical, language-agnostic schemas and golden test 
 ## Files
 
 - `slice_v1.schema.json`: Versioned `slice-v1` and `Remote` frame header schema covering the 3 explicit sampling geometry variants (`planar` 4x4 LPS affine, unfolded `curved` CPR with `pixelToPatient = null`, and `unreferenced` source-bound Stack with `pixelToPatient = null`), frame identity (`frameId`, `dataVersion`, `generation`), and `maskPlane` binding.
+- `volume_v1.schema.json`: Versioned `volume-v1` Hybrid-Volume binary transfer header schema covering KJI voxel layout (`shapeKji`, `fullShapeKji`, `lodStrideKji`), 4x4 LPS affines (`kjiToPatient`, `patientToKji`), calibration/polarity (`unit`, `rescaleSlope`, `rescaleIntercept`, `monochrome1`), and `quantitativeFullResRequired`.
 - `geometry_and_quant_v1.json`: Canonical numerical baselines and tolerances:
   - Absolute LPS pixel-center mapping check `(col=3, row=2) -> (11.2, 21.8, 30.0) mm` (preventing mutually-inverse wrong matrices from passing roundtrip tests);
   - KJI `(slice, row, col)` <-> IJK `(col, row, slice)` affine conversion fixtures;

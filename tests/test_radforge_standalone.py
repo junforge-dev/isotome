@@ -38,6 +38,7 @@ from radforge_core.sampling import (
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = json.loads((ROOT / "contracts" / "geometry_and_quant_v1.json").read_text(encoding="utf-8"))
 SLICE_SCHEMA = json.loads((ROOT / "contracts" / "slice_v1.schema.json").read_text(encoding="utf-8"))
+VOLUME_SCHEMA = json.loads((ROOT / "contracts" / "volume_v1.schema.json").read_text(encoding="utf-8"))
 
 
 def _package_dir(module_name: str) -> Path:
@@ -216,6 +217,13 @@ def test_contracts_json_schema_declares_three_geometry_variants() -> None:
     ]
     assert SLICE_SCHEMA["$defs"]["curvedGeometry"]["properties"]["pixelToPatient"]["type"] == "null"
     assert SLICE_SCHEMA["$defs"]["unreferencedGeometry"]["properties"]["pixelToPatient"]["type"] == "null"
+
+
+def test_contracts_volume_v1_schema_declares_lod_and_affine_fields() -> None:
+    assert VOLUME_SCHEMA["properties"]["protocol"]["const"] == "volume-v1"
+    for key in ("lodStrideKji", "kjiToPatient", "patientToKji", "quantitativeFullResRequired"):
+        assert key in VOLUME_SCHEMA["required"]
+        assert key in VOLUME_SCHEMA["properties"]
 
 
 def test_absolute_pixel_center_mapping_and_kji_ijk_conversion() -> None:

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/junforge-dev/radforge/contracts/volume_v1.schema.json",
+  "title": "RadForge volume-v1 Hybrid-Volume Contract",
+  "type": "object",
+  "required": [
+    "protocol",
+    "seriesId",
+    "dataVersion",
+    "byteOrder",
+    "dtype",
+    "shapeKji",
+    "fullShapeKji",
+    "lodStrideKji",
+    "kjiToPatient",
+    "patientToKji",
+    "frameOfReferenceUid",
+    "unit",
+    "rescaleSlope",
+    "rescaleIntercept",
+    "monochrome1",
+    "byteLength",
+    "quantitativeFullResRequired"
+  ],
+  "properties": {
+    "protocol": { "const": "volume-v1" },
+    "seriesId": { "type": "string", "minLength": 1 },
+    "dataVersion": { "type": "string", "minLength": 1 },
+    "byteOrder": { "const": "little" },
+    "dtype": { "enum": ["float32", "int16"] },
+    "shapeKji": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "fullShapeKji": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "lodStrideKji": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "kjiToPatient": { "$ref": "#/$defs/matrix4x4" },
+    "patientToKji": { "$ref": "#/$defs/matrix4x4" },
+    "frameOfReferenceUid": { "type": ["string", "null"] },
+    "unit": { "type": ["string", "null"] },
+    "rescaleSlope": { "type": "number" },
+    "rescaleIntercept": { "type": "number" },
+    "monochrome1": { "type": "boolean" },
+    "byteLength": { "type": "integer", "minimum": 1 },
+    "quantitativeFullResRequired": { "type": "boolean" }
+  },
+  "$defs": {
+    "matrix4x4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": { "type": "number" }
+      }
+    }
+  }
+}
