@@ -36,6 +36,63 @@ def _gaussian_smooth_2d(array: np.ndarray) -> np.ndarray:
     return sum(float(weight) * horiz[i:i + h, :] for i, weight in enumerate(kernel))
 
 
+def gaussian_smooth_2d(array: np.ndarray) -> np.ndarray:
+    """Separable sigma=1.0 Gaussian smoothing in pure NumPy."""
+    return _gaussian_smooth_2d(np.asarray(array, dtype=np.float64))
+
+
+def _next_fft_size_2d(length: int) -> int:
+    target = max(length, length * 8)
+    return 1 << (target - 1).bit_length()
+
+
+def psf_to_radial_mtf(
+    psf: np.ndarray, *, dx: float, dy: float, angles_count: int = 360
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute azimuthally averaged 2D MTF from a normalized PSF using pure NumPy."""
+    psf_array = np.asarray(psf, dtype=np.float64)
+    height, width = psf_array.shape
+    n_fft_h = _next_fft_size_2d(height)
+    n_fft_w = _next_fft_size_2d(width)
+    mtf_2d = np.abs(np.fft.fftshift(np.fft.fft2(psf_array, s=(n_fft_h, n_fft_w))))
+    dc = float(mtf_2d[n_fft_h // 2, n_fft_w // 2])
+    if dc <= 1e-12:
+        raise RadForgeValueError("text.0237")
+    mtf_2d /= dc
+
+    frequency_step_x = 1.0 / (n_fft_w * dx)
+    frequency_step_y = 1.0 / (n_fft_h * dy)
+    frequency_step = max(frequency_step_x, frequency_step_y)
+    radial_nyquist = min(0.5 / dx, 0.5 / dy)
+    frequencies = np.arange(0.0, radial_nyquist + frequency_step * 0.25, frequency_step)
+    frequencies = frequencies[frequencies <= radial_nyquist + 1e-12]
+
+    angles = np.linspace(0.0, 2.0 * np.pi, angles_count, endpoint=False)
+    sample_x = n_fft_w // 2 + frequencies[:, None] * np.cos(angles)[None, :] / frequency_step_x
+    sample_y = n_fft_h // 2 + frequencies[:, None] * np.sin(angles)[None, :] / frequency_step_y
+
+    # Bilinear wrap-mode interpolation matching scipy.ndimage.map_coordinates(order=1, mode='wrap').
+    y0_raw = np.floor(sample_y).astype(np.intp)
+    x0_raw = np.floor(sample_x).astype(np.intp)
+    fy = sample_y - y0_raw
+    fx = sample_x - x0_raw
+    y0 = y0_raw % n_fft_h
+    y1 = (y0 + 1) % n_fft_h
+    x0 = x0_raw % n_fft_w
+    x1 = (x0 + 1) % n_fft_w
+
+    samples = (
+        mtf_2d[y0, x0] * (1.0 - fy) * (1.0 - fx)
+        + mtf_2d[y0, x1] * (1.0 - fy) * fx
+        + mtf_2d[y1, x0] * fy * (1.0 - fx)
+        + mtf_2d[y1, x1] * fy * fx
+    )
+    values = np.mean(samples, axis=1)
+    if values.size > 0:
+        values[0] = 1.0
+    return frequencies, values
+
+
 def _find_bead_center_xy(
     signal: np.ndarray, source_bounds: tuple[int, int, int, int] | None = None
 ) -> tuple[float, float]:

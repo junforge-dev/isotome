@@ -1,10 +1,14 @@
 """Split TotalSegmentator renal cyst predictions on the original CT grid."""
+from math import prod
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+from typing import Any, Callable
 
 import numpy as np
 
+from radforge_core import connected_components as _connected_components
+from radforge_core.errors import RadForgeValueError
 from radforge_core.messages import localize, message
 from radforge_ai.local_inference_process import run_process
 
@@ -15,6 +19,7 @@ from radforge_core.segmentation_masks import mask_record
 from radforge_core.segmentation_refine import connected_component
 
 ORGANS = ('kidney_cyst_left', 'kidney_cyst_right')
+_CHUNK_VOXELS = 65536
 
 
 def _source(volume, phase):
@@ -107,3 +112,125 @@ def run_renal_cysts(paths, volume, phase, cancel):
                 raise RuntimeError(errors[-1]) from exc
             raise
         return read_renal_cysts(root, volume, phase, cancel.is_set)
+
+
+def _check_cancel(cancelled: Callable[[], bool]) -> None:
+    if cancelled():
+        raise InterruptedError('Renal cyst split cancelled')
+
+
+def _reject_bilateral_overlap(
+    left_offset: tuple[int, int, int],
+    left_voxels: np.ndarray,
+    right_offset: tuple[int, int, int],
+    right_voxels: np.ndarray,
+    cancelled: Callable[[], bool],
+) -> None:
+    lo = tuple(max(a, b) for a, b in zip(left_offset, right_offset))
+    hi = tuple(
+        min(ao + an, bo + bn)
+        for ao, an, bo, bn in zip(left_offset, left_voxels.shape, right_offset, right_voxels.shape)
+    )
+    if any(a >= b for a, b in zip(lo, hi)):
+        return
+
+    left_crop = left_voxels[tuple(slice(a - o, b - o) for a, b, o in zip(lo, hi, left_offset))]
+    right_crop = right_voxels[tuple(slice(a - o, b - o) for a, b, o in zip(lo, hi, right_offset))]
+    for a, b in np.nditer([left_crop, right_crop], flags=['external_loop', 'buffered'], buffersize=_CHUNK_VOXELS):
+        _check_cancel(cancelled)
+        if np.any(a & b):
+            raise RadForgeValueError('invalid-result', message='Left and right cyst masks overlap.')
+
+
+def _component_moments(component: np.ndarray, cancelled: Callable[[], bool]) -> tuple[int, np.ndarray]:
+    flat = component.ravel()
+    count = 0
+    sums = np.zeros(3, dtype=np.int64)
+    for start in range(0, flat.size, _CHUNK_VOXELS):
+        _check_cancel(cancelled)
+        occupied = np.flatnonzero(flat[start:start + _CHUNK_VOXELS]) + start
+        count += occupied.size
+        for axis, coords in enumerate(np.unravel_index(occupied, component.shape)):
+            sums[axis] += coords.sum()
+    return count, sums / count
+
+
+def split_bilateral_renal_cysts(
+    by_organ: dict[str, tuple[tuple[int, int, int], np.ndarray]],
+    *,
+    volume_shape: tuple[int, int, int],
+    ijk_to_lps: np.ndarray,
+    max_mask_bytes: int,
+    max_components: int,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> list[dict[str, Any]]:
+    """Split cropped bilateral renal-cyst masks into deterministic native-KJI-numbered components."""
+    _check_cancel(cancelled)
+    affine = np.asarray(ijk_to_lps, dtype=np.float64)
+    if len(volume_shape) != 3 or affine.shape != (4, 4) or not np.isfinite(affine).all():
+        raise RadForgeValueError('invalid-result', message='Invalid physical voxel volume.')
+    voxel_ml = float(abs(np.linalg.det(affine[:3, :3])) / 1000.0)
+    if not 0 < voxel_ml or not np.isfinite(voxel_ml * prod(volume_shape)):
+        raise RadForgeValueError('invalid-result', message='Invalid physical voxel volume.')
+
+    if sum(np.asarray(voxels).nbytes for _, voxels in by_organ.values()) > max_mask_bytes:
+        raise RadForgeValueError('mask-byte-limit', message='Aggregate organ crops exceed the byte limit.')
+
+    if len(by_organ) == 2 and all(organ in by_organ for organ in ORGANS):
+        left_offset, left_voxels = by_organ[ORGANS[0]]
+        right_offset, right_voxels = by_organ[ORGANS[1]]
+        _reject_bilateral_overlap(left_offset, left_voxels, right_offset, right_voxels, cancelled)
+
+    side_plans: list[tuple[str, tuple[int, int, int], np.ndarray, list[tuple[tuple[int, int, int], int, tuple[slice, slice, slice]]]]] = []
+    total_count = 0
+    retained = 0
+
+    for organ in ORGANS:
+        if organ not in by_organ:
+            continue
+        _check_cancel(cancelled)
+        offset_zyx, voxels = by_organ[organ]
+        data = np.asarray(voxels)
+        if data.size * np.dtype(np.int32).itemsize > max_mask_bytes:
+            raise RadForgeValueError('mask-byte-limit', message='Cropped component label grid exceeds the byte limit.')
+        labels, count, bounds = _connected_components.label_components_3d(data, fully_connected=True)
+        _check_cancel(cancelled)
+        total_count += count
+        if total_count > max_components:
+            raise RadForgeValueError('mask-count-limit', message='Too many renal cyst components.')
+        retained += sum(prod(s.stop - s.start for s in box) for box in bounds)
+        if retained > max_mask_bytes:
+            raise RadForgeValueError('mask-byte-limit', message='Aggregate lesion crops exceed the byte limit.')
+
+        boxes: list[tuple[tuple[int, int, int], int, tuple[slice, slice, slice]]] = []
+        for index, box in enumerate(bounds, 1):
+            _check_cancel(cancelled)
+            k, j, i = box
+            plane = labels[k.start, j, i]
+            y, x = np.unravel_index((plane == index).argmax(), plane.shape)
+            boxes.append(((int(k.start), int(j.start + y), int(i.start + x)), index, box))
+        side_plans.append((organ, offset_zyx, labels, sorted(boxes)))
+
+    lesions: list[dict[str, Any]] = []
+    for organ, offset_zyx, labels, ordered in side_plans:
+        side = organ.rsplit('_', 1)[1]
+        for number, (_, index, box) in enumerate(ordered, 1):
+            _check_cancel(cancelled)
+            component = labels[box] == index
+            n, mean_kji = _component_moments(component, cancelled)
+            offset = tuple(o + s.start for o, s in zip(offset_zyx, box))
+            center = (affine @ [*(mean_kji + offset)[::-1], 1.0])[:3]
+            lesions.append(
+                {
+                    'organ': organ,
+                    'side': side,
+                    'number': number,
+                    'offset_zyx': offset,
+                    'voxels_zyx': component,
+                    'center_lps_mm': center.tolist(),
+                    'volume_ml': n * voxel_ml,
+                    'voxel_count': n,
+                }
+            )
+    _check_cancel(cancelled)
+    return lesions

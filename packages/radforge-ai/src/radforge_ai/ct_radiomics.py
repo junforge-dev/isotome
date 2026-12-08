@@ -5,8 +5,10 @@ import io
 import json
 import math
 from pathlib import Path
+from typing import Any, Sequence
 from uuid import uuid4
 
+from radforge_core.errors import RadForgeValueError
 from radforge_core.messages import message
 
 import numpy as np
@@ -142,3 +144,94 @@ def export_csv(path, result):
     for feature in result["features"]:
         writer.writerow({**feature, **context})
     atomic_write(Path(path), output.getvalue().encode("utf-8-sig"))
+
+
+RADIOMICS_SELF_TEST_SHAPE = (3, 3, 4)
+RADIOMICS_SELF_TEST_EXPECTED: dict[str, float] = {
+    "VoxelVolume": 50.4,
+    "Mean": -12.5,
+    "Variance": 156.25,
+    "Entropy": 1.0,
+    "Contrast": 9 / 13,
+}
+
+
+def build_radiomics_self_test_phantom() -> tuple[np.ndarray, np.ndarray]:
+    """Return (hu_zyx, ijk_to_lps) for the 4-plane alternating HU GLCM self-test cube."""
+    pixels = np.broadcast_to(np.array([-25, 0, -25, 0], np.float32), RADIOMICS_SELF_TEST_SHAPE)
+    affine = np.diag([0.8, 0.7, 2.5, 1.0])
+    return pixels, affine
+
+
+def verify_radiomics_self_test(feature_values: dict[str, float], *, rel_tol: float = 1e-6) -> None:
+    """Verify exact self-test feature invariants; raise RadForgeValueError on drift."""
+    for name, expected in RADIOMICS_SELF_TEST_EXPECTED.items():
+        actual = feature_values.get(name)
+        if actual is None or not math.isclose(float(actual), expected, rel_tol=rel_tol):
+            raise RadForgeValueError("radiomics-self-test-failed")
+
+
+def prepare_radiomics_crop(
+    hu_zyx: np.ndarray,
+    roi_zyx: np.ndarray,
+    offset_zyx: tuple[int, int, int],
+    ijk_to_lps: np.ndarray,
+    *,
+    padding_hu_ranges: Sequence[tuple[float, float] | None] = (),
+    max_voxels: int = MAX_MASK_VOXELS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, int]:
+    """Build 1-voxel-padded CT and mask crops with finite HU, padding, and 25-HU bin guards."""
+    roi = np.asarray(roi_zyx, dtype=bool)
+    padded_shape = tuple(n + 2 for n in roi.shape)
+    if min(roi.shape) < 2:
+        raise RadForgeValueError("radiomics-requires-3d-mask")
+    if math.prod(padded_shape) > max_voxels:
+        raise RadForgeValueError("radiomics-crop-limit")
+
+    crop = hu_zyx[tuple(slice(start, start + n) for start, n in zip(offset_zyx, roi.shape))]
+    image = np.zeros(padded_shape, dtype=np.float32)
+    low, high = math.inf, -math.inf
+    for k, selected in enumerate(roi):
+        values = np.asarray(crop[k])[selected]
+        if not values.size:
+            continue
+        pad = padding_hu_ranges[offset_zyx[0] + k] if padding_hu_ranges else None
+        if not np.isfinite(values).all() or (pad and np.any((values >= pad[0]) & (values <= pad[1]))):
+            raise RadForgeValueError("radiomics-invalid-hu")
+        low, high = min(low, float(values.min())), max(high, float(values.max()))
+        image[k + 1, 1:-1, 1:-1][selected] = values
+
+    bin_width = SETTINGS["binWidth"]
+    if math.floor(high / bin_width) - math.floor(low / bin_width) >= 512:
+        raise RadForgeValueError("radiomics-bin-limit")
+
+    affine = np.array(ijk_to_lps, dtype=np.float64)
+    affine[:3, 3] = (affine @ [*(n - 1 for n in reversed(offset_zyx)), 1])[:3]
+    binary = np.pad(roi.astype(np.uint8), 1)
+    return image, binary, affine, mask_digest(roi), int(roi.sum())
+
+
+def validate_radiomics_worker_result(
+    doc: Any, *, run_id: str
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Validate worker result.json schema and return (versions, feature_rows)."""
+    if not isinstance(doc, dict):
+        raise RadForgeValueError("radiomics-invalid-result")
+    values, versions = doc.get("values"), doc.get("versions")
+    keys = {f"original_{group}_{name}" for group, names in FEATURES.items() for name in names}
+    if (
+        doc.get("run_id") != run_id
+        or not isinstance(values, dict)
+        or set(values) != keys
+        or any(type(v) not in (int, float) or not math.isfinite(v) for v in values.values())
+        or not isinstance(versions, dict)
+        or set(versions) != {"PyRadiomics", "SimpleITK", "numpy"}
+        or any(not isinstance(v, str) or not 0 < len(v) <= 128 for v in versions.values())
+    ):
+        raise RadForgeValueError("radiomics-invalid-result")
+    features = [
+        {"group": g, "name": n, "unit": u, "value": values[f"original_{g}_{n}"]}
+        for g, names in FEATURES.items()
+        for n, u in names.items()
+    ]
+    return versions, features

@@ -1,4 +1,4 @@
-"""2D connected-component labeling without hard-wiring UI or rendering backends."""
+"""2D and 3D connected-component labeling without hard-wiring UI or rendering backends."""
 from __future__ import annotations
 
 import numpy as np
@@ -115,3 +115,162 @@ def label_components_2d(mask: np.ndarray) -> np.ndarray:
     except ImportError:
         pass
     return _pure_python_components_2d(binary)
+
+
+def _row_runs(row: np.ndarray) -> list[tuple[int, int]]:
+    if not np.any(row):
+        return []
+    width = row.shape[0]
+    padded = np.empty(width + 2, dtype=np.uint8)
+    padded[0] = 0
+    padded[-1] = 0
+    padded[1:-1] = row
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    return list(zip(starts.tolist(), ends.tolist()))
+
+
+def label_components_3d(
+    mask: np.ndarray, *, fully_connected: bool = True
+) -> tuple[np.ndarray, int, list[tuple[slice, slice, slice]]]:
+    """Label 3D foreground components in native (z, y, x) order using pure NumPy + Python.
+
+    Returns ``(labels, count, boxes)`` where ``labels`` is an ``int32`` array,
+    ``count`` is the number of components ``1..count``, and ``boxes[i - 1]`` is the
+    tight ``(slice(z0, z1), slice(y0, y1), slice(x0, x1))`` bounding box for label ``i``.
+    """
+    binary = np.asarray(mask, dtype=bool)
+    if binary.ndim != 3:
+        raise ValueError(f"Expected a 3D mask, got shape {binary.shape}")
+    depth, height, width = binary.shape
+    labels = np.zeros((depth, height, width), dtype=np.int32)
+    if not np.any(binary):
+        return labels, 0, []
+
+    parent: list[int] = [0]
+    next_label = 1
+    pad = 1 if fully_connected else 0
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> int:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return ra
+        if ra < rb:
+            parent[rb] = ra
+            return ra
+        parent[ra] = rb
+        return rb
+
+    def overlap_label(
+        prev_runs: list[tuple[int, int, int]],
+        start: int,
+        end: int,
+        lbl: int,
+        hint: int,
+    ) -> tuple[int, int]:
+        lo = start - pad
+        hi = end + pad
+        count = len(prev_runs)
+        while hint < count and prev_runs[hint][1] <= lo:
+            hint += 1
+        k = hint
+        while k < count and prev_runs[k][0] < hi:
+            plbl = prev_runs[k][2]
+            lbl = plbl if lbl == 0 else union(lbl, plbl)
+            k += 1
+        return lbl, (k - 1 if k > hint else hint)
+
+    all_runs: list[list[list[tuple[int, int, int]]]] = []
+    for z in range(depth):
+        plane = binary[z]
+        plane_runs: list[list[tuple[int, int, int]]] = []
+        if not np.any(plane):
+            for _ in range(height):
+                plane_runs.append([])
+            all_runs.append(plane_runs)
+            continue
+        prev_plane = all_runs[z - 1] if z > 0 else None
+        for y in range(height):
+            runs = _row_runs(plane[y])
+            if not runs:
+                plane_runs.append([])
+                continue
+            row_out: list[tuple[int, int, int]] = []
+            h_up = 0
+            h_z0 = h_z1 = h_z2 = 0
+            up_runs = plane_runs[y - 1] if y > 0 else None
+            z_up = prev_plane[y - 1] if (prev_plane is not None and fully_connected and y > 0) else None
+            z_mid = prev_plane[y] if prev_plane is not None else None
+            z_down = (
+                prev_plane[y + 1]
+                if (prev_plane is not None and fully_connected and y + 1 < height)
+                else None
+            )
+            for s, e in runs:
+                lbl = 0
+                if up_runs is not None:
+                    lbl, h_up = overlap_label(up_runs, s, e, lbl, h_up)
+                if z_up is not None:
+                    lbl, h_z0 = overlap_label(z_up, s, e, lbl, h_z0)
+                if z_mid is not None:
+                    lbl, h_z1 = overlap_label(z_mid, s, e, lbl, h_z1)
+                if z_down is not None:
+                    lbl, h_z2 = overlap_label(z_down, s, e, lbl, h_z2)
+                if lbl == 0:
+                    lbl = next_label
+                    parent.append(lbl)
+                    next_label += 1
+                row_out.append((s, e, lbl))
+            plane_runs.append(row_out)
+        all_runs.append(plane_runs)
+
+    remap = [0] * next_label
+    seq = 0
+    for idx in range(1, next_label):
+        root = find(idx)
+        if remap[root] == 0:
+            seq += 1
+            remap[root] = seq
+        remap[idx] = remap[root]
+
+    if seq == 0:
+        return labels, 0, []
+
+    zmin = [depth] * seq
+    zmax = [0] * seq
+    ymin = [height] * seq
+    ymax = [0] * seq
+    xmin = [width] * seq
+    xmax = [0] * seq
+
+    for z, plane_runs in enumerate(all_runs):
+        for y, row_runs in enumerate(plane_runs):
+            for s, e, raw_lbl in row_runs:
+                final = remap[raw_lbl]
+                labels[z, y, s:e] = final
+                slot = final - 1
+                if z < zmin[slot]:
+                    zmin[slot] = z
+                if z + 1 > zmax[slot]:
+                    zmax[slot] = z + 1
+                if y < ymin[slot]:
+                    ymin[slot] = y
+                if y + 1 > ymax[slot]:
+                    ymax[slot] = y + 1
+                if s < xmin[slot]:
+                    xmin[slot] = s
+                if e > xmax[slot]:
+                    xmax[slot] = e
+
+    boxes = [
+        (slice(zmin[i], zmax[i]), slice(ymin[i], ymax[i]), slice(xmin[i], xmax[i]))
+        for i in range(seq)
+    ]
+    return labels, seq, boxes

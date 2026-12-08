@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -11,10 +12,18 @@ import sys
 
 import numpy as np
 import pydicom
-from pydicom.dataset import FileDataset, FileMetaDataset
-from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+from pydicom.uid import (
+    CTImageStorage,
+    Comprehensive3DSRStorage,
+    EnhancedSRStorage,
+    ExplicitVRLittleEndian,
+    generate_uid,
+)
 import pytest
 
+from radforge_core.bead_mtf import psf_to_radial_mtf
+from radforge_core.connected_components import label_components_3d
 from radforge_core.dicom_scanner import DicomFolderScanner
 from radforge_core.errors import RadForgeValueError
 from radforge_core.model.dicom_types import PixelSpacing
@@ -34,6 +43,34 @@ from radforge_core.sampling import (
     reslice_cpr,
     reslice_plane,
 )
+from radforge_core.sr import SrDocumentMetadata, SrMeasurement, SrQuantity, build_measurement_sr_bytes
+from radforge_pacs.dicomweb import (
+    build_series_query_params,
+    build_study_query_params,
+    dicom_date_range,
+    extract_dicom_multipart_payload,
+    is_compressed_transfer_syntax,
+    join_dicomweb_url,
+    parse_study_record,
+    render_dicom_thumbnail_array,
+    summarize_series_preview_records,
+)
+from radforge_ai.ct_radiomics import (
+    RADIOMICS_SELF_TEST_EXPECTED,
+    build_radiomics_self_test_phantom,
+    prepare_radiomics_crop,
+    validate_radiomics_worker_result,
+    verify_radiomics_self_test,
+)
+from radforge_ai.radiomics_bridge import FEATURES as RADIOMICS_FEATURES
+from radforge_ai.nodule_detection import (
+    build_nodule_self_test_phantom,
+    check_nodule_volume_limits,
+    project_ijk_boxes_to_lps,
+    validate_nodule_worker_metadata,
+    verify_nodule_self_test_candidates,
+)
+from radforge_ai.renal_cysts import ORGANS as RENAL_ORGANS, split_bilateral_renal_cysts
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = json.loads((ROOT / "contracts" / "geometry_and_quant_v1.json").read_text(encoding="utf-8"))
@@ -142,23 +179,37 @@ import radforge_core.pixel_codecs as pixel_codecs
 import radforge_core.pseudocolor as pseudocolor
 import radforge_core.ramp_fwhm as ramp_fwhm
 import radforge_core.sampling as sampling
+import radforge_core.sr as sr
 import radforge_core.water_qa as water_qa
 from radforge_core.model.dicom_types import PixelSpacing
 import radforge_pacs
 import radforge_pacs.client
+import radforge_pacs.dicomweb as dicomweb
 import radforge_pacs.dimse_client as dimse
 import radforge_ai
 import radforge_ai.ct_pixels as ct_pixels
+import radforge_ai.ct_radiomics as ct_radiomics
+import radforge_ai.nodule_detection as nodule_detection
 import radforge_ai.process_supervisor as sup
+import radforge_ai.renal_cysts as renal_cysts
 
 assert messages.bundled_locales() == ()
 err = errors.RadForgeValueError("sampling.invalid_shape", width=0, height=5)
 assert errors.error_code(err) == "sampling.invalid_shape"
 
-# 4-connected components pure-Python fallback
+# 4-connected and 3D 26-connected components pure-Python fallback
 mask = np.array([[1, 1, 0], [1, 0, 1], [0, 1, 1]], dtype=np.uint8)
 labels = cc.label_components_2d(mask)
 assert labels[0, 0] != labels[1, 2] and labels[1, 2] == labels[2, 2] > 0
+mask3 = np.zeros((3, 3, 3), dtype=bool)
+mask3[0, 0, 0] = mask3[1, 1, 1] = True
+l3, cnt3, boxes3 = cc.label_components_3d(mask3, fully_connected=True)
+assert cnt3 == 1 and boxes3 == [(slice(0, 2), slice(0, 2), slice(0, 2))]
+assert sr.build_measurement_sr_bytes.__name__ == "build_measurement_sr_bytes"
+assert dicomweb.join_dicomweb_url("http://pacs.local", "/dicom-web", "studies") == "http://pacs.local/dicom-web/studies"
+assert renal_cysts.ORGANS == ("kidney_cyst_left", "kidney_cyst_right")
+assert ct_radiomics.RADIOMICS_SELF_TEST_SHAPE == (3, 3, 4)
+assert nodule_detection.NODULE_BUNDLE_VERSION == "0.6.10"
 
 # Stateless sampling (PlanarGeometry, CurvedGeometry, build_cpr_grid)
 vol = np.arange(4 * 8 * 8, dtype=np.float32).reshape(4, 8, 8)
@@ -463,3 +514,166 @@ def test_duplicate_sop_instance_uid_conflicts_preserved_regardless_of_order(tmp_
             "2.25.102",
         }
         assert [inst.image_position_patient[2] for inst in instances] == [3.0, 6.0]
+
+
+def test_sr_builder_enhanced_and_comprehensive_3d() -> None:
+    ref = Dataset()
+    ref.SOPClassUID = CTImageStorage
+    ref.SOPInstanceUID = generate_uid()
+    ref.StudyInstanceUID = generate_uid()
+    ref.SeriesInstanceUID = generate_uid()
+    ref.PatientID = "PAT-01"
+    ref.Rows = 128
+    ref.Columns = 256
+
+    with pytest.raises(RadForgeValueError) as exc:
+        build_measurement_sr_bytes([], ref)
+    assert exc.value.code == "sr.noMeasurements"
+
+    raw_2d = build_measurement_sr_bytes(
+        [
+            SrMeasurement(
+                measurement_id="m1",
+                tool_type="alignment-horizontal",
+                points=((0.0, 0.0), (1.0, 1.0)),
+                label_lines=("ΔH 7.1°", "42.0 mm"),
+            )
+        ],
+        ref,
+        metadata=SrDocumentMetadata(manufacturer="RadForge", coding_scheme="99RADFORGE"),
+    )
+    ds_2d = pydicom.dcmread(io.BytesIO(raw_2d))
+    assert ds_2d.SOPClassUID == EnhancedSRStorage
+    nums = [item for item in ds_2d.ContentSequence[0].ContentSequence if item.ValueType == "NUM"]
+    assert any(item.MeasuredValueSequence[0].MeasurementUnitsCodeSequence[0].CodeValue == "deg" for item in nums)
+
+    raw_3d = build_measurement_sr_bytes(
+        [
+            SrMeasurement(
+                measurement_id="m2",
+                tool_type="line",
+                patient_points=((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
+                frame_of_reference_uid="1.2.3.4",
+                quantities=(SrQuantity(name="SUVmax", value=4.5, unit="g/ml (SUVbw)"),),
+            )
+        ],
+        ref,
+    )
+    ds_3d = pydicom.dcmread(io.BytesIO(raw_3d))
+    assert ds_3d.SOPClassUID == Comprehensive3DSRStorage
+    assert any(item.ValueType == "SCOORD3D" for item in ds_3d.ContentSequence[0].ContentSequence)
+
+
+def test_label_components_3d_connectivity_and_radial_mtf() -> None:
+    mask = np.zeros((4, 4, 4), dtype=bool)
+    mask[0, 0, 0] = True
+    mask[1, 1, 1] = True
+    mask[3, 3, 3] = True
+    _, cnt_26, boxes_26 = label_components_3d(mask, fully_connected=True)
+    _, cnt_6, _ = label_components_3d(mask, fully_connected=False)
+    assert cnt_26 == 2 and cnt_6 == 3
+    assert boxes_26[0] == (slice(0, 2), slice(0, 2), slice(0, 2))
+    assert boxes_26[1] == (slice(3, 4), slice(3, 4), slice(3, 4))
+
+    yy, xx = np.mgrid[:21, :21]
+    psf = np.exp(-0.5 * (((xx - 10.0) ** 2 + (yy - 10.0) ** 2) / 1.5**2))
+    psf /= psf.sum()
+    freqs, vals = psf_to_radial_mtf(psf, dx=0.5, dy=0.5)
+    assert freqs[0] == 0.0 and vals[0] == 1.0
+    assert np.all(np.diff(vals[:5]) <= 1e-6)
+
+
+def test_dicomweb_protocol_and_thumbnail_helpers() -> None:
+    assert join_dicomweb_url("http://pacs.local", "/dicom-web/", "/studies") == "http://pacs.local/dicom-web/studies"
+    assert dicom_date_range("2025-01-01", "2025-01-31") == "20250101-20250131"
+    assert build_study_query_params(limit=20, patient_name="Alice", study_date_from="2025-01-01")["StudyDate"] == "20250101-"
+    assert build_series_query_params(limit=10, modality="CT")["Modality"] == "CT"
+    parsed = parse_study_record({"0020000D": {"Value": ["1.2.3"]}, "00100010": {"Value": [{"Alphabetic": "Doe^Jane"}]}})
+    assert parsed["studyInstanceUid"] == "1.2.3" and parsed["patientName"] == "Doe^Jane"
+    assert is_compressed_transfer_syntax("1.2.840.10008.1.2.4.90") is True
+    assert is_compressed_transfer_syntax(ExplicitVRLittleEndian) is False
+
+    summary = summarize_series_preview_records(
+        [{"00080018": {"Value": ["1.2.9"]}, "00280008": {"Value": ["10"]}}],
+        first_instance_metadata={"00020010": {"Value": [ExplicitVRLittleEndian]}, "00280010": {"Value": [64]}},
+    )
+    assert summary["sop_instance_uid"] == "1.2.9"
+    assert summary["has_multi_frame_instances"] is True and summary["is_compressed"] is False
+
+    multipart = b"--bnd\r\nContent-Type: application/dicom\r\n\r\nPAYLOAD\r\n--bnd--"
+    assert extract_dicom_multipart_payload(multipart, 'multipart/related; boundary="bnd"') == b"PAYLOAD"
+
+    fm = FileMetaDataset()
+    fm.MediaStorageSOPClassUID = CTImageStorage
+    fm.MediaStorageSOPInstanceUID = generate_uid()
+    fm.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = FileDataset("", {}, file_meta=fm, preamble=b"\0" * 128)
+    ds.Rows = ds.Columns = 4
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.PixelRepresentation = 0
+    ds.BitsAllocated = ds.BitsStored = 16
+    ds.HighBit = 15
+    ds.PixelData = np.arange(16, dtype=np.uint16).tobytes()
+    buf = io.BytesIO()
+    ds.save_as(buf, enforce_file_format=True)
+    thumb = render_dicom_thumbnail_array(buf.getvalue())
+    assert thumb.shape == (4, 4) and thumb.dtype == np.uint8
+
+
+def test_ai_renal_cysts_radiomics_and_nodules_canonical_helpers() -> None:
+    left = np.zeros((4, 4, 4), dtype=bool)
+    left[0, 0, 0] = left[1, 1, 1] = left[3, 2, 2] = True
+    right = np.zeros((4, 4, 4), dtype=bool)
+    right[2, 2, 2] = True
+    lesions = split_bilateral_renal_cysts(
+        {RENAL_ORGANS[0]: ((0, 0, 0), left), RENAL_ORGANS[1]: ((0, 0, 0), right)},
+        volume_shape=(4, 4, 4),
+        ijk_to_lps=np.eye(4),
+        max_mask_bytes=1024 * 1024,
+        max_components=128,
+    )
+    assert [(item["side"], item["number"], item["voxel_count"]) for item in lesions] == [
+        ("left", 1, 2),
+        ("left", 2, 1),
+        ("right", 1, 1),
+    ]
+
+    pixels, affine = build_radiomics_self_test_phantom()
+    roi = np.ones(pixels.shape, dtype=bool)
+    crop_img, crop_mask, shifted, _, count = prepare_radiomics_crop(pixels, roi, (0, 0, 0), affine)
+    assert crop_img.shape == (5, 5, 6) and crop_mask.sum() == count == 36
+    np.testing.assert_allclose(shifted[:3, 3], [-0.8, -0.7, -2.5])
+    verify_radiomics_self_test(RADIOMICS_SELF_TEST_EXPECTED)
+    versions, _ = validate_radiomics_worker_result(
+        {
+            "run_id": "r1",
+            "versions": {"PyRadiomics": "3.1.0", "SimpleITK": "2.4.1", "numpy": "1.26.4"},
+            "values": {
+                f"original_{g}_{n}": 1.0
+                for g, names in RADIOMICS_FEATURES.items()
+                for n in names
+            },
+        },
+        run_id="r1",
+    )
+    assert versions["PyRadiomics"] == "3.1.0"
+
+    check_nodule_volume_limits((10, 10, 10), np.eye(4), max_voxels=1_000_000)
+    proj = project_ijk_boxes_to_lps([[0, 0, 0, 4, 4, 4, 0.85]], (8, 8, 8), np.eye(4))
+    assert len(proj) == 1 and proj[0]["score"] == 0.85
+    phantom_hu, phantom_aff, center = build_nodule_self_test_phantom()
+    assert phantom_hu.shape == (65, 65, 65) and phantom_aff.shape == (4, 4)
+    verify_nodule_self_test_candidates([{"score": 0.9, "center_lps_mm": center.tolist()}], center)
+    assert validate_nodule_worker_metadata(
+        {
+            "run_id": "r2",
+            "device": "cpu",
+            "sliding_window": False,
+            "infer_patch_size_voxels": [64, 64, 32],
+            "torch_version": "2.15.0",
+            "monai_version": "1.5.1",
+        },
+        run_id="r2",
+        requested_device="auto",
+    )["device"] == "cpu"
