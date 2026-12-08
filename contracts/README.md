@@ -1,6 +1,6 @@
-# RadForge Cross-Language Contracts & Golden Verification Baselines
+# Isotome Cross-Language Contracts & Golden Verification Baselines
 
-This directory defines the canonical, language-agnostic schemas and golden test expectations shared by `radforge-core`, `VoxPlane`, and `DicomVision` (`DicomVisionServer`, `DicomVisionClient`, `DicomVisionIOS`).
+This directory defines the canonical, language-agnostic schemas and golden test expectations shared by `isotome-core`, `VoxPlane`, and `DicomVision` (`DicomVisionServer`, `DicomVisionClient`, `DicomVisionIOS`).
 
 ## Files
 

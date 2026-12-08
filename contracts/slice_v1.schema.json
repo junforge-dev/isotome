@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/junforge-dev/radforge/contracts/slice_v1.schema.json",
-  "title": "RadForge slice-v1 & Remote Frame Contract",
+  "$id": "https://github.com/l5769389/isotome/contracts/slice_v1.schema.json",
+  "title": "Isotome slice-v1 & Remote Frame Contract",
   "type": "object",
   "required": [
     "protocol",

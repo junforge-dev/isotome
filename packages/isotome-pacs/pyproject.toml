@@ -1,0 +1,14 @@
+[project]
+name = "isotome-pacs"
+version = "0.1.0"
+description = "Headless DICOMweb and DIMSE PACS client and series importer."
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "isotome-core>=0.1.0,<0.2.0",
+    "pynetdicom==3.0.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.26,<0.13.0"]
+build-backend = "uv_build"

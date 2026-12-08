@@ -9,10 +9,10 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "radforge-ai",
-    "radforge-core",
-    "radforge-pacs",
-    "radforge-workspace",
+    "isotome-ai",
+    "isotome-core",
+    "isotome-pacs",
+    "isotome-workspace",
 ]
 
 [[package]]
@@ -565,6 +565,97 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2ff1cd706c7f3eeb9b62144bf60f77c9fb9ff2fb26bd3/iniconfig-2.3.1.tar.gz", hash = "sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960", size = 21209, upload-time = "2026-10-06T22:48:38.076Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
+]
+
+[[package]]
+name = "isotome-ai"
+version = "0.1.0"
+source = { editable = "packages/isotome-ai" }
+dependencies = [
+    { name = "isotome-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "isotome-core", editable = "packages/isotome-core" }]
+
+[[package]]
+name = "isotome-core"
+version = "0.1.0"
+source = { editable = "packages/isotome-core" }
+dependencies = [
+    { name = "highdicom" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "py7zr" },
+    { name = "pydicom" },
+    { name = "pyjpegls" },
+    { name = "pylibjpeg" },
+    { name = "pylibjpeg-openjpeg" },
+    { name = "python-gdcm" },
+    { name = "unrar2-cffi" },
+]
+
+[package.optional-dependencies]
+qa = [
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+vtk = [
+    { name = "vtk" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "highdicom", specifier = ">=0.28.1,<0.29" },
+    { name = "numpy", specifier = ">=2.4.3,<3" },
+    { name = "py7zr", specifier = ">=1.1.3" },
+    { name = "pydicom", specifier = "==3.0.2" },
+    { name = "pyjpegls", specifier = "==1.5.1" },
+    { name = "pylibjpeg", specifier = "==2.1.0" },
+    { name = "pylibjpeg-openjpeg", specifier = "==2.5.0" },
+    { name = "python-gdcm", specifier = "==3.2.1" },
+    { name = "scipy", marker = "extra == 'qa'", specifier = ">=1.14" },
+    { name = "unrar2-cffi", specifier = "==0.5.0" },
+    { name = "vtk", marker = "extra == 'vtk'", specifier = ">=9.5" },
+]
+provides-extras = ["qa", "vtk"]
+
+[[package]]
+name = "isotome-pacs"
+version = "0.1.0"
+source = { editable = "packages/isotome-pacs" }
+dependencies = [
+    { name = "isotome-core" },
+    { name = "pynetdicom" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "isotome-core", editable = "packages/isotome-core" },
+    { name = "pynetdicom", specifier = "==3.0.4" },
+]
+
+[[package]]
+name = "isotome-workspace"
+version = "0.1.0"
+source = { virtual = "." }
+
+[package.dev-dependencies]
+dev = [
+    { name = "isotome-ai" },
+    { name = "isotome-core" },
+    { name = "isotome-pacs" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "isotome-ai", editable = "packages/isotome-ai" },
+    { name = "isotome-core", editable = "packages/isotome-core" },
+    { name = "isotome-pacs", editable = "packages/isotome-pacs" },
+    { name = "pytest", specifier = ">=8.4" },
 ]
 
 [[package]]
@@ -1337,97 +1428,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/28/30/a67ed3d2297fdba1ef97dfd3440044ffe5523ab218d2a8c0f305e138d4be/python_gdcm-3.2.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8b8872072fe76221900ecd5ee62ea0fb6525fde0ff6dfee5608c69af3d2bfcfd", size = 12248224, upload-time = "2025-09-11T18:05:49.202Z" },
     { url = "https://files.pythonhosted.org/packages/85/60/8360d0a9acb166c1dc300f6c52428d33ef7293c7af09ef2c75b64feb833c/python_gdcm-3.2.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:86c253a90eda104b01328d58e0273a9f50633969ae8a85837c08db03aebfde3f", size = 13244040, upload-time = "2025-09-11T18:05:52.661Z" },
     { url = "https://files.pythonhosted.org/packages/3a/3d/0e089e139135a3de2135ef57b26e2ce2d8b5da345cfd74f0ad74db0206d3/python_gdcm-3.2.1-cp314-cp314-win_amd64.whl", hash = "sha256:dafa164306e65b4b8220a3783df1944b1b6f9492d657404f1cc880177d8585fe", size = 34706044, upload-time = "2025-09-11T18:05:57.419Z" },
-]
-
-[[package]]
-name = "radforge-ai"
-version = "0.1.0"
-source = { editable = "packages/radforge-ai" }
-dependencies = [
-    { name = "radforge-core" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "radforge-core", editable = "packages/radforge-core" }]
-
-[[package]]
-name = "radforge-core"
-version = "0.1.0"
-source = { editable = "packages/radforge-core" }
-dependencies = [
-    { name = "highdicom" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "py7zr" },
-    { name = "pydicom" },
-    { name = "pyjpegls" },
-    { name = "pylibjpeg" },
-    { name = "pylibjpeg-openjpeg" },
-    { name = "python-gdcm" },
-    { name = "unrar2-cffi" },
-]
-
-[package.optional-dependencies]
-qa = [
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-vtk = [
-    { name = "vtk" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "highdicom", specifier = ">=0.28.1,<0.29" },
-    { name = "numpy", specifier = ">=2.4.3,<3" },
-    { name = "py7zr", specifier = ">=1.1.3" },
-    { name = "pydicom", specifier = "==3.0.2" },
-    { name = "pyjpegls", specifier = "==1.5.1" },
-    { name = "pylibjpeg", specifier = "==2.1.0" },
-    { name = "pylibjpeg-openjpeg", specifier = "==2.5.0" },
-    { name = "python-gdcm", specifier = "==3.2.1" },
-    { name = "scipy", marker = "extra == 'qa'", specifier = ">=1.14" },
-    { name = "unrar2-cffi", specifier = "==0.5.0" },
-    { name = "vtk", marker = "extra == 'vtk'", specifier = ">=9.5" },
-]
-provides-extras = ["qa", "vtk"]
-
-[[package]]
-name = "radforge-pacs"
-version = "0.1.0"
-source = { editable = "packages/radforge-pacs" }
-dependencies = [
-    { name = "pynetdicom" },
-    { name = "radforge-core" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "pynetdicom", specifier = "==3.0.4" },
-    { name = "radforge-core", editable = "packages/radforge-core" },
-]
-
-[[package]]
-name = "radforge-workspace"
-version = "0.1.0"
-source = { virtual = "." }
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "radforge-ai" },
-    { name = "radforge-core" },
-    { name = "radforge-pacs" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.4" },
-    { name = "radforge-ai", editable = "packages/radforge-ai" },
-    { name = "radforge-core", editable = "packages/radforge-core" },
-    { name = "radforge-pacs", editable = "packages/radforge-pacs" },
 ]
 
 [[package]]

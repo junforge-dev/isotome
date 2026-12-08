@@ -1,5 +1,5 @@
 [project]
-name = "radforge-workspace"
+name = "isotome-workspace"
 version = "0.1.0"
 description = "Headless medical imaging computation, PACS, and AI workspace."
 license = "Apache-2.0"
@@ -8,9 +8,9 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "radforge-core",
-    "radforge-pacs",
-    "radforge-ai",
+    "isotome-core",
+    "isotome-pacs",
+    "isotome-ai",
     "pytest>=8.4",
 ]
 
@@ -18,9 +18,9 @@ dev = [
 members = ["packages/*"]
 
 [tool.uv.sources]
-radforge-core = { workspace = true }
-radforge-pacs = { workspace = true }
-radforge-ai = { workspace = true }
+isotome-core = { workspace = true }
+isotome-pacs = { workspace = true }
+isotome-ai = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/junforge-dev/radforge/contracts/volume_v1.schema.json",
-  "title": "RadForge volume-v1 Hybrid-Volume Contract",
+  "$id": "https://github.com/l5769389/isotome/contracts/volume_v1.schema.json",
+  "title": "Isotome volume-v1 Hybrid-Volume Contract",
   "type": "object",
   "required": [
     "protocol",
