@@ -1,0 +1,89 @@
+# Isotome (衡层)
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+**无头（Headless）、确定性的 Python 医学影像计算、PACS 与本地 AI 共享内核**
+
+`Apache-2.0` · `Python 3.11–3.14` · `uv workspace` · 零 Qt / FastAPI / UI 依赖
+
+Isotome 是面向医学影像应用单一真值源（Single Source of Truth）的核心计算库，同时支撑原生 Qt 6 桌面工作站 **[VoxPlane](https://github.com/junforge-dev/voxplane)** 与跨平台 C/S 工作站 **[DicomVision](https://github.com/junforge-dev/DicomVisionClient)**（[Server](https://github.com/junforge-dev/DicomVisionServer) · [iOS](https://github.com/junforge-dev/DicomVisionIOS)）。
+
+## 设计原则
+
+- **完全无头与界面无关**：不依赖任何 Qt、FastAPI、Electron 或浏览器运行时；全部影像几何、编解码、PACS 协议与本地 AI 监管逻辑均可直接在 CLI、桌面引擎与 Web 服务中运行。
+- **规范的患者空间（LPS）几何**：在 2D、MPR、CPR、VOI 与混合体数据传输中强制执行显式 4x4 LPS 仿射矩阵与 KJI `(slice, row, col)` / IJK `(col, row, slice)` 网格契约。
+- **跨语言黄金校验基线**：通过 [`contracts/`](contracts/README.md) 提供版本化 JSON Schema 与精确数值真值基线，保证 Python 后端与 WebGL2 / Metal 客户端渲染口径一致。
+- **有界且安全的执行模型**：在重计算前校验压缩包路径安全、条目上限、NRRD 预分配上限（`ExchangeLimits`）、HU/掩膜合法性及受控的本地 AI 子进程生命周期。
+
+## 架构总览
+
+```mermaid
+flowchart TB
+    A1["VoxPlane (Qt 6 / OpenGL Workstation)"] --> P1["isotome-ai"]
+    A1 --> P2["isotome-pacs"]
+    A1 --> P3["isotome-core"]
+    A2["DicomVisionServer (FastAPI / VTK Backend)"] --> P1
+    A2 --> P2
+    A2 --> P3
+    A3["Custom Python / Research Pipelines"] --> P3
+    P1 --> P3
+    P2 --> P3
+    P3 -. "Verified against" .-> C["contracts/ (slice-v1, volume-v1, geometry_and_quant_v1)"]
+```
+
+## 包结构与模块索引
+
+| 子包 | 版本 | 依赖与可选特性 | 核心职责与主要模块 |
+| --- | --- | --- | --- |
+| [`isotome-core`](packages/isotome-core) | `0.1.0` | 核心：`pydicom`, `highdicom`, `numpy`, `pyjpegls`, `pylibjpeg`, `pylibjpeg-openjpeg`, `python-gdcm`, `py7zr`, `unrar2-cffi`<br>可选：`qa` (`scipy>=1.14`), `vtk` (`vtk>=9.5`) | • **导入与编解码**：`pixel_codecs`, `codec_check`, `dicom_loader`, `dicom_scanner`, `dicom_tag_reader`, `local_import`, `series_import`, `rar_archive`, `enhanced_frames`, `mr_frames`<br>• **几何、重采样与体数据**：`geometry_2d`, `patient_orientation`, `sampling`, `mpr_reslicer`, `mpr_rotation`, `mpr_voi`, `cpr_geometry`, `cpr_reslicer`, `cpr_session`, `volume_manager`, `volume_sampling`, `volume_edit`, `volume_render_data`, `volume_view`<br>• **定量与显示映射**：`ct`, `ct_display`, `mr`, `pet`, `pet_quantification`, `pet_fusion`, `pet_reconstruction`, `pet_timing`, `scalar_display`, `display_mapping`, `color_image`, `color_maps`, `pseudocolor`, `presets/*`<br>• **物理 QA**：`bead_mtf`, `mtf_quality`, `ramp_fwhm`, `water_qa`<br>• **分割、测量与交换导出**：`segmentation_masks`, `segmentation_refine`, `segmentation_import`, `segmentation_display`, `connected_components`, `nrrd_exchange`, `freehand_roi`, `curve_geometry`, `measurement_geometry`, `measurement_format`, `measurement_hit_test`, `sr`, `gsps`, `deidentify`, `dicom_anonymizer`, `confidentiality_profile`, `dicom_results`, `errors`, `messages`, `render_cancellation` |
+| [`isotome-pacs`](packages/isotome-pacs) | `0.1.0` | `isotome-core`, `pynetdicom` | • **DICOMweb 与 DIMSE**：`dicomweb`, `dimse_client`, `dimse_receiver`（`C-ECHO`, `C-FIND`, `C-GET`, `C-MOVE`）, `client`, `config`, `importer`, `transport` |
+| [`isotome-ai`](packages/isotome-ai) | `0.1.0` | `isotome-core` | • **本地 AI 监管与预处理**：`managed_ai`, `model_download`, `process_supervisor`, `posix_inference_supervisor`, `windows_inference_job`, `windows_slot`, `local_inference_process`, `ai_tasks`, `ct_pixels`, `ct_inference`, `ct_analysis_state`<br>• **任务桥接与组学**：`local_segmentation`, `local_segmentation_environment`, `existing_totalseg`, `totalsegmentator_bridge`, `renal_cysts`, `nodule_detection`, `nodule_detection_bridge`, `ct_radiomics`, `radiomics_bridge` |
+
+## 跨语言契约（`contracts/`）
+
+机器可读的 Schema 与跨端数值校验夹具集中维护于 [`contracts/`](contracts/README.md)：
+
+| 文件 | 用途 |
+| --- | --- |
+| [`contracts/slice_v1.schema.json`](contracts/slice_v1.schema.json) | 版本化 `slice-v1` 与 `Remote` 切片头契约，覆盖 `planar`（4x4 LPS 仿射）、`curved`（CPR 展开图）与 `unreferenced`（源图像绑定 Stack）三种几何形态，以及 `frameId`、`dataVersion`、`generation` 与 `maskPlane` 绑定。 |
+| [`contracts/volume_v1.schema.json`](contracts/volume_v1.schema.json) | 版本化 `volume-v1` 体传输头契约，覆盖 KJI 维度（`shapeKji`、`fullShapeKji`、`lodStrideKji`）、4x4 LPS 仿射（`kjiToPatient`、`patientToKji`）、定标极性（`unit`、`rescaleSlope`、`rescaleIntercept`、`monochrome1`）与 `quantitativeFullResRequired`。 |
+| [`contracts/geometry_and_quant_v1.json`](contracts/geometry_and_quant_v1.json) | 黄金数值基线：绝对 LPS 像素中心映射校验（`(col=3, row=2) -> (11.2, 21.8, 30.0) mm`）、KJI/IJK 仿射换算、41 点高斯斜坡线 FWHM 真值基线（`2.83611 mm`）、重复 `SOPInstanceUID` 冲突夹具与 NRRD `ExchangeLimits` 边界定义。 |
+
+## 安装与集成
+
+### 通过 `uv` 引用（`pyproject.toml`）
+
+```toml
+[project]
+dependencies = [
+    "isotome-core[qa]",
+    "isotome-pacs",
+    "isotome-ai",
+]
+
+[tool.uv.sources]
+isotome-core = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-core", tag = "v0.1.0" }
+isotome-pacs = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-pacs", tag = "v0.1.0" }
+isotome-ai = { git = "https://github.com/junforge-dev/isotome.git", subdirectory = "packages/isotome-ai", tag = "v0.1.0" }
+```
+
+### 通过 `pip` 安装
+
+```bash
+pip install "isotome-core[qa] @ git+https://github.com/junforge-dev/isotome.git@v0.1.0#subdirectory=packages/isotome-core"
+```
+
+## 开发与验证
+
+```bash
+uv sync
+uv run pytest
+```
+
+## 适用范围与声明
+
+Isotome 提供面向医学影像软件、定量 QA 工具与科研流水线的底层计算能力，本身并非获批医疗器械或独立临床诊断产品；上层应用须自行承担临床验证、合规审批与人工复核责任。
+
+## 开源许可
+
+基于 Apache License 2.0 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
