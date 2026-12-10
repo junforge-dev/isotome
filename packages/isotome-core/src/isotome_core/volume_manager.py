@@ -12,6 +12,7 @@ from isotome_core.ct import ct_dataset_supports_hu
 from isotome_core.dicom_loader import DicomLoader, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.source_identity import file_revision
+from isotome_core.pet_grid import PetGridPlan, plan_pet_grid, resample_pet_planes
 from isotome_core.model import (
     DicomInstanceMeta,
     DicomSeriesRecord,
@@ -149,19 +150,29 @@ class VolumeManager:
 
 
     @classmethod
-    def validate_reconstruction_grid(cls, series: DicomSeriesRecord) -> None:
-        """Check the native grid without opening pixel files or reserving a volume."""
+    def validate_reconstruction_grid(
+        cls, series: DicomSeriesRecord, *, allow_resampled_pet: bool = False,
+    ) -> PetGridPlan | None:
+        """Validate native source geometry by default, or plan a derived PET grid."""
         from isotome_core.volume_view import validate_volume_series
         cls._validate_instances(series.instances)
-        validate_volume_series(series)
         if len({item.frame_of_reference_uid for item in series.instances}) != 1:
             raise VolumeBuildError(_msg("text.0151"))
         first = series.instances[0]
         orientation = np.asarray(first.image_orientation_patient)
+        if not np.isfinite([first.pixel_spacing.row, first.pixel_spacing.column]).all() or min(
+                first.pixel_spacing.row, first.pixel_spacing.column) <= 0:
+            raise VolumeBuildError("Invalid DICOM PixelSpacing")
         for item in series.instances:
             check_render_cancelled()
             cls._validate_instance_geometry(item, first.rows, first.columns,
                                            first.pixel_spacing.row, first.pixel_spacing.column, orientation)
+        if allow_resampled_pet and series.modality.upper() == "PT":
+            from isotome_core.pet import validate_pet_2d_series
+            validate_pet_2d_series(series)
+            return plan_pet_grid(orientation, [item.image_position_patient for item in series.instances])
+        validate_volume_series(series)
+        return None
 
     def _build_volume(
         self,
@@ -177,9 +188,7 @@ class VolumeManager:
             raise VolumeBuildError(error)
         if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR" for i in instances):
             raise VolumeBuildError(_msg("viewer.colorVolumeUnsupported"))
-        from isotome_core.pet import validate_pet_2d_series
-        self.validate_reconstruction_grid(replace(series, instances=instances))
-        validate_pet_2d_series(series)
+        pet_grid = self.validate_reconstruction_grid(replace(series, instances=instances), allow_resampled_pet=True)
         first = instances[0]
 
 
@@ -196,67 +205,27 @@ class VolumeManager:
             np.cross(column_index_direction, row_index_direction)
         )
 
-        positioned_instances: list[
-            tuple[float, DicomInstanceMeta]
-        ] = []
-
-        for instance in instances:
-            check_render_cancelled()
-            position = np.asarray(
-                instance.image_position_patient,
-                dtype=np.float64,
-            )
-
-            # 将切片位置投影到切片法向量上。
-            spatial_position = float(
-                np.dot(position, slice_index_direction)
-            )
-
-            positioned_instances.append(
-                (spatial_position, instance)
-            )
-
-        positioned_instances.sort(
-            key=lambda item: item[0]
-        )
-
-        spatial_positions = np.asarray(
-            [
-                position
-                for position, _ in positioned_instances
-            ],
-            dtype=np.float64,
-        )
-
-        position_differences = np.diff(spatial_positions)
-
-        if np.any(np.abs(position_differences) < 1e-6):
-            raise VolumeBuildError(
-                "Series contains duplicate slice positions"
-            )
-
-        slice_spacing = float(
-            np.median(np.abs(position_differences))
-        )
-
-        if slice_spacing <= 0:
-            raise VolumeBuildError(
-                "Invalid slice spacing"
-            )
-
-        frames = _read_volume_frames(
-            tuple(instance for _, instance in positioned_instances), series.modality.upper(),
-            series.pet_series_start,
-        )
+        if pet_grid is None:
+            positions = np.asarray([item.image_position_patient for item in instances])
+            distances = positions @ slice_index_direction
+            order = np.argsort(distances, kind="stable")
+            slice_spacing = float(np.median(np.diff(distances[order])))
+        else:
+            order = pet_grid.order
+            slice_spacing = pet_grid.slice_spacing
+        ordered = tuple(instances[index] for index in order)
+        frames = _read_volume_frames(ordered, series.modality.upper(), series.pet_series_start)
         volume_pixels = frames.pixels
-
-        first_ordered_instance = positioned_instances[0][1]
-        origin = first_ordered_instance.image_position_patient
-
-        if origin is None:
-            raise VolumeBuildError(
-                "First ordered instance has no position"
-            )
+        source_pixels = frames.source_pixels
+        if pet_grid is not None and pet_grid.requires_resampling:
+            # SUV conversion may vary by frame. Interpolate each calibrated domain,
+            # preserving the shared buffer when SUV is unavailable for the series.
+            volume_pixels = resample_pet_planes(frames.pixels, pet_grid)
+            if frames.source_pixels is frames.pixels:
+                source_pixels = volume_pixels
+            elif frames.source_pixels is not None:
+                source_pixels = resample_pet_planes(frames.source_pixels, pet_grid)
+        origin = ordered[0].image_position_patient
 
         return DicomVolume(
             modality_pixels=volume_pixels,
@@ -284,7 +253,7 @@ class VolumeManager:
             suv_pixels=volume_pixels if frames.value_meta.is_suv else None,
             suv_value_meta=frames.value_meta if frames.value_meta.is_suv else None,
             pixel_value_meta=frames.value_meta,
-            source_pixels=frames.source_pixels,
+            source_pixels=source_pixels,
             source_value_meta=frames.source_meta,
         )
 

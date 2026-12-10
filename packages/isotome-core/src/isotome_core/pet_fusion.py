@@ -12,22 +12,11 @@ from isotome_core.mpr_rotation import axis_angle_rotation_matrix
 
 
 def fusion_series_error(series):
-    from isotome_core.volume_view import validate_volume_series
     from isotome_core.volume_manager import VolumeManager
-    from isotome_core.pet import validate_pet_2d_series
     try:
         if series.modality.upper() not in ("CT", "PT"):
             raise ValueError(_msg('text.0260'))
-        validate_pet_2d_series(series)
-        validate_volume_series(series)
-        VolumeManager._validate_instances(series.instances)
-        first = series.instances[0]
-        for item in series.instances:
-            VolumeManager._validate_instance_geometry(item, first.rows, first.columns,
-                first.pixel_spacing.row, first.pixel_spacing.column,
-                np.asarray(first.image_orientation_patient))
-        if len({i.frame_of_reference_uid for i in series.instances}) != 1:
-            raise ValueError(_msg('text.0151'))
+        VolumeManager.validate_reconstruction_grid(series, allow_resampled_pet=True)
         return ""
     except (ValueError, RuntimeError, TypeError) as error:
         return _msg('fusion.invalidSource', detail=error_message(error))
