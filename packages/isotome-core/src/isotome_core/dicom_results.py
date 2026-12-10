@@ -8,6 +8,7 @@ Bounded batches retain overlaps; planar and volumetric reports are separate.
 from dataclasses import dataclass
 from copy import deepcopy
 from datetime import datetime
+from math import prod
 from pathlib import Path
 import shutil
 import tempfile
@@ -22,6 +23,7 @@ from pydicom.sr.codedict import codes
 from pydicom.uid import UID, generate_uid
 
 from isotome_core.messages import message as _msg
+from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.model.measure import (
     AngleMeasurement,
     LengthMeasurement,
@@ -142,11 +144,19 @@ def _frame_header(instance, cache):
     return dataset
 
 
-def _segment_description(result, number):
+def segment_display_color(description):
+    """Return the UI color for a DICOM segment without changing its encoded CIELab."""
+    if "RecommendedDisplayCIELabValue" not in description:
+        return "#ed55ed"
+    rgb = hd.color.CIELabColor.from_dicom_value(description.RecommendedDisplayCIELabValue).to_rgb(clip=True)
+    return "#" + "".join(f"{int(c):02x}" for c in rgb)
+
+
+def _segment_description(result, number, product_name):
     record, evaluation = result.record, result.evaluation
     algorithm = (
         hd.AlgorithmIdentificationSequence(
-            name="VoxPlane threshold in ROI",
+            name=f"{product_name} threshold in ROI"[:64],
             family=_code("THRESHOLD", "Threshold segmentation"),
             version="1",
             parameters={
@@ -187,11 +197,10 @@ def _segment_description(result, number):
         )
         description.SegmentNumber = number
         description.SegmentLabel = str(record["name"])[:64]
-        description.RecommendedDisplayCIELabValue = list(
-            hd.color.CIELabColor.from_rgb(
-                *(int(color[i : i + 2], 16) for i in (0, 2, 4))
-            ).value
-        )
+        if "color" in record and color.lower() != segment_display_color(description)[1:]:
+            description.RecommendedDisplayCIELabValue = list(
+                hd.color.CIELabColor.from_rgb(*(int(color[i:i+2], 16) for i in (0, 2, 4))).value
+            )
         description.TrackingUID = record.get("tracking_uid") or tracking_uid(
             record["id"]
         )
@@ -216,7 +225,12 @@ def _source_frame_uid(sources):
     return frame_uids[0]
 
 
-def build_segmentation(result, cache, number=1, *, additional=()):
+def build_segmentation(result, cache, number=1, *, additional=(), product_name="VoxPlane", software_version="1.2"):
+    for value in (product_name, software_version):
+        if not isinstance(value, str) or not value.strip() or len(value) > 64 or any(
+            ord(char) < 32 or char == "\\" for char in value
+        ):
+            raise ValueError("Invalid DICOM equipment name or software version")
     sources = source_headers(result.instances, cache)
     _source_frame_uid(sources)
     evaluation, record = result.evaluation, result.record
@@ -275,9 +289,10 @@ def build_segmentation(result, cache, number=1, *, additional=()):
             raise ValueError(_msg("results.emptySegment", name=item.record["name"]))
         selections.append(occupied + offset[0])
     selected = np.unique(np.concatenate(selections))
-    pixels = np.zeros(
-        (len(selected), geometry.rows, geometry.columns, len(results)), dtype=np.uint8
-    )
+    shape = (len(selected), geometry.rows, geometry.columns, len(results))
+    if prod(shape) > MAX_MASK_VOXELS:
+        raise ValueError(_msg("seg.tooLarge"))
+    pixels = np.zeros(shape, dtype=np.uint8)
     for n, (item, occupied) in enumerate(zip(results, selections, strict=True)):
         mask, offset = item.evaluation.mask, item.evaluation.offset
         pixels[
@@ -292,7 +307,7 @@ def build_segmentation(result, cache, number=1, *, additional=()):
         )
         for k in selected
     ]
-    descriptions = [_segment_description(item, n) for n, item in enumerate(results, 1)]
+    descriptions = [_segment_description(item, n, product_name) for n, item in enumerate(results, 1)]
     seg = hd.seg.Segmentation(
         source_images=sources,
         pixel_array=pixels,
@@ -302,15 +317,15 @@ def build_segmentation(result, cache, number=1, *, additional=()):
         series_number=900 + number,
         sop_instance_uid=generate_uid(),
         instance_number=1,
-        manufacturer="VoxPlane",
-        manufacturer_model_name="VoxPlane",
-        software_versions="1.2",
-        device_serial_number="VoxPlane",
+        manufacturer=product_name,
+        manufacturer_model_name=product_name,
+        software_versions=software_version,
+        device_serial_number=product_name,
         content_label="SEGMENTATION",
         content_description=(
             str(record["name"])[:64]
             if len(results) == 1
-            else "VoxPlane segmentation regions"
+            else f"{product_name} segmentation regions"[:64]
         ),
         pixel_measures=hd.PixelMeasuresSequence(
             [geometry.row_spacing, geometry.column_spacing],
@@ -322,7 +337,7 @@ def build_segmentation(result, cache, number=1, *, additional=()):
         omit_empty_frames=True,
     )
     seg.SpecificCharacterSet = "ISO_IR 192"
-    seg.SeriesDescription = "VoxPlane segmentation"
+    seg.SeriesDescription = f"{product_name} segmentation"[:64]
     seg.ContentCreatorName = ""  # Content Identification Macro: required Type 2.
     # Older SEG readers and highdicom's SR reference helper expect this macro
     # per frame. Both placements are legal; do not duplicate it in Shared FG.

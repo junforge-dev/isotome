@@ -1,5 +1,7 @@
 """Persistent binary masks on the original DICOM grid, independent of thresholds."""
 
+from math import prod
+from numbers import Integral
 from uuid import uuid4
 
 import numpy as np
@@ -110,6 +112,61 @@ def mask_record(volume, mask, offset, *, name, color="#ed55ed", phase=None, allo
         **metadata,
     )
     return record, evaluate_mask(volume, record)
+
+
+def _edit_bounds(evaluation, runs):
+    """Half-open native KJI bounds. Erasing outside a crop never expands it."""
+    geometry = evaluation.geometry
+    depth, rows, columns = geometry.slice_count, geometry.rows, geometry.columns
+    low = np.asarray(evaluation.offset, dtype=int).copy()
+    high = low + evaluation.mask.shape
+    for k, row, start, end, value in runs:
+        if (not all(isinstance(v, Integral) and not isinstance(v, bool) for v in (k, row, start, end))
+                or not isinstance(value, (bool, np.bool_)) or not 0 <= k < depth
+                or not 0 <= row < rows or not 0 <= start < end <= columns):
+            raise ValueError(_msg("results.geometryMismatch"))
+        if value:
+            low = np.minimum(low, (k, row, start))
+            high = np.maximum(high, (k + 1, row + 1, end))
+    return low, high
+
+
+def segmentation_edit_voxels(evaluation, runs):
+    """Number of voxels in the crop required to apply this ordered run sequence."""
+    low, high = _edit_bounds(evaluation, runs)
+    return prod(map(int, high - low))
+
+
+def apply_mask_runs(volume, record, evaluation, runs, *, max_voxels=MAX_MASK_VOXELS):
+    """Apply (slice, row, start, exclusive end, bool) runs in order on the native grid."""
+    if volume.geometry != evaluation.geometry or record["series"] != volume.series_uid:
+        raise ValueError(_msg("results.geometryMismatch"))
+    runs = tuple(runs)
+    if not runs:
+        return record, evaluation
+    low, high = _edit_bounds(evaluation, runs)
+    size = prod(map(int, high - low))
+    if not 0 < size <= max_voxels or size > MAX_MASK_VOXELS:
+        raise ValueError(_msg("seg.tooLarge"))
+    mask = np.zeros(tuple(high - low), dtype=bool)
+    offset = evaluation.offset - low
+    original = mask[tuple(slice(a, a + length) for a, length in zip(offset, evaluation.mask.shape))]
+    original[:] = evaluation.mask
+    for k, row, start, end, value in runs:
+        if low[0] <= k < high[0] and low[1] <= row < high[1]:
+            left, right = max(start, low[2]), min(end, high[2])
+            if left < right:
+                mask[k-low[0], row-low[1], left-low[2]:right-low[2]] = value
+    if np.array_equal(original, evaluation.mask) and mask.sum() == evaluation.mask.sum():
+        return record, evaluation
+    updated, result = mask_record(volume.in_unit(record["unit"]), mask, low, name=record["name"],
+                                  color=record["color"], phase=record.get("phase"))
+    # Keep display settings and imported terminology/tracking. The changed mask
+    # has new bounds and statistics and must be exported as manually edited.
+    updated_record = dict(record, mask_origin="manual")
+    for name in ("mask", "mask_offset", "mask_affine", "region", "depthMax", "normalSpacing"):
+        updated_record[name] = updated[name]
+    return updated_record, result
 
 
 def native_roi_plane(volume, frame):

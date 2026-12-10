@@ -1,16 +1,78 @@
 """Read binary SEG into source-linked native masks, never into ordinary images."""
 
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-import highdicom as hd
 import numpy as np
 import pydicom
 from pydicom.uid import SegmentationStorage, UID
 
-from isotome_core.dicom_results import source_headers
+from isotome_core.dicom_results import source_headers, segment_display_color
+from isotome_core.dicom_scanner import DicomFolderScanner, stack_phase_key
+from isotome_core.model import DicomInstanceMeta, DicomSeriesRecord, DicomVolume
+from isotome_core.source_identity import file_revision
+from isotome_core.volume_manager import VolumeManager
 from isotome_core.segmentation_masks import mask_record
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.messages import message as _msg
+
+
+@dataclass(frozen=True)
+class SegmentationSource:
+    series: DicomSeriesRecord
+    instances: tuple[DicomInstanceMeta, ...]
+    volume: DicomVolume
+
+
+def load_segmentation_source(paths, *, series_uid, phase_identifier=None,
+                             frame_references=(), max_voxels=MAX_MASK_VOXELS):
+    """Load one native source grid from registered DICOM files, never other files in their folder.
+
+    Sparse (SOPInstanceUID, one-based frame number or None) references identify a
+    complete source phase. Ambiguous groups, resampled PET grids, and sources
+    exceeding the smaller of the caller's and core's voxel budgets are rejected.
+    """
+    paths = tuple(dict.fromkeys(Path(p) for p in paths))
+    if not paths:
+        raise ValueError(_msg("seg.wrongSource"))
+    revisions = tuple(file_revision(path) for path in paths)
+    snapshot, = DicomFolderScanner().scan_files(paths, folder=paths[0].parent, can_publish=lambda: False)
+    source_uids = {instance.series_instance_uid for record in snapshot.series for instance in record.instances}
+    if snapshot.skipped_file_count > snapshot.duplicate_file_count or len(source_uids) != 1:
+        raise ValueError(_msg("seg.wrongSource"))
+    references = set(frame_references)
+    candidates = []
+    for record in snapshot.series:
+        if series_uid != record.series_instance_uid and series_uid not in source_uids:
+            continue
+        groups = {}
+        for item in record.instances:
+            groups.setdefault(stack_phase_key(item, record), []).append(item)
+        for key, members in groups.items():
+            if key is None:
+                continue  # Declared phases without enough metadata to identify them.
+            if phase_identifier is not None and not any(
+                name in ("TemporalPositionIdentifier", "TemporalPositionIndex") and value == phase_identifier
+                for name, value in key
+            ):
+                continue
+            frames = {(i.sop_instance_uid, None if i.frame_index is None else i.frame_index + 1) for i in members}
+            if references <= frames:
+                candidates.append(replace(record, instances=tuple(members), phases=()))
+    if len(candidates) != 1:
+        raise ValueError(_msg("seg.wrongPhase"))
+    record = candidates[0]
+    VolumeManager.validate_reconstruction_grid(record)
+    voxels = len(record.instances) * record.rows * record.columns
+    if not 0 < voxels <= max_voxels or voxels > MAX_MASK_VOXELS:
+        raise ValueError(_msg("seg.tooLarge"))
+    headers = source_headers(record.instances, {})
+    if not all(UID(str(h.get("FrameOfReferenceUID", ""))).is_valid for h in headers):
+        raise ValueError(_msg("results.invalidReferenceUID"))
+    volume = VolumeManager().get_or_build(record)
+    if revisions != tuple(file_revision(path) for path in paths):
+        raise ValueError(_msg("results.changedSource"))
+    return SegmentationSource(record, record.instances, volume)
 
 
 def _functional(group, shared, name):
@@ -283,12 +345,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
         if mask is None or not mask.any():
             raise ValueError(_msg("results.emptySegment", name=name))
         lo = bounds[number][0]
-        color = "#ed55ed"
-        if "RecommendedDisplayCIELabValue" in description:
-            rgb = hd.color.CIELabColor.from_dicom_value(
-                description.RecommendedDisplayCIELabValue
-            ).to_rgb(clip=True)
-            color = "#" + "".join(f"{int(c):02x}" for c in rgb)
+        color = segment_display_color(description)
         tracking = str(description.get("TrackingUID", ""))
         metadata = dict(
             mask_origin="imported",
