@@ -156,6 +156,9 @@ class VolumeManager:
         """Validate native source geometry by default, or plan a derived PET grid."""
         from isotome_core.volume_view import validate_volume_series
         cls._validate_instances(series.instances)
+        if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR"
+               for i in series.instances):
+            raise VolumeBuildError(_msg("viewer.colorVolumeUnsupported"))
         if len({item.frame_of_reference_uid for item in series.instances}) != 1:
             raise VolumeBuildError(_msg("text.0151"))
         first = series.instances[0]
@@ -186,8 +189,6 @@ class VolumeManager:
         from isotome_core.ct import ct_series_error
         if error := ct_series_error(replace(series, instances=instances), volume=True):
             raise VolumeBuildError(error)
-        if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR" for i in instances):
-            raise VolumeBuildError(_msg("viewer.colorVolumeUnsupported"))
         pet_grid = self.validate_reconstruction_grid(replace(series, instances=instances), allow_resampled_pet=True)
         first = instances[0]
 

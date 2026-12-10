@@ -10,6 +10,11 @@ from typing import Iterable
 import numpy as np
 from pydicom.dataset import Dataset
 
+from isotome_core.pet_timing import (
+    dataset_utc_offset, pet_scan_start, pet_scan_start_candidate,
+    radiopharmaceutical_start_datetime, scan_start_key,
+)
+
 PET_UNIT_SOURCE = "source"
 PET_UNIT_KBQML = "kBqml"
 PET_UNIT_SUV_BW = "SUVbw"
@@ -196,39 +201,17 @@ def _whole_body_start(dataset: Dataset) -> bool:
 
 
 def _start_candidate(dataset: Dataset, *, allow_series: bool) -> datetime | None:
-    offset = _parse_timezone_offset(getattr(dataset, "TimezoneOffsetFromUTC", None))
-
-    def date_time(date_tag: str, time_tag: str):
-        date, time = getattr(dataset, date_tag, None), getattr(dataset, time_tag, None)
-        return _parse_dicom_datetime(date, time, default_timezone=offset) if date and time else None
-
-    acquisition = (
-        _parse_dicom_datetime(getattr(dataset, "AcquisitionDateTime", None), default_timezone=offset)
-        or date_time("AcquisitionDate", "AcquisitionTime")
-    )
-    series = date_time("SeriesDate", "SeriesTime")
-    explicit = getattr(dataset, "DecayCorrectionDateTime", None)
-    reference = _parse_dicom_datetime(explicit, default_timezone=offset) if explicit else None
     try:
-        if explicit and (reference is None or (acquisition is not None and reference > acquisition)):
-            return None
-        if series is not None and acquisition is not None and series <= acquisition:
-            if reference is not None and series != reference:
-                return None
-            if allow_series or reference is not None:
-                return series
-    except TypeError:
+        return pet_scan_start(dataset, dataset_utc_offset(dataset), check_all_beds=allow_series)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return reference
 
 
 def whole_body_reference_key(dataset: Dataset) -> str | None:
-    if not _whole_body_start(dataset):
+    """Series-wide comparison key for START, including static multi-bed acquisitions."""
+    if str(dataset.get("DecayCorrection", "")).strip().upper() != "START":
         return None
-    candidate = _start_candidate(dataset, allow_series=True)
-    if candidate is None:
-        return ""
-    return (candidate.astimezone(timezone.utc) if candidate.tzinfo else candidate).isoformat()
+    return pet_scan_start_candidate(dataset)
 
 
 def resolve_decay_corrected_dose_bq(
@@ -259,62 +242,17 @@ def resolve_decay_corrected_dose_bq(
     if half_life is None or half_life <= 0.0:
         return None, "Missing or invalid radionuclide half-life"
 
-    dataset_timezone = _parse_timezone_offset(getattr(dataset, "TimezoneOffsetFromUTC", None))
-    injection_datetime = _parse_dicom_datetime(
-        getattr(radiopharmaceutical, "RadiopharmaceuticalStartDateTime", None),
-        default_timezone=dataset_timezone,
-    )
-    scan_datetime = _parse_dicom_datetime(
-        getattr(dataset, "AcquisitionDateTime", None),
-        default_timezone=dataset_timezone,
-    )
-    scan_date = (
-        getattr(dataset, "AcquisitionDate", None)
-        or getattr(dataset, "SeriesDate", None)
-        or getattr(dataset, "StudyDate", None)
-    )
-    if injection_datetime is None:
-        injection_datetime = _parse_dicom_datetime(
-            scan_date,
-            getattr(radiopharmaceutical, "RadiopharmaceuticalStartTime", None),
-            default_timezone=dataset_timezone,
-        )
-    if scan_datetime is None:
-        scan_datetime = _parse_dicom_datetime(
-            scan_date,
-            getattr(dataset, "AcquisitionTime", None)
-            or getattr(dataset, "SeriesTime", None)
-            or getattr(dataset, "StudyTime", None),
-            default_timezone=dataset_timezone,
-        )
-    if _whole_body_start(dataset) or getattr(dataset, "DecayCorrectionDateTime", None) or series_reference is not None:
-        scan_datetime = _start_candidate(dataset, allow_series=bool(series_reference))
-        if (
-            scan_datetime is None
-            or (
-                series_reference is not None
-                and (not series_reference or series_reference != whole_body_reference_key(dataset))
-            )
-        ):
+    try:
+        offset = dataset_utc_offset(dataset)
+        scan = pet_scan_start(dataset, offset, check_all_beds=series_reference is not None)
+        if scan is None or (series_reference is not None and scan_start_key(scan) != series_reference):
             return None, "Missing or inconsistent PET decay reference time"
-        if not getattr(radiopharmaceutical, "RadiopharmaceuticalStartDateTime", None):
-            injection_datetime = (
-                _parse_dicom_datetime(
-                    scan_datetime.strftime("%Y%m%d"),
-                    getattr(radiopharmaceutical, "RadiopharmaceuticalStartTime", None),
-                    default_timezone=dataset_timezone,
-                )
-                if getattr(radiopharmaceutical, "RadiopharmaceuticalStartTime", None)
-                else None
-            )
-    if injection_datetime is None or scan_datetime is None:
-        return None, "Missing injection or acquisition time"
-    if (injection_datetime.tzinfo is None) != (scan_datetime.tzinfo is None):
+        injection = radiopharmaceutical_start_datetime(radiopharmaceutical, scan, offset)
+        if injection is None:
+            return None, "Missing injection or acquisition time"
+        elapsed_seconds = (scan - injection).total_seconds()
+    except (TypeError, ValueError, OverflowError):
         return None, "Injection and reference time offsets are inconsistent"
-    if injection_datetime > scan_datetime and not getattr(radiopharmaceutical, "RadiopharmaceuticalStartDateTime", None):
-        injection_datetime -= timedelta(days=1)
-
-    elapsed_seconds = (scan_datetime - injection_datetime).total_seconds()
     if elapsed_seconds < 0.0 or elapsed_seconds > 14 * 24 * 3600:
         return None, "Injection and acquisition times are inconsistent"
     return float(dose) * exp(-log(2.0) * elapsed_seconds / float(half_life)), None

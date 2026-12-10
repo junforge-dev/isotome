@@ -92,7 +92,9 @@ def pet_scan_start(
             candidates.add(reference)
     series_type = dataset.get("SeriesType", ())
     first_type = series_type if isinstance(series_type, str) else next(iter(series_type), "")
-    static = str(first_type).upper() == "STATIC"
+    # Standalone scalar callers can supply acquisition metadata without a SeriesType.
+    # Whole-body beds always require a shared reference. Importers check IOD eligibility.
+    static = str(first_type).strip().upper() in ("", "STATIC")
     # Accept an earlier SeriesTime alone only when the scanner will check
     # this candidate against the other beds in the same series.
     if acquisition is not None and series is not None and series <= acquisition:
