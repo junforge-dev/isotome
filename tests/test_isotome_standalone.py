@@ -471,13 +471,14 @@ def test_nrrd_exchange_limits_reject_before_allocation_without_partial_files(tmp
     assert list(out_dir.iterdir()) == []
 
 
-def test_duplicate_sop_instance_uid_conflicts_preserved_regardless_of_order(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shared_file_meta", [False, True])
+def test_duplicate_sop_instance_uid_conflicts_preserved_regardless_of_order(tmp_path: Path, shared_file_meta: bool) -> None:
     case = GOLDEN["duplicate_sop_identity_case"]
     paths: list[Path] = []
     for idx, entry in enumerate(case["instances"]):
         file_meta = FileMetaDataset()
         file_meta.MediaStorageSOPClassUID = CTImageStorage
-        file_meta.MediaStorageSOPInstanceUID = entry["media_storage_sop_instance_uid"]
+        file_meta.MediaStorageSOPInstanceUID = case["sop_instance_uid"] if shared_file_meta else entry["media_storage_sop_instance_uid"]
         file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 
         path = tmp_path / f"slice_{idx}.dcm"
@@ -509,10 +510,9 @@ def test_duplicate_sop_instance_uid_conflicts_preserved_regardless_of_order(tmp_
         assert len(result.series) == 1
         instances = result.series[0].instances
         assert len(instances) == 2
-        assert {inst.media_storage_sop_instance_uid for inst in instances} == {
-            "2.25.101",
-            "2.25.102",
-        }
+        expected_meta = {case["sop_instance_uid"]} if shared_file_meta else {"2.25.101", "2.25.102"}
+        assert {inst.media_storage_sop_instance_uid for inst in instances} == expected_meta
+        assert len({inst.frame_identity for inst in instances}) == 2
         assert [inst.image_position_patient[2] for inst in instances] == [3.0, 6.0]
 
 
@@ -543,6 +543,11 @@ def test_sr_builder_enhanced_and_comprehensive_3d() -> None:
         metadata=SrDocumentMetadata(manufacturer="Isotome", coding_scheme="99ISOTOME"),
     )
     ds_2d = pydicom.dcmread(io.BytesIO(raw_2d))
+    assert ds_2d.PatientID == "PAT-01"
+    for tag in ("PatientBirthDate", "PatientSex", "ReferringPhysicianName", "AccessionNumber",
+                "StudyID", "StudyDate", "StudyTime", "ReferencedPerformedProcedureStepSequence",
+                "PerformedProcedureCodeSequence"):
+        assert tag in ds_2d and ds_2d.data_element(tag).is_empty
     assert ds_2d.SOPClassUID == EnhancedSRStorage
     nums = [item for item in ds_2d.ContentSequence[0].ContentSequence if item.ValueType == "NUM"]
     assert any(item.MeasuredValueSequence[0].MeasurementUnitsCodeSequence[0].CodeValue == "deg" for item in nums)

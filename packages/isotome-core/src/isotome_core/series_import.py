@@ -2,11 +2,18 @@
 from dataclasses import replace
 
 from isotome_core.dicom_scanner import _build_series_from_map
+from isotome_core.source_identity import SourceFrameIndex
 
 
 def _phase_sources(phase):
-    return frozenset((i.study_instance_uid, i.series_instance_uid, *i.frame_identity)
-                     for i in phase.instances)
+    identities = set()
+    for instance in phase.instances:
+        prefix = (instance.study_instance_uid, instance.series_instance_uid)
+        identities.add((*prefix, *instance.frame_identity))
+        # Discovering a UID collision adds a digest to the original frame's
+        # identity. Its same file still establishes continuity for open tabs.
+        identities.add((*prefix, instance.sop_instance_uid, instance.path, instance.frame_index))
+    return frozenset(identities)
 
 
 def preserve_phase_identifiers(series, previous_phases):
@@ -76,7 +83,7 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     if not affected:
         return replace(result, series=_preserve_series_phase_identifiers(result.series, reference),
                        incoming_series_uids=frozenset(incoming_uids))
-    grouped = {}
+    sources = SourceFrameIndex()
     # Reconsider the affected studies so newly imported phase peers can link
     # across batches, using the scanner's same geometry/temporal checks.
     # A restored catalog may contain only one member of a temporal group;
@@ -84,20 +91,14 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     for series in affected:
         for group in (series, *series.phases):
             for instance in group.instances:
-                key = (instance.study_instance_uid, instance.series_instance_uid)
-                grouped.setdefault(key, {})[instance.frame_identity] = instance
+                sources.add(instance)
     existing_files, new_files = set(), set()
     for series in result.series:
         for instance in series.instances:
-            key = (instance.study_instance_uid, instance.series_instance_uid)
-            combined = grouped.setdefault(key, {})
-            files = existing_files if instance.frame_identity in combined else new_files
-            files.add(instance.file_identity)
-            combined[instance.frame_identity] = instance
-    # An enhanced file is already present only when all incoming frames were
-    # loaded before this batch, even if the file spans several display groups.
-    rebuilt = _build_series_from_map(
-        {key: list(instances.values()) for key, instances in grouped.items()})
+            files = new_files if sources.add(instance, refresh=True) else existing_files
+            files.add(instance.path)
+    # An enhanced object is an existing file only if every incoming frame existed.
+    rebuilt = _build_series_from_map(sources.series_map())
     stable = _preserve_series_phase_identifiers(rebuilt, reference)
     return replace(result, series=[series for series in stable
         if series.series_instance_uid in incoming_uids

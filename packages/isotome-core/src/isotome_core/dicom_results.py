@@ -61,6 +61,8 @@ def _code(value, meaning):
 def source_headers(instances, cache):
     result = {}
     for instance in instances:
+        if instance.content_digest:
+            raise ValueError(_msg("results.ambiguousFrame"))
         path = Path(instance.path)
         if path not in cache:
             dataset = pydicom.dcmread(path, stop_before_pixels=True)
@@ -114,7 +116,10 @@ def source_headers(instances, cache):
                 or not np.allclose(np.asarray(actual, dtype=float), expected, atol=1e-5)
             ):
                 raise ValueError(_msg("results.changedSource"))
-        result[str(dataset.SOPInstanceUID)] = dataset
+        uid = str(dataset.SOPInstanceUID)
+        if uid in result and result[uid] is not dataset:
+            raise ValueError(_msg("results.ambiguousFrame"))
+        result[uid] = dataset
     if not result:
         raise ValueError(_msg("results.invalidSource"))
     if len({str(d.StudyInstanceUID) for d in result.values()}) != 1:

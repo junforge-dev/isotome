@@ -136,6 +136,14 @@ def build_measurement_sr_bytes(
             if value not in (None, ""):
                 setattr(dataset, attribute, value)
 
+    # Type 2 elements are required even when their source values are unknown.
+    for attribute in ("PatientName", "PatientID", "PatientBirthDate", "PatientSex",
+                      "StudyID", "AccessionNumber", "ReferringPhysicianName", "StudyDate", "StudyTime"):
+        if attribute not in dataset:
+            setattr(dataset, attribute, "")
+    dataset.ReferencedPerformedProcedureStepSequence = Sequence([])
+    dataset.PerformedProcedureCodeSequence = Sequence([])
+
     content_date = now.strftime("%Y%m%d")
     content_time = now.strftime("%H%M%S")
     dataset.SpecificCharacterSet = "ISO_IR 192"
@@ -152,10 +160,6 @@ def build_measurement_sr_bytes(
     dataset.ContentTime = content_time
     dataset.InstanceCreationDate = content_date
     dataset.InstanceCreationTime = content_time
-    if not getattr(dataset, "StudyDate", None):
-        dataset.StudyDate = content_date
-    if not getattr(dataset, "StudyTime", None):
-        dataset.StudyTime = content_time
     dataset.CompletionFlag = "COMPLETE"
     dataset.VerificationFlag = "UNVERIFIED"
     dataset.ValueType = "CONTAINER"

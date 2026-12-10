@@ -95,15 +95,18 @@ class DicomInstanceMeta:
     ct_hu_supported: bool = False
     pet_scan_start_candidate: str = ""
 
-    @property
-    def file_identity(self) -> tuple[str, str]:
-        # Some exports reuse the dataset UID while retaining distinct file-meta
-        # UIDs. Keep both source values; never rewrite the diagnostic metadata.
-        return (self.sop_instance_uid,
-                self.media_storage_sop_instance_uid or self.sop_instance_uid)
+    # Set only to distinguish files that share both DICOM UID fields.
+    content_digest: str = ""
 
     @property
-    def frame_identity(self) -> tuple[str, str, int | None]:
+    def file_identity(self) -> tuple[str, ...]:
+        # Some exports reuse the dataset UID while retaining distinct file-meta
+        # UIDs. Keep both source values; never rewrite the diagnostic metadata.
+        identity = (self.sop_instance_uid, self.media_storage_sop_instance_uid or self.sop_instance_uid)
+        return (*identity, self.content_digest) if self.content_digest else identity
+
+    @property
+    def frame_identity(self) -> tuple[str | int | None, ...]:
         return (*self.file_identity, self.frame_index)
 
     def phase_value(self, keyword: str) -> int | float | str | None:

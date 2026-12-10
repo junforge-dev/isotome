@@ -231,8 +231,8 @@ class DicomLoader:
     def read_frame(self, instance_path, frame_index=None):
         from isotome_core.enhanced_frames import frame_metadata, is_enhanced_image
         from isotome_core.pixel_codecs import decode_pixels
-        stat = instance_path.stat()
-        source = (str(instance_path), stat.st_size, stat.st_mtime_ns)
+        from isotome_core.source_identity import file_revision
+        source = file_revision(instance_path)
         key = (*source, frame_index)
         if key not in self._decoded:
             if source not in self._headers:
@@ -240,7 +240,7 @@ class DicomLoader:
                 # Avoid reparsing thousands of functional groups on every slice.
                 # Small Enhanced objects retain encoded bytes, never all decoded
                 # frames. Large objects stay on pydicom's indexed file path.
-                if is_enhanced_image(header) and stat.st_size <= 64 * 1024 * 1024:
+                if is_enhanced_image(header) and source.size <= 64 * 1024 * 1024:
                     header = pydicom.dcmread(instance_path)
                 self._headers[source] = header
                 while (len(self._headers) > 4 or sum(len(getattr(d, "PixelData", b""))
@@ -268,6 +268,8 @@ class DicomLoader:
                     dataset._voxplane_frame_index = frame_index
             validate_ct_dataset(dataset)
             validate_mr_dataset(dataset)
+            if file_revision(instance_path) != source:
+                raise ValueError(_msg("results.changedSource"))
             self._decoded[key] = (dataset, pixels)
             self._trim_decoded_cache()
         self._decoded.move_to_end(key)

@@ -11,6 +11,7 @@ import numpy as np
 from isotome_core.ct import ct_dataset_supports_hu
 from isotome_core.dicom_loader import DicomLoader, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
+from isotome_core.source_identity import file_revision
 from isotome_core.model import (
     DicomInstanceMeta,
     DicomSeriesRecord,
@@ -104,6 +105,8 @@ class VolumeManager:
 
         volume = self._build_volume(series, instances=instances)
         check_render_cancelled()
+        if fingerprint != series_fingerprint(replace(series, instances=instances)):
+            raise VolumeBuildError(_msg("results.changedSource"))
         volume.fingerprint = fingerprint
         self._volumes_by_series_uid[
             (series.series_instance_uid, phase_identifier)
@@ -511,10 +514,9 @@ def series_fingerprint(series: DicomSeriesRecord) -> str:
         # Enhanced frames share a file. Stat it once within this fingerprint,
         # but read it again on the next call to detect replaced source files.
         if item.path not in source_stats:
-            source_stats[item.path] = item.path.stat()
-        stat = source_stats[item.path]
+            source_stats[item.path] = file_revision(item.path)
         entries.append((item.sop_instance_uid, item.frame_index, item.image_position_patient,
                         item.image_orientation_patient, item.rows, item.columns,
                         item.pixel_spacing, item.frame_of_reference_uid,
-                        str(item.path), stat.st_size, stat.st_mtime_ns))
+                        source_stats[item.path]))
     return sha256(repr(entries).encode()).hexdigest()

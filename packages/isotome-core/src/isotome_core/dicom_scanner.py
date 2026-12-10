@@ -20,6 +20,7 @@ from isotome_core.model import (
     DicomSeriesRecord,
     PixelSpacing,
 )
+from isotome_core.source_identity import SourceFrameIndex
 from isotome_core.utils import (
     _as_float,
     _as_float_tuple,
@@ -720,9 +721,8 @@ class DicomFolderScanner:
         total_file_count = 0
         skipped_file_count = 0
         duplicate_file_count = 0
-        series_map: dict[tuple[str, str],list[DicomInstanceMeta]] = defaultdict(list)
-        instances: list[DicomInstanceMeta] = []
-        identities = set()
+        source_index = SourceFrameIndex()
+        file_count = 0
         seen = set()
         last_snapshot = time.monotonic()
         for file_path in files:
@@ -737,47 +737,43 @@ class DicomFolderScanner:
             instance = frames[0] if frames else None
             if instance is not None:
                 image_found(file_path)
-            identity = (instance.series_instance_uid, instance.file_identity) if instance else None
-            if instance is None or identity in identities:
-                skipped_file_count += 1
-                if instance is not None:
+            if frames:
+                new_frame = False
+                for frame in frames:
+                    new_frame = source_index.add(frame) or new_frame
+                if new_frame:
+                    file_count += 1
+                else:
                     duplicate_file_count += 1
+                    skipped_file_count += 1
             else:
-                identities.add(identity)
-                instances.append(instance)
+                skipped_file_count += 1
 
-                key = (
-                    instance.study_instance_uid,
-                    instance.series_instance_uid,
-                )
-
-                series_map[key].extend(frames)
-
-            progress(total_file_count, len(instances), skipped_file_count)
+            progress(total_file_count, file_count, skipped_file_count)
             if time.monotonic() - last_snapshot < snapshot_interval or not can_publish():
                 continue
             yield DicomFolderScanSnapshot(
                 folder=folder,
                 total_file_count=total_file_count,
-                dicom_file_count=len(instances),
-                skipped_file_count=total_file_count - len(instances),
+                dicom_file_count=file_count,
+                skipped_file_count=total_file_count - file_count,
                 duplicate_file_count=duplicate_file_count,
                 series=_build_series_from_map(
-                    series_map,
+                    source_index.series_map(),
                     link_cross_series=False,
                 ),
             )
             # Start the interval after aggregation/consumer work, not before it.
             last_snapshot = time.monotonic()
 
-        progress(total_file_count, len(instances), skipped_file_count)
+        progress(total_file_count, file_count, skipped_file_count)
         yield DicomFolderScanSnapshot(
             folder=folder,
             total_file_count=total_file_count,
-            dicom_file_count=len(instances),
-            skipped_file_count=total_file_count - len(instances),
+            dicom_file_count=file_count,
+            skipped_file_count=total_file_count - file_count,
             duplicate_file_count=duplicate_file_count,
-            series=_build_series_from_map(series_map),
+            series=_build_series_from_map(source_index.series_map()),
         )
 
 def _instance_sort_key(
