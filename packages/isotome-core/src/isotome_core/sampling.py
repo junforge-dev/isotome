@@ -16,7 +16,8 @@ from isotome_core.model.dicom_types import PixelSpacing
 from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.volume_sampling import sample_volume
 
-_SLICE_LIMIT_DEFAULT = 4096
+_MAX_PLANE_PIXELS = 4096 * 4096
+_PLANE_BLOCK_POINTS = 16384
 
 
 def _validate_homogeneous_affine(matrix: np.ndarray, *, code: str) -> np.ndarray:
@@ -218,9 +219,9 @@ def _sample_nearest(
         & (j_clean >= -eps) & (j_clean <= j_max + eps)
         & (i_clean >= -eps) & (i_clean <= i_max + eps)
     )
-    k_idx = np.clip(np.rint(k_clean), 0, k_max).astype(np.intp)
-    j_idx = np.clip(np.rint(j_clean), 0, j_max).astype(np.intp)
-    i_idx = np.clip(np.rint(i_clean), 0, i_max).astype(np.intp)
+    k_idx = np.clip(np.floor(k_clean + 0.5), 0, k_max).astype(np.intp)
+    j_idx = np.clip(np.floor(j_clean + 0.5), 0, j_max).astype(np.intp)
+    i_idx = np.clip(np.floor(i_clean + 0.5), 0, i_max).astype(np.intp)
     sampled = volume[k_idx, j_idx, i_idx].astype(np.float32, copy=False)
     valid = valid & np.isfinite(sampled)
     out = np.full(sampled.shape, np.nan, dtype=np.float32)
@@ -272,15 +273,22 @@ def reslice_plane(
     boundary_mode: Literal["constant", "nearest"] = "constant",
     boundary_cval: float = np.nan,
     ignore_invalid: bool = False,
+    renormalize_missing: bool = True,
     frame_of_reference_uid: str | None = None,
     unit: str | None = None,
 ) -> SampledPlane:
-    """Statelessly sample a 2D planar slice (or slab) in patient LPS coordinates."""
+    """Sample in bounded blocks. Nearest half-voxel ties select the higher index.
+
+    A finite constant fills each exterior sample before slab projection. Missing
+    source voxels remain distinct from exterior. Linear interpolation can either
+    renormalize finite neighbors or propagate missing values. `ignore_invalid`
+    controls only the subsequent slab reduction.
+    """
     volume, patient_to_kji = _validate_volume_and_affine(volume_kji, voxel_to_patient_kji)
     if (
         type(pose.width) is not int or type(pose.height) is not int
         or pose.width <= 0 or pose.height <= 0
-        or pose.width > _SLICE_LIMIT_DEFAULT or pose.height > _SLICE_LIMIT_DEFAULT
+        or pose.width * pose.height > _MAX_PLANE_PIXELS
     ):
         raise IsotomeValueError("sampling.invalid_shape", width=pose.width, height=pose.height)
     row_spacing = float(pose.spacing.row)
@@ -318,58 +326,53 @@ def reslice_plane(
         raise IsotomeValueError("sampling.degenerate_plane_basis")
     patient_to_pixel = np.linalg.inv(pixel_to_patient)
 
-    row_offsets = (np.arange(pose.height, dtype=np.float64) - (pose.height - 1) / 2.0) * row_spacing
-    col_offsets = (np.arange(pose.width, dtype=np.float64) - (pose.width - 1) / 2.0) * col_spacing
-    col_grid_mm, row_grid_mm = np.meshgrid(col_offsets, row_offsets)
-
     lin = patient_to_kji[:3, :3]
-    trans = patient_to_kji[:3, 3]
-    center_kji = lin @ center + trans
-    row_kji_per_mm = lin @ row_dir
-    col_kji_per_mm = lin @ col_dir
-    normal_kji_per_mm = lin @ normal_dir
-
+    center_kji = lin @ center + patient_to_kji[:3, 3]
+    row_step = lin @ row_dir
+    col_step = lin @ col_dir
+    normal_step = lin @ normal_dir
+    limits = (np.asarray(volume.shape, dtype=np.float64) - 1)[:, None]
     slab_offsets = _slab_offsets_mm(patient_to_kji, normal_dir, mip)
-    sampler = sample_volume if interpolation_order == 1 else _sample_nearest
-    limits_kji = np.asarray(volume.shape, dtype=np.float64)[:, None, None] - 1.0
-    mode: Literal["thin", "maximum", "minimum", "average", "sum"] = "thin" if mip is None else mip.mode
+    mode = "thin" if mip is None else mip.mode
 
-    def sample_offset(offset_mm: float) -> np.ndarray:
-        kji = (
-            center_kji[:, None, None]
-            + col_kji_per_mm[:, None, None] * col_grid_mm[None, :, :]
-            + row_kji_per_mm[:, None, None] * row_grid_mm[None, :, :]
-            + normal_kji_per_mm[:, None, None] * float(offset_mm)
-        )
+    def sample_offset(base: np.ndarray, offset: float) -> np.ndarray:
+        coords = base + normal_step[:, None] * offset
         if boundary_mode == "nearest":
-            kji = np.clip(kji, 0.0, limits_kji)
-        return sampler(volume, kji[0], kji[1], kji[2])
+            np.clip(coords, 0.0, limits, out=coords)
+        if interpolation_order == 0:
+            sample = _sample_nearest(volume, *coords)
+        else:
+            sample = sample_volume(volume, *coords, renormalize_missing=renormalize_missing)
+        if boundary_mode == "constant" and np.isfinite(boundary_cval):
+            outside = np.any((coords < -1e-6) | (coords > limits + 1e-6), axis=0)
+            sample[outside] = boundary_cval
+        return sample
 
-    if slab_offsets.size == 1:
-        pixels = sample_offset(float(slab_offsets[0])).astype(np.float32, copy=False)
-    else:
-        accumulator: np.ndarray | None = None
-        valid_count: np.ndarray | None = None
-        for offset_mm in slab_offsets.tolist():
+    pixels = np.empty((pose.height, pose.width), dtype=np.float32)
+    flat = pixels.reshape(-1)
+    for start in range(0, flat.size, _PLANE_BLOCK_POINTS):
+        check_render_cancelled()
+        block = flat[start:start + _PLANE_BLOCK_POINTS]
+        row, col = np.divmod(np.arange(start, start + block.size), pose.width)
+        row_mm = (row - (pose.height - 1) / 2.0) * row_spacing
+        col_mm = (col - (pose.width - 1) / 2.0) * col_spacing
+        base = center_kji[:, None] + col_step[:, None] * col_mm + row_step[:, None] * row_mm
+        if slab_offsets.size == 1:
+            block[:] = sample_offset(base, slab_offsets[0])
+            continue
+        accumulator = valid_count = None
+        for offset in slab_offsets:
             accumulator, valid_count = _aggregate_step(
-                accumulator,
-                sample_offset(float(offset_mm)),
-                mode,
-                valid_count,
-                ignore_invalid,
+                accumulator, sample_offset(base, offset), mode, valid_count, ignore_invalid
             )
-        assert accumulator is not None
         if mode == "average":
-            if ignore_invalid and valid_count is not None:
-                np.divide(accumulator, valid_count, out=accumulator, where=valid_count > 0)
+            if valid_count is None:
+                accumulator /= slab_offsets.size
             else:
-                accumulator /= float(slab_offsets.size)
-        if ignore_invalid and valid_count is not None:
+                np.divide(accumulator, valid_count, out=accumulator, where=valid_count > 0)
+        if valid_count is not None:
             accumulator[valid_count == 0] = np.nan
-        pixels = accumulator.astype(np.float32, copy=False)
-
-    if boundary_mode == "constant" and np.isfinite(boundary_cval):
-        pixels = np.where(np.isfinite(pixels), pixels, np.float32(boundary_cval))
+        block[:] = accumulator
 
     geometry = PlanarGeometry(
         width=pose.width,

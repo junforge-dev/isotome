@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+from email.message import Message
 import re
 from typing import Any
 from urllib.parse import quote, urljoin
@@ -261,23 +262,29 @@ def extract_dicom_multipart_payload(content: bytes, content_type: str) -> bytes:
     if "multipart/related" not in content_type.lower():
         return content
 
-    boundary_match = re.search(r'boundary="?([^";]+)"?', content_type, re.IGNORECASE)
-    if not boundary_match:
+    header = Message()
+    header["Content-Type"] = content_type
+    boundary = header.get_boundary()
+    if not boundary:
         raise PacsError("DICOMweb WADO multipart response is missing a boundary.")
+    try:
+        marker = re.escape(boundary.encode("ascii"))
+    except UnicodeEncodeError as exc:
+        raise PacsError("DICOMweb WADO multipart response has an invalid boundary.") from exc
 
-    delimiter = b"--" + boundary_match.group(1).encode()
-    for raw_part in content.split(delimiter):
-        part = raw_part.strip()
-        if not part or part == b"--":
-            continue
-        if part.endswith(b"--"):
-            part = part[:-2].rstrip()
-
-        _, separator, body = part.partition(b"\r\n\r\n")
-        if not separator:
-            _, separator, body = part.partition(b"\n\n")
-        if separator and body:
-            return body.strip(b"\r\n")
+    # The CRLF immediately before a delimiter belongs to MIME. All earlier
+    # bytes, including CR/LF, spaces and inline boundary lookalikes, are data.
+    delimiter = re.compile(rb"(?:\A|\r?\n)--" + marker + rb"(?P<close>--)?[ \t]*(?:\r?\n|\Z)")
+    header_end = re.compile(rb"\r?\n\r?\n")
+    start = None
+    for match in delimiter.finditer(content):
+        if start is not None:
+            separator = header_end.search(content, start, match.start())
+            if separator is not None and separator.end() < match.start():
+                return content[separator.end():match.start()]
+        if match.group("close"):
+            break
+        start = match.end()
 
     raise PacsError("DICOMweb WADO multipart response did not contain a DICOM part.")
 

@@ -1,7 +1,8 @@
 """Shared finite-weight trilinear sampling in (slice, row, column) coordinates.
 
-Callers bound the coordinate arrays, not the source volume. Missing neighbours
-are renormalized; points outside voxel-center bounds remain NaN.
+Callers bound coordinate arrays independently of the source volume. Missing
+neighbors are renormalized by default; quantitative callers can propagate them.
+Points outside voxel-center bounds remain NaN.
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ def sample_volume(
     slice_coordinates: np.ndarray,
     row_coordinates: np.ndarray,
     column_coordinates: np.ndarray,
+    *,
+    renormalize_missing: bool = True,
 ) -> np.ndarray:
     """对一组连续体素坐标执行三线性插值。"""
 
@@ -103,7 +106,7 @@ def sample_volume(
                        for r in (row0, row1)
                        for c in (column0, column1))
 
-    if all(np.isfinite(value).all() for value in values):
+    if not renormalize_missing or all(np.isfinite(value).all() for value in values):
         # The usual CT/PET neighbourhood has no missing voxels. Separable
         # linear interpolation needs neither eight weight arrays nor a
         # validity denominator. Float64 weights preserve signed HU and tiny

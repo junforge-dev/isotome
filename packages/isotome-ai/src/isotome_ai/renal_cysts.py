@@ -193,11 +193,16 @@ def split_bilateral_renal_cysts(
         data = np.asarray(voxels)
         if data.size * np.dtype(np.int32).itemsize > max_mask_bytes:
             raise IsotomeValueError('mask-byte-limit', message='Cropped component label grid exceeds the byte limit.')
-        labels, count, bounds = _connected_components.label_components_3d(data, fully_connected=True)
+        try:
+            labels, count, bounds = _connected_components.label_components_3d(
+                data, fully_connected=True, max_components=max_components - total_count,
+            )
+        except IsotomeValueError as exc:
+            if exc.code == 'components.count_limit':
+                raise IsotomeValueError('mask-count-limit', message='Too many renal cyst components.') from exc
+            raise
         _check_cancel(cancelled)
         total_count += count
-        if total_count > max_components:
-            raise IsotomeValueError('mask-count-limit', message='Too many renal cyst components.')
         retained += sum(prod(s.stop - s.start for s in box) for box in bounds)
         if retained > max_mask_bytes:
             raise IsotomeValueError('mask-byte-limit', message='Aggregate lesion crops exceed the byte limit.')

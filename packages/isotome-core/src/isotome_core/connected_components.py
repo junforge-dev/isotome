@@ -1,7 +1,11 @@
 """2D and 3D connected-component labeling without hard-wiring UI or rendering backends."""
 from __future__ import annotations
 
+from array import array
+
 import numpy as np
+
+from isotome_core.errors import IsotomeValueError
 
 
 def _vtk_components_2d(mask: np.ndarray) -> np.ndarray:
@@ -132,9 +136,9 @@ def _row_runs(row: np.ndarray) -> list[tuple[int, int]]:
 
 
 def label_components_3d(
-    mask: np.ndarray, *, fully_connected: bool = True
+    mask: np.ndarray, *, fully_connected: bool = True, max_components: int | None = None
 ) -> tuple[np.ndarray, int, list[tuple[slice, slice, slice]]]:
-    """Label 3D foreground components in native (z, y, x) order using pure NumPy + Python.
+    """Label 3D foreground components in native (z, y, x) order, bounding the number of output boxes.
 
     Returns ``(labels, count, boxes)`` where ``labels`` is an ``int32`` array,
     ``count`` is the number of components ``1..count``, and ``boxes[i - 1]`` is the
@@ -143,12 +147,24 @@ def label_components_3d(
     binary = np.asarray(mask, dtype=bool)
     if binary.ndim != 3:
         raise ValueError(f"Expected a 3D mask, got shape {binary.shape}")
+    if max_components is not None:
+        try:
+            from scipy import ndimage
+        except ImportError:
+            pass
+        else:
+            structure = ndimage.generate_binary_structure(3, 3 if fully_connected else 1)
+            labels, count = ndimage.label(binary, structure=structure, output=np.int32)
+            if count > max_components:
+                raise IsotomeValueError("components.count_limit")
+            return labels, count, ndimage.find_objects(labels, max_label=count) if count else []
+
     depth, height, width = binary.shape
     labels = np.zeros((depth, height, width), dtype=np.int32)
     if not np.any(binary):
         return labels, 0, []
 
-    parent: list[int] = [0]
+    parent = array("i", [0])
     next_label = 1
     pad = 1 if fully_connected else 0
 
@@ -187,16 +203,13 @@ def label_components_3d(
             k += 1
         return lbl, (k - 1 if k > hint else hint)
 
-    all_runs: list[list[list[tuple[int, int, int]]]] = []
+    prev_plane: list[list[tuple[int, int, int]]] | None = None
     for z in range(depth):
         plane = binary[z]
         plane_runs: list[list[tuple[int, int, int]]] = []
         if not np.any(plane):
-            for _ in range(height):
-                plane_runs.append([])
-            all_runs.append(plane_runs)
+            prev_plane = None
             continue
-        prev_plane = all_runs[z - 1] if z > 0 else None
         for y in range(height):
             runs = _row_runs(plane[y])
             if not runs:
@@ -227,16 +240,19 @@ def label_components_3d(
                     lbl = next_label
                     parent.append(lbl)
                     next_label += 1
+                labels[z, y, s:e] = lbl
                 row_out.append((s, e, lbl))
             plane_runs.append(row_out)
-        all_runs.append(plane_runs)
+        prev_plane = plane_runs
 
-    remap = [0] * next_label
+    remap = array("i", [0]) * next_label
     seq = 0
     for idx in range(1, next_label):
         root = find(idx)
         if remap[root] == 0:
             seq += 1
+            if max_components is not None and seq > max_components:
+                raise IsotomeValueError("components.count_limit")
             remap[root] = seq
         remap[idx] = remap[root]
 
@@ -250,10 +266,10 @@ def label_components_3d(
     xmin = [width] * seq
     xmax = [0] * seq
 
-    for z, plane_runs in enumerate(all_runs):
-        for y, row_runs in enumerate(plane_runs):
-            for s, e, raw_lbl in row_runs:
-                final = remap[raw_lbl]
+    for z, plane in enumerate(binary):
+        for y, row in enumerate(plane):
+            for s, e in _row_runs(row):
+                final = remap[labels[z, y, s]]
                 labels[z, y, s:e] = final
                 slot = final - 1
                 if z < zmin[slot]:

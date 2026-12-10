@@ -24,6 +24,7 @@ class MtfDetails:
     prepared_psf: np.ndarray | None = None
     neighbor_detected: bool = False
     taper_signal_detected: bool = False
+    signal_peak: float = 0.0
 
 
 def _gaussian_smooth_2d(array: np.ndarray) -> np.ndarray:
@@ -47,13 +48,15 @@ def _next_fft_size_2d(length: int) -> int:
 
 
 def psf_to_radial_mtf(
-    psf: np.ndarray, *, dx: float, dy: float, angles_count: int = 360
+    psf: np.ndarray, *, dx: float, dy: float, angles_count: int = 360, max_fft_points: int | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute azimuthally averaged 2D MTF from a normalized PSF using pure NumPy."""
     psf_array = np.asarray(psf, dtype=np.float64)
     height, width = psf_array.shape
     n_fft_h = _next_fft_size_2d(height)
     n_fft_w = _next_fft_size_2d(width)
+    if max_fft_points is not None and n_fft_h * n_fft_w > max_fft_points:
+        raise IsotomeValueError("mtf.fftBudgetExceeded", height=n_fft_h, width=n_fft_w)
     mtf_2d = np.abs(np.fft.fftshift(np.fft.fft2(psf_array, s=(n_fft_h, n_fft_w))))
     dc = float(mtf_2d[n_fft_h // 2, n_fft_w // 2])
     if dc <= 1e-12:
@@ -147,6 +150,8 @@ def analyze_point_source_mtf(
     include_baseline_in_sensitivity=False,
     source_bounds=None,
     allow_negative_polarity=False,
+    min_direct_snr: float = 0.0,
+    min_relative_peak: float = 0.0,
 ) -> tuple[BeadMtfResult, MtfDetails]:
     """Identify the source in the selection and return (BeadMtfResult, MtfDetails).
 
@@ -154,6 +159,8 @@ def analyze_point_source_mtf(
     background, lock the original peak and extend around it; never search for
     a replacement source or synthesize padding. Context is a task snapshot
     (image, ROI row/column origin), separate from the measured ROI geometry.
+    min_direct_snr and min_relative_peak gate direct and Gaussian source
+    selection before fitting or any Gaussian-to-Tukey fallback.
     """
     try:
         return _compute_point_source_mtf_with_details(
@@ -167,6 +174,8 @@ def analyze_point_source_mtf(
             include_baseline_in_sensitivity=include_baseline_in_sensitivity,
             source_bounds=source_bounds,
             allow_negative_polarity=allow_negative_polarity,
+            min_direct_snr=min_direct_snr,
+            min_relative_peak=min_relative_peak,
         )
     except MtfSupportError as exc:
         if context is None or (analysis_method != 'tukey_fft' and not exc.fallback_warnings):
@@ -899,6 +908,7 @@ def _windowed_point_source_mtf(pixels: np.ndarray, row_spacing: float, column_sp
         return result
     details = MtfDetails(
         center_xy=sampling.center,
+        signal_peak=peak,
         polarity=eff_polarity,
         context_shape=work_pixels.shape,
         prepared_psf=prepared_patch.get("psf"),
@@ -920,11 +930,16 @@ def _compute_point_source_mtf_with_details(
     include_baseline_in_sensitivity: bool = False,
     source_bounds: tuple[int, int, int, int] | None = None,
     allow_negative_polarity: bool = False,
+    min_direct_snr: float = 0.0,
+    min_relative_peak: float = 0.0,
 ) -> tuple[BeadMtfResult, MtfDetails]:
     """Calculate X/Y MTF plus auxiliary diagnostic metadata."""
     if (isinstance(sensitivity_threshold, bool) or not isinstance(sensitivity_threshold, (float, int))
             or not math.isfinite(sensitivity_threshold) or not .01 <= sensitivity_threshold <= 1.):
         raise ValueError(_msg('mtf.invalidSensitivityThreshold'))
+    if (not math.isfinite(min_direct_snr) or min_direct_snr < 0
+            or not math.isfinite(min_relative_peak) or min_relative_peak < 0):
+        raise IsotomeValueError("mtf.invalidSourceThreshold")
     if measurement_method not in MEASUREMENT_METHODS:
         raise ValueError(_msg('text.0246'))
     if analysis_method not in ANALYSIS_METHODS:
@@ -971,7 +986,11 @@ def _compute_point_source_mtf_with_details(
     magnitude = float(np.sum(np.abs(psf)))
     if not math.isfinite(net) or not math.isfinite(magnitude):
         raise ValueError(_msg('text.0252'))
-    if peak <= 0 or net <= max(np.finfo(float).tiny, magnitude * 1e-12):
+    if peak <= max(float(np.ptp(pixels)), 1.0) * min_relative_peak:
+        raise IsotomeValueError("mtf.noDetectableSource")
+    if noise > 0 and peak < noise * min_direct_snr:
+        raise IsotomeValueError("mtf.snrTooLow", snr=peak / noise, minimum=min_direct_snr)
+    if net <= max(np.finfo(float).tiny, magnitude * 1e-12):
         raise ValueError(_msg('text.0253', value1=source_name))
     center_xy = _find_bead_center_xy(np.maximum(psf, 0.0), source_bounds)
     warnings = []
@@ -1037,6 +1056,7 @@ def _compute_point_source_mtf_with_details(
     )
     details = MtfDetails(
         center_xy=center_xy,
+        signal_peak=peak,
         polarity=polarity,
         fit_quality=fit_quality,
         prepared_psf=None if analysis_method == 'gaussian' else psf / net,

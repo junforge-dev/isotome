@@ -677,3 +677,37 @@ def test_ai_renal_cysts_radiomics_and_nodules_canonical_helpers() -> None:
         run_id="r2",
         requested_device="auto",
     )["device"] == "cpu"
+
+
+@pytest.mark.parametrize("last", [b" ", b"\r", b"\n", b"\t", b"--", b"\x00"])
+def test_wado_binary_part_preserves_exact_payload(last):
+    payload = b"\n\r\x00pixels--boundary\x01\r\n--boundary-inside\r\n" + last
+    content = (b"--boundary\r\nContent-Type: application/dicom\r\n\r\n" +
+               payload + b"\r\n--boundary--\r\n")
+    assert extract_dicom_multipart_payload(content, 'multipart/related; boundary="boundary"') == payload
+
+
+def test_renal_fragment_limit_precedes_per_component_bounds():
+    import tracemalloc
+    import sys
+    from unittest.mock import patch
+
+    # Isolated foreground creates 32,768 components. The input has a 1 MiB label grid.
+    mask = np.zeros((64, 64, 64), dtype=bool)
+    mask[::2, ::2, ::2] = True
+    # Exclude backend imports from the per-mask allocation measurement.
+    label_components_3d(mask[:1, :1, :1], max_components=128)
+    # Exercise the optional-dependency-free implementation as well as the native one.
+    for modules in ({}, {"scipy": None, "scipy.ndimage": None}):
+        with patch.dict(sys.modules, modules):
+            tracemalloc.start()
+            try:
+                with pytest.raises(IsotomeValueError, match="mask-count-limit"):
+                    split_bilateral_renal_cysts(
+                        {RENAL_ORGANS[0]: ((0, 0, 0), mask)}, volume_shape=mask.shape,
+                        ijk_to_lps=np.eye(4), max_mask_bytes=8 << 20, max_components=128,
+                    )
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            assert peak < 6 << 20, f"Allocated {peak} bytes before rejecting 32,768 fragments"

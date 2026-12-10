@@ -9,6 +9,7 @@ import math
 
 import numpy as np
 
+from isotome_core.errors import IsotomeValueError
 from isotome_core.bead_mtf import _fit_gaussian_lsf, lsf_fwhm
 from isotome_core.messages import message as _msg
 from isotome_core.model.mtf import RampFwhmResult
@@ -30,9 +31,9 @@ def compute_ramp_fwhm(roi: np.ndarray, row_spacing: float, column_spacing: float
         raise ValueError(_msg('text.0250'))
     pixels = np.asarray(roi, dtype=np.float64)
     if pixels.ndim != 2 or min(pixels.shape) < 1 or pixels.shape[1 if direction == "x" else 0] < 8:
-        raise ValueError(_msg('ramp.shortProfile'))
+        raise IsotomeValueError("ramp.shortProfile")
     if not np.all(np.isfinite(pixels)):
-        raise ValueError(_msg('text.0251'))
+        raise IsotomeValueError("ramp.invalidSamples")
     spacing = column_spacing if direction == "x" else row_spacing
     profile = pixels.mean(axis=0 if direction == "x" else 1)
     band = max(1, math.ceil(len(profile) * .15))
@@ -41,7 +42,7 @@ def compute_ramp_fwhm(roi: np.ndarray, row_spacing: float, column_spacing: float
     signal = profile - background
     peak = float(np.max(signal))
     if not np.all(np.isfinite(signal)) or peak <= np.finfo(float).tiny:
-        raise ValueError(_msg('ramp.noPeak'))
+        raise IsotomeValueError("ramp.noPeak")
     warnings = []
     noise = float(1.4826 * np.median(np.abs(ends - background)))
     if peak < 5 * noise:
