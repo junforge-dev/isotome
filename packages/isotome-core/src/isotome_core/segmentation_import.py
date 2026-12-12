@@ -114,7 +114,8 @@ def _binary_frames(path, header):
         yield bits[start % 8 : start % 8 + count].reshape(rows, cols)
 
 
-def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: False):
+def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: False,
+                      max_voxels=MAX_MASK_VOXELS):
     """Support binary SEG, sparse/permuted frames and cropped/flipped native grids.
 
     Non-native spacing and fractional/labelmap SEG are explicitly rejected.
@@ -126,6 +127,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
             raise InterruptedError(_msg("results.cancelled"))
 
     check()
+    limit = min(max_voxels, MAX_MASK_VOXELS)
     path = Path(path)
     ds = pydicom.dcmread(path, stop_before_pixels=True)
     if (
@@ -140,7 +142,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
     )
     if (
         min(frames, rows, cols) <= 0
-        or frames * rows * cols > MAX_MASK_VOXELS
+        or frames * rows * cols > limit
         or ds.get("BitsAllocated") != 1
     ):
         raise ValueError(_msg("seg.tooLarge"))
@@ -320,7 +322,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
             )
         bounds[segment] = lo, hi
     budget = sum(int(np.prod(hi - lo)) for lo, hi in bounds.values())
-    if budget > MAX_MASK_VOXELS:
+    if budget > limit:
         raise ValueError(_msg("seg.tooLarge"))
     masks = {n: np.zeros(tuple(hi - lo), dtype=bool) for n, (lo, hi) in bounds.items()}
     decoded_frames = 0

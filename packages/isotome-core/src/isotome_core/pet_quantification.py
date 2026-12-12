@@ -1,9 +1,9 @@
 """Multi-unit PET quantitative scaling (`source`, `kBq/ml`, `SUVbw`, `SUVbsa`, Janmahasatian `SUL`, `%ID/g`)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from math import exp, floor, isfinite, log, log10
+from math import exp, floor, isclose, isfinite, log, log10
 import re
 from typing import Iterable
 
@@ -224,14 +224,14 @@ def resolve_decay_corrected_dose_bq(
     if dose is None or dose <= 0.0:
         return None, "Missing or invalid injected dose"
 
-    corrected_values = getattr(dataset, "CorrectedImage", []) or []
-    corrected_image = (
-        str(corrected_values).upper()
-        if isinstance(corrected_values, str)
-        else " ".join(str(value).upper() for value in corrected_values)
-    )
-    if "DECY" not in corrected_image:
+    flags = getattr(dataset, "CorrectedImage", ()) or ()
+    if isinstance(flags, str):
+        flags = flags.split("\\")
+    corrections = {str(flag).strip().upper() for flag in flags}
+    if "DECY" not in corrections:
         return None, "PET pixels are not marked as decay corrected"
+    if "ATTN" not in corrections:
+        return None, "PET pixels are not marked as attenuation corrected"
     decay_correction = str(getattr(dataset, "DecayCorrection", "") or "").strip().upper()
     if decay_correction == "ADMIN":
         return float(dose), None
@@ -258,37 +258,90 @@ def resolve_decay_corrected_dose_bq(
     return float(dose) * exp(-log(2.0) * elapsed_seconds / float(half_life)), None
 
 
-def _measurement_unit_from_rwvm(dataset: Dataset | None) -> tuple[str | None, float, float, str | None]:
-    """Return the first recognized linear PET mapping, not blindly item zero."""
-    for item in _sequence_items(dataset, "RealWorldValueMappingSequence"):
-        units_item = _first_sequence_item(item, "MeasurementUnitsCodeSequence")
-        code_value = str(getattr(units_item, "CodeValue", "") or "").strip()
-        code_meaning = str(getattr(units_item, "CodeMeaning", "") or "").strip()
-        code = f"{code_value} {code_meaning}".upper()
-        mapped_unit: str | None = None
-        if "%ID/G" in code or "PERCENT INJECTED DOSE PER GRAM" in code:
-            mapped_unit = PET_UNIT_PERCENT_ID_G
-        elif "KBQ/ML" in code or "KBQ.ML-1" in code:
-            mapped_unit = PET_UNIT_KBQML
-        elif "BQ/ML" in code or "BQ.ML-1" in code:
-            mapped_unit = "BQML"
-        elif "SUVBSA" in code or "BODY SURFACE" in code:
-            mapped_unit = PET_UNIT_SUV_BSA
-        elif "SUL" in code or "LEAN BODY" in code:
-            mapped_unit = PET_UNIT_SUL
-        elif "SUVBW" in code or ("G/ML" in code and "LEAN" not in code and "BODY SURFACE" not in code):
-            mapped_unit = PET_UNIT_SUV_BW
-        if mapped_unit is None:
+def _rwvm_unit(item: Dataset) -> tuple[str | None, float, str]:
+    units = _first_sequence_item(item, "MeasurementUnitsCodeSequence")
+    value = str(getattr(units, "CodeValue", "") or "").strip()
+    meaning = str(getattr(units, "CodeMeaning", "") or "").strip()
+    label = meaning or value
+    # UCUM prefixes are case sensitive: MBq and mBq differ by nine orders of magnitude.
+    activity = re.fullmatch(r"([kKmM]?)(?:bq/ml|bq\.ml-1)", value, re.IGNORECASE | re.ASCII)
+    if activity:
+        scale = {"": 1., "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6}[activity[1]]
+        return "BQML", scale, label
+    description = f"{value} {meaning}".upper()
+    if "%ID/G" in description or "PERCENT INJECTED DOSE PER GRAM" in description:
+        return PET_UNIT_PERCENT_ID_G, 1., label
+    if "SUVBSA" in description or "UPTAKE VALUE" in description and "BODY SURFACE" in description:
+        return PET_UNIT_SUV_BSA, 1., label
+    if "JANMA" in description and ("SUV" in description or "SUL" in description or "LEAN BODY" in description):
+        return PET_UNIT_SUL, 1., label
+    if "SUVBW" in description or "UPTAKE VALUE" in description and "BODY WEIGHT" in description:
+        return PET_UNIT_SUV_BW, 1., label
+    return None, 1., label
+
+
+def _rwvm_bounds(item: Dataset, *, allow_unbounded: bool) -> tuple[float, float] | None:
+    first = item.get("DoubleFloatRealWorldValueFirstValueMapped", item.get("RealWorldValueFirstValueMapped"))
+    last = item.get("DoubleFloatRealWorldValueLastValueMapped", item.get("RealWorldValueLastValueMapped"))
+    if first is None and last is None and allow_unbounded:
+        # Metadata-only callers may describe an unbounded linear calibration.
+        return -float("inf"), float("inf")
+    low, high = safe_float(first), safe_float(last)
+    return (low, high) if low is not None and high is not None and low <= high else None
+
+
+def _measurement_unit_from_rwvm(
+    dataset: Dataset | None, stored_range: tuple[float, float] | None = None,
+) -> tuple[str | None, float, float, str | None]:
+    """One affine must cover every potentially sampled stored value in the chosen unit."""
+    items = _sequence_items(dataset, "RealWorldValueMappingSequence")
+    unavailable = (None, 1., 0., None)
+    if not items or dataset is None:
+        return unavailable
+    bits = safe_float(dataset.get("BitsStored"))
+    integer = bits is not None and bits.is_integer() and 1 <= bits <= 64
+    if stored_range is None and integer:
+        signed = dataset.get("PixelRepresentation", 0) == 1
+        limit = 2 ** (int(bits) - int(signed))
+        stored_range = (-limit if signed else 0, limit - 1)
+    domain = stored_range if stored_range is not None else (-float("inf"), float("inf"))
+    if domain[0] > domain[1]:
+        return unavailable
+
+    groups = {}
+    for item in items:
+        unit, factor, label = _rwvm_unit(item)
+        if unit is None:
             continue
-        slope = safe_float(getattr(item, "RealWorldValueSlope", None))
-        intercept = safe_float(getattr(item, "RealWorldValueIntercept", None))
-        return (
-            mapped_unit,
-            slope if slope is not None else 1.0,
-            intercept if intercept is not None else 0.0,
-            code_meaning or code_value or None,
-        )
-    return None, 1.0, 0.0, None
+        pieces = groups.setdefault(unit, [])
+        bounds = _rwvm_bounds(item, allow_unbounded=bits is None and "PixelData" not in dataset)
+        if bounds is None:
+            pieces.append((domain[0], domain[1], None, label))
+            continue
+        first, last = max(domain[0], bounds[0]), min(domain[1], bounds[1])
+        if first > last:
+            continue
+        slope, intercept = safe_float(item.get("RealWorldValueSlope")), safe_float(item.get("RealWorldValueIntercept"))
+        affine = None
+        if slope is not None and intercept is not None and "RealWorldValueLUTData" not in item:
+            affine = (slope * factor, intercept * factor)
+        pieces.append((first, last, affine, label))
+
+    for unit, pieces in groups.items():
+        if not pieces:
+            continue
+        pieces.sort(key=lambda piece: piece[0])
+        first, covered, affine, label = pieces[0]
+        if affine is None or first > domain[0]:
+            continue
+        for low, high, other, _ in pieces[1:]:
+            if low > covered + int(integer) or other != affine:
+                break
+            covered = max(covered, high)
+        else:
+            if covered >= domain[1]:
+                return unit, *affine, label
+    return unavailable
 
 
 def _mapping_from_stored_to_cached(dataset: Dataset | None, rwv_slope: float, rwv_intercept: float) -> tuple[float, float]:
@@ -342,7 +395,8 @@ def _is_fdg_name(value: str | None) -> bool:
 
 
 def build_pet_quantification_context(
-    dataset: Dataset | None, *, series_reference: str | None = None
+    dataset: Dataset | None, *, series_reference: str | None = None,
+    stored_range: tuple[float, float] | None = None,
 ) -> PetQuantificationContext:
     source_units = str(getattr(dataset, "Units", "") or "").strip().upper() if dataset is not None else ""
     suv_type = str(getattr(dataset, "SUVType", "") or "").strip().upper() or None if dataset is not None else None
@@ -353,9 +407,11 @@ def build_pet_quantification_context(
         warnings.append(
             f"PET Photometric Interpretation is {photometric}; quantitative values are preserved and inversion is display-only"
         )
-    number_of_frames = int(getattr(dataset, "NumberOfFrames", 1) or 1) if dataset is not None else 1
-    number_of_time_slices = int(getattr(dataset, "NumberOfTimeSlices", 1) or 1) if dataset is not None else 1
-    number_of_time_slots = int(getattr(dataset, "NumberOfTimeSlots", 1) or 1) if dataset is not None else 1
+    counts = [safe_float(dataset.get(key, 1)) if dataset is not None else 1.0
+              for key in ("NumberOfFrames", "NumberOfTimeSlices", "NumberOfTimeSlots")]
+    number_of_frames, number_of_time_slices, number_of_time_slots = (
+        int(value) if value is not None and value.is_integer() and value >= 1 else 0 for value in counts
+    )
     series_type_value = getattr(dataset, "SeriesType", []) if dataset is not None else []
     series_type = (
         str(series_type_value)
@@ -363,7 +419,9 @@ def build_pet_quantification_context(
         else "\\".join(str(value) for value in (series_type_value or []))
     )
     unsupported_reason: str | None = None
-    if number_of_frames > 1:
+    if 0 in (number_of_frames, number_of_time_slices, number_of_time_slots):
+        unsupported_reason = "PET frame or temporal dimensions are invalid"
+    elif number_of_frames > 1:
         unsupported_reason = "Enhanced or multi-frame PET is not supported"
     elif number_of_time_slices > 1 or "DYNAMIC" in series_type.upper():
         unsupported_reason = "Dynamic PET is not supported"
@@ -375,7 +433,7 @@ def build_pet_quantification_context(
         PET_UNIT_SOURCE: PetLinearMapping(1.0, 0.0, source_label, "DICOM source values")
     }
 
-    rwvm_unit, rwvm_slope, rwvm_intercept, rwvm_label = _measurement_unit_from_rwvm(dataset)
+    rwvm_unit, rwvm_slope, rwvm_intercept, rwvm_label = _measurement_unit_from_rwvm(dataset, stored_range)
     if rwvm_unit is not None:
         rwvm_scale, rwvm_offset = _mapping_from_stored_to_cached(dataset, rwvm_slope, rwvm_intercept)
         label = rwvm_label or PET_UNIT_LABELS.get(rwvm_unit, rwvm_unit)
@@ -523,6 +581,49 @@ def build_pet_quantification_context(
         ),
         photometric_interpretation=photometric or None,
     )
+
+
+def shared_pet_quantification_context(
+    reference: PetQuantificationContext, frames: Iterable[PetQuantificationContext]
+) -> PetQuantificationContext:
+    """Select unit conversions representable by one affine on a series of source values."""
+    frames = tuple(frames)
+    if not frames:
+        return reference
+    unsupported = next((frame for frame in frames if frame.support_status == "unsupported"), None)
+    if unsupported is not None:
+        return unsupported
+
+    mixed_source = any(frame.source_units != reference.source_units for frame in frames)
+    reason = "PET calibration differs between source frames"
+    mappings = dict(reference.mappings)
+    for unit, mapping in reference.mappings.items():
+        if unit == PET_UNIT_SOURCE:
+            continue
+        for frame in frames:
+            other = frame.mappings.get(unit)
+            if (mixed_source or other is None
+                    or not isclose(other.scale, mapping.scale, rel_tol=1e-10)
+                    or not isclose(other.offset, mapping.offset, rel_tol=1e-10, abs_tol=1e-12)):
+                del mappings[unit]
+                break
+    if not mixed_source and len(mappings) == len(reference.mappings):
+        return reference
+    source_label = "mixed source units" if mixed_source else reference.source_unit_label
+    if mixed_source:
+        mappings[PET_UNIT_SOURCE] = replace(mappings[PET_UNIT_SOURCE], label=source_label)
+    options = []
+    for option in reference.unit_options:
+        if option.unit == PET_UNIT_SOURCE and mixed_source:
+            option = replace(option, label=f"Source ({source_label})")
+        elif option.available and option.unit not in mappings:
+            option = replace(option, available=False, reason=reason, provenance=None)
+        options.append(option)
+    preferred = next((unit for unit in PET_UNIT_ORDER[1:] if unit in mappings), PET_UNIT_SOURCE)
+    return replace(reference, mappings=mappings, unit_options=tuple(options),
+                   source_units="MIXED" if mixed_source else reference.source_units,
+                   source_unit_label=source_label, quantitative=preferred != PET_UNIT_SOURCE,
+                   warnings=(*reference.warnings, reason), mapping_provenance=mappings[preferred].provenance)
 
 
 def apply_pet_mapping(volume: np.ndarray, mapping: PetLinearMapping) -> np.ndarray:

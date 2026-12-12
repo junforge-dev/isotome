@@ -225,7 +225,8 @@ def _source_frame_uid(sources):
     return frame_uids[0]
 
 
-def build_segmentation(result, cache, number=1, *, additional=(), product_name="VoxPlane", software_version="1.2"):
+def build_segmentation(result, cache, number=1, *, additional=(), product_name="VoxPlane",
+                       software_version="1.2", max_voxels=MAX_MASK_VOXELS):
     for value in (product_name, software_version):
         if not isinstance(value, str) or not value.strip() or len(value) > 64 or any(
             ord(char) < 32 or char == "\\" for char in value
@@ -290,7 +291,7 @@ def build_segmentation(result, cache, number=1, *, additional=(), product_name="
         selections.append(occupied + offset[0])
     selected = np.unique(np.concatenate(selections))
     shape = (len(selected), geometry.rows, geometry.columns, len(results))
-    if prod(shape) > MAX_MASK_VOXELS:
+    if prod(shape) > min(max_voxels, MAX_MASK_VOXELS):
         raise ValueError(_msg("seg.tooLarge"))
     pixels = np.zeros(shape, dtype=np.uint8)
     for n, (item, occupied) in enumerate(zip(results, selections, strict=True)):

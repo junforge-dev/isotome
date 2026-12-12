@@ -5,7 +5,7 @@ import io
 import json
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from isotome_core.errors import IsotomeValueError
@@ -14,6 +14,7 @@ from isotome_core.messages import message
 import numpy as np
 
 from isotome_ai.local_segmentation import same_grid
+from isotome_ai.ct_pixels import unpack_padding_region
 from isotome_core.utils import csv_cell as cell
 from isotome_core.nrrd_exchange import write_nrrd
 from isotome_core.utils import MAX_MASK_VOXELS, atomic_write
@@ -178,6 +179,7 @@ def prepare_radiomics_crop(
     ijk_to_lps: np.ndarray,
     *,
     padding_hu_ranges: Sequence[tuple[float, float] | None] = (),
+    stored_padding_planes: Mapping[int, bytes] | None = None,
     max_voxels: int = MAX_MASK_VOXELS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, int]:
     """Build 1-voxel-padded CT and mask crops with finite HU, padding, and 25-HU bin guards."""
@@ -188,15 +190,22 @@ def prepare_radiomics_crop(
     if math.prod(padded_shape) > max_voxels:
         raise IsotomeValueError("radiomics-crop-limit")
 
-    crop = hu_zyx[tuple(slice(start, start + n) for start, n in zip(offset_zyx, roi.shape))]
+    region = tuple(slice(start, start + n) for start, n in zip(offset_zyx, roi.shape))
+    crop = hu_zyx[region]
     image = np.zeros(padded_shape, dtype=np.float32)
     low, high = math.inf, -math.inf
     for k, selected in enumerate(roi):
         values = np.asarray(crop[k])[selected]
         if not values.size:
             continue
-        pad = padding_hu_ranges[offset_zyx[0] + k] if padding_hu_ranges else None
-        if not np.isfinite(values).all() or (pad and np.any((values >= pad[0]) & (values <= pad[1]))):
+        source_k = offset_zyx[0] + k
+        pad = padding_hu_ranges[source_k] if padding_hu_ranges else None
+        if stored_padding_planes and source_k in stored_padding_planes:
+            invalid = unpack_padding_region(stored_padding_planes[source_k], hu_zyx.shape[1:], *region[1:])
+            includes_padding = np.any(invalid[selected])
+        else:
+            includes_padding = pad is not None and np.any((values >= pad[0]) & (values <= pad[1]))
+        if not np.isfinite(values).all() or includes_padding:
             raise IsotomeValueError("radiomics-invalid-hu")
         low, high = min(low, float(values.min())), max(high, float(values.max()))
         image[k + 1, 1:-1, 1:-1][selected] = values

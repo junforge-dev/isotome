@@ -83,14 +83,20 @@ def test_dicom_writer_identity_original_cielab_and_manual_edit(source_files, tmp
         assert ('SegmentationAlgorithmIdentificationSequence' in out) is (not edited)
 
 
-def test_writer_budget_checks_the_expanded_multisegment_buffer(source_files, monkeypatch):
+@pytest.mark.parametrize("budget_owner", ["core", "host"])
+def test_writer_budget_checks_the_expanded_multisegment_buffer(source_files, monkeypatch, budget_owner):
     paths, uid = source_files
     src = load_segmentation_source(paths, series_uid=uid)
     r, e = mask_record(src.volume, np.ones((3,1,1),bool), [0,0,0], name='Sparse')
     item = dicom_results.SegmentResult(r,e,src.instances)
-    monkeypatch.setattr(dicom_results,'MAX_MASK_VOXELS',150)
+    options = {}
+    if budget_owner == "core":
+        monkeypatch.setattr(dicom_results, 'MAX_MASK_VOXELS', 150)
+        options["max_voxels"] = 1000  # A caller cannot raise the core limit.
+    else:
+        options["max_voxels"] = 150
     with pytest.raises(ValueError):
-        dicom_results.build_segmentation(item, {}, additional=[item])  # 3x5x7x2=210
+        dicom_results.build_segmentation(item, {}, additional=[item], **options)  # 3x5x7x2=210
 
 
 def test_mask_runs_are_ordered_bounded_and_copy_on_write(source_files):
