@@ -69,6 +69,18 @@
     "metadata": {
       "type": "object",
       "properties": {
+        "windowFunction": { "enum": ["LINEAR", "LINEAR_EXACT", "SIGMOID", "LUT"] },
+        "voiLut": {
+          "type": "object",
+          "required": ["first", "values"],
+          "properties": {
+            "first": { "type": "integer", "minimum": -32768, "maximum": 65535 },
+            "values": {
+              "type": "array", "minItems": 1, "maxItems": 65536,
+              "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+            }
+          }
+        },
         "mprSamplingRevision": { "type": ["integer", "null"], "minimum": 0 },
         "fusionRevision": { "type": ["integer", "null"], "minimum": 0 },
         "maskPlane": {
@@ -78,6 +90,38 @@
             "frameId": { "type": "string", "minLength": 1 },
             "dataVersion": { "type": "string", "minLength": 1 },
             "revision": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "metadata": {
+        "anyOf": [
+          { "required": ["voiLut"] },
+          { "required": ["windowFunction"], "properties": { "windowFunction": { "const": "LUT" } } }
+        ]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "metadata": {
+        "required": ["viewType", "windowFunction", "voiLut"],
+        "properties": {
+          "viewType": { "const": "Stack" },
+          "windowFunction": { "const": "LUT" }
+        }
+      },
+      "layers": {
+        "maxItems": 1,
+        "items": {
+          "properties": {
+            "key": { "const": "image" },
+            "dtype": { "const": "float32" },
+            "channels": { "const": 1 },
+            "unit": { "not": { "const": "source" } }
           }
         }
       }

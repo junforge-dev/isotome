@@ -1,7 +1,7 @@
 """Headless local medical imaging AI runtime, bridges, and radiomics workflows."""
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def bridge_path(name: str) -> Path:

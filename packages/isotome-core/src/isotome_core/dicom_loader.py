@@ -43,6 +43,18 @@ def _optional_float(value: Any) -> float | None:
         return None
 
 
+def stored_padding_mask(stored_pixels: np.ndarray, dataset) -> np.ndarray | None:
+    """Identify the inclusive DICOM padding interval before modality rescale."""
+    padding = _optional_float(getattr(dataset, "PixelPaddingValue", None))
+    if padding is None:
+        return None
+    limit = _optional_float(getattr(dataset, "PixelPaddingRangeLimit", None))
+    if limit is None:
+        return stored_pixels == padding
+    lower, upper = sorted((padding, limit))
+    return (stored_pixels >= lower) & (stored_pixels <= upper)
+
+
 def source_voi(dataset, *, numeric_range=False) -> tuple[WindowLevel | None, str]:
     """Return a valid source WC/WW pair and its DICOM window function."""
     if ct_uses_stored_values(dataset):
@@ -276,35 +288,32 @@ class DicomLoader:
         source = file_revision(instance_path)
         key = (*source, frame_index)
         if key not in self._decoded:
-            if source not in self._headers:
-                header = pydicom.dcmread(instance_path, stop_before_pixels=True)
-                # Avoid reparsing thousands of functional groups on every slice.
-                # Small Enhanced objects retain encoded bytes, never all decoded
-                # frames. Large objects stay on pydicom's indexed file path.
-                if is_enhanced_image(header) and source.size <= 64 * 1024 * 1024:
+            from isotome_core.color_image import is_color
+            header = self._headers.get(source)
+            if header is None:
+                # Ordinary CT and MR slices fit in a single read. Probe only the
+                # header of larger objects so multiframe decoding stays bounded.
+                header_only = source.size > 4 * 1024 * 1024
+                header = pydicom.dcmread(instance_path, stop_before_pixels=header_only)
+                if header_only and is_enhanced_image(header) and source.size <= 64 * 1024 * 1024:
                     header = pydicom.dcmread(instance_path)
-                self._headers[source] = header
-                while (len(self._headers) > 4 or sum(len(getattr(d, "PixelData", b""))
-                       for d in self._headers.values()) > 128 * 1024 * 1024):
-                    self._headers.popitem(last=False)
-            self._headers.move_to_end(source)
-            header = self._headers[source]
             if is_enhanced_image(header):
                 dataset = frame_metadata(header, frame_index)
                 pixels = self.rescale_pixels(decode_pixels(header if "PixelData" in header else instance_path,
                                                         header=header,
                                                         index=frame_index), dataset)
             else:
-                dataset = header
-                from isotome_core.color_image import is_color
                 if is_color(header):
-                    pixels = decode_pixels(instance_path, index=frame_index if frame_index is not None else 0)
+                    pixels = decode_pixels(instance_path, header=header, index=frame_index if frame_index is not None else 0)
                 else:
-                    dataset = pydicom.dcmread(instance_path)
-                    pixels = self.to_modality_pixels(dataset)
-                    if "RealWorldValueMappingSequence" in dataset:
-                        header._isotome_pet_stored_range = getattr(dataset, "_isotome_pet_stored_range", None)
-                # Keep the header and decoded frame, not a second raw PixelData buffer.
+                    full = header if "PixelData" in header else pydicom.dcmread(instance_path)
+                    pixels = self.to_modality_pixels(full)
+                    if full is not header and "RealWorldValueMappingSequence" in full:
+                        header._isotome_pet_stored_range = getattr(full, "_isotome_pet_stored_range", None)
+                # No raw pixel payload may outlive the decode for classic images.
+                for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009):
+                    if tag in header:
+                        del header[tag]
                 dataset = header
                 if frame_index is not None:
                     dataset = header.copy()
@@ -313,6 +322,12 @@ class DicomLoader:
             validate_mr_dataset(dataset)
             if file_revision(instance_path) != source:
                 raise ValueError(_msg("results.changedSource"))
+            if is_enhanced_image(header) or frame_index is not None:
+                self._headers[source] = header
+                self._headers.move_to_end(source)
+                while (len(self._headers) > 4 or sum(len(getattr(d, "PixelData", b""))
+                       for d in self._headers.values()) > 128 * 1024 * 1024):
+                    self._headers.popitem(last=False)
             self._decoded[key] = (dataset, pixels)
             self._trim_decoded_cache()
         self._decoded.move_to_end(key)
@@ -424,7 +439,7 @@ class DicomLoader:
         from isotome_core.color_image import is_color
         if is_color(dataset):
             return np.ascontiguousarray(stored)
-        padding_mask = DicomLoader._padding_mask(stored, dataset)
+        padding_mask = stored_padding_mask(stored, dataset)
         if str(dataset.get("Modality", "")).upper() == "PT" and dataset.get("RealWorldValueMappingSequence"):
             # RWVM bounds describe stored samples and exclude declared padding.
             dataset._isotome_pet_stored_range = None
@@ -448,23 +463,7 @@ class DicomLoader:
             values[padding_mask] = np.nan
         return np.ascontiguousarray(values, dtype=np.float32)
 
-    @staticmethod
-    def _padding_mask(
-        stored_pixels: np.ndarray,
-        dataset: FileDataset,
-    ) -> np.ndarray | None:
-        padding_value = _optional_float(
-            getattr(dataset, "PixelPaddingValue", None)
-        )
-        if padding_value is None:
-            return None
-        range_limit = _optional_float(
-            getattr(dataset, "PixelPaddingRangeLimit", None)
-        )
-        if range_limit is None:
-            return stored_pixels == padding_value
-        lower, upper = sorted((padding_value, range_limit))
-        return (stored_pixels >= lower) & (stored_pixels <= upper)
+    _padding_mask = staticmethod(stored_padding_mask)
 
     @staticmethod
     def to_display_values(

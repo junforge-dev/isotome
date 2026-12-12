@@ -52,22 +52,53 @@ def read_mr_parameters(dataset):
     )
 
 
-def automatic_mr_window(pixels):
-    """Robust finite range; padding has already been replaced with NaN.
+def _finite_tails(pixels: np.ndarray) -> tuple[np.ndarray, int]:
+    """Keep exact 1st/99th percentile ranks without copying a full volume.
 
-    Bound percentile work on large images. Do not remove zero indiscriminately:
-    it may be a real signal value, especially in phase/derived images.
+    The final finite count cannot exceed pixels.size. A value outside both
+    retained tails already has too many smaller and larger neighbours to
+    affect the answer, even if every remaining chunk consists of padding.
     """
-    flat = np.asarray(pixels).reshape(-1)
-    finite = flat[::max(1, flat.size // 262144)]
-    finite = finite[np.isfinite(finite)]
-    if not finite.size:
+    block_size = 1 << 20
+    if pixels.size <= block_size:
+        finite = pixels[np.isfinite(pixels)]
+        return finite, finite.size
+
+    keep = pixels.size // 100 + 2
+    tails = np.empty(0, dtype=pixels.dtype)
+    count = 0
+    # Scan in memory order, including transposed or flipped MPR grids.
+    chunks = np.nditer(pixels, flags=["buffered", "external_loop"],
+                       order="K", buffersize=max(block_size, keep))
+    for block in chunks:
+        finite = block[np.isfinite(block)]
+        if not finite.size:
+            continue
+        count += finite.size
+        tails = np.concatenate((tails, finite))
+        if tails.size > 2 * keep:
+            tails.partition((keep - 1, -keep))
+            tails = np.concatenate((tails[:keep], tails[-keep:]))
+    return tails, count
+
+
+def automatic_mr_window(pixels) -> WindowLevel:
+    """Linear 1st/99th percentiles of all finite values, including real zeros."""
+    tails, count = _finite_tails(np.asarray(pixels))
+    if not count:
         return WindowLevel(0.5, 1.0)
-    low, high = np.percentile(finite, [1, 99])
+    # Mirror the lower order statistics from the upper end. Interpolate in
+    # double precision so large finite float32 samples cannot overflow.
+    i, remainder = divmod(count - 1, 100)
+    j = i + int(remainder > 0)
+    tails.partition((i, j, -i - 1, -j - 1))
+    weight = remainder / 100
+    low, high = float(tails[i]), float(tails[-i - 1])
+    low += weight * (float(tails[j]) - low)
+    high += weight * (float(tails[-j - 1]) - high)
     if high <= low:
-        low, high = float(finite.min()), float(finite.max())
-    width = max(float(high - low), MR_MINIMUM_WINDOW)
-    return WindowLevel(float((low + high) / 2), width)
+        low, high = float(tails.min()), float(tails.max())
+    return WindowLevel((low + high) / 2, max(high - low, MR_MINIMUM_WINDOW))
 
 
 def mr_image_error(sop_class_uid, number_of_frames, photometric, samples=1, frame_index=None):

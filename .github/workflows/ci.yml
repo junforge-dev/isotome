@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/**']
+    tags: ['v*']
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -15,14 +19,14 @@ jobs:
       - name: Install Python and workspace dependencies
         run: |
           uv python install 3.13
-          uv sync --locked
+          uv sync --locked --python 3.13
       - name: Run standalone workspace tests
-        run: uv run pytest
+        run: uv run --locked pytest
       - name: Build wheels and verify isolated wheel install
         run: |
           uv build --wheel --package isotome-core --out-dir dist-check
           uv build --wheel --package isotome-pacs --out-dir dist-check
           uv build --wheel --package isotome-ai --out-dir dist-check
           uv venv /tmp/isotome-wheel-venv --python 3.13
-          uv pip install --python /tmp/isotome-wheel-venv/bin/python dist-check/*.whl "numpy==2.4.3" "pytest>=8.4"
-          /tmp/isotome-wheel-venv/bin/pytest tests/test_isotome_standalone.py
+          uv pip install --python /tmp/isotome-wheel-venv/bin/python dist-check/*.whl "numpy==2.4.3" "pytest>=8.4" "jsonschema>=4.18,<5"
+          /tmp/isotome-wheel-venv/bin/python -I -m pytest tests

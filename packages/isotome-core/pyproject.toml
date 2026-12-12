@@ -1,6 +1,6 @@
 [project]
 name = "isotome-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Headless DICOM, geometry, MPR/CPR, quantitative QA, and segmentation core."
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"

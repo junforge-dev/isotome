@@ -729,9 +729,10 @@ class DicomFolderScanner:
             if cancelled():
                 break
             file_path = Path(file_path)
-            if file_path.resolve() in seen:
+            resolved = file_path.resolve()
+            if resolved in seen:
                 continue
-            seen.add(file_path.resolve())
+            seen.add(resolved)
             total_file_count += 1
             frames = _read_frames(file_path)
             instance = frames[0] if frames else None

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import importlib.util
 import io
 import json
@@ -110,6 +111,12 @@ def _imported_roots(py_file: Path) -> tuple[set[str], set[str]]:
     return all_roots, top_level_roots
 
 
+@pytest.mark.parametrize("module", ["isotome_core", "isotome_pacs", "isotome_ai"])
+def test_installed_distribution_version_matches_runtime(module):
+    package = importlib.import_module(module)
+    assert package.__version__ == importlib.metadata.version(module) == "0.2.0"
+
+
 def test_isotome_core_dependency_isolation() -> None:
     core_dir = _package_dir("isotome_core")
     assert not (core_dir / "data").exists(), "isotome_core must not bundle natural-language UI catalogs"
@@ -118,6 +125,8 @@ def test_isotome_core_dependency_isolation() -> None:
         "shiboken6",
         "voxplane",
         "fastapi",
+        "app",
+        "dicomvision",
         "isotome_pacs",
         "isotome_ai",
         "pynetdicom",
@@ -134,7 +143,7 @@ def test_isotome_core_dependency_isolation() -> None:
 
 def test_isotome_pacs_dependency_isolation() -> None:
     pacs_dir = _package_dir("isotome_pacs")
-    forbidden = {"PySide6", "shiboken6", "voxplane", "fastapi", "isotome_ai", "vtk", "vtkmodules", "scipy"}
+    forbidden = {"PySide6", "shiboken6", "voxplane", "fastapi", "app", "dicomvision", "isotome_ai", "vtk", "vtkmodules", "scipy"}
     for py_file in sorted(pacs_dir.rglob("*.py")):
         all_roots, _ = _imported_roots(py_file)
         assert not (all_roots & forbidden), f"{py_file} imports forbidden {all_roots & forbidden}"
@@ -142,7 +151,7 @@ def test_isotome_pacs_dependency_isolation() -> None:
 
 def test_isotome_ai_dependency_isolation() -> None:
     ai_dir = _package_dir("isotome_ai")
-    forbidden = {"PySide6", "shiboken6", "voxplane", "fastapi", "isotome_pacs", "vtk", "vtkmodules", "scipy"}
+    forbidden = {"PySide6", "shiboken6", "voxplane", "fastapi", "app", "dicomvision", "isotome_pacs", "vtk", "vtkmodules", "scipy"}
     for py_file in sorted(ai_dir.rglob("*.py")):
         all_roots, _ = _imported_roots(py_file)
         assert not (all_roots & forbidden), f"{py_file} imports forbidden {all_roots & forbidden}"
@@ -156,7 +165,7 @@ import tempfile
 from pathlib import Path
 import numpy as np
 
-BLOCKED = {"PySide6", "shiboken6", "voxplane", "vtk", "vtkmodules", "scipy", "fastapi"}
+BLOCKED = {"PySide6", "shiboken6", "voxplane", "vtk", "vtkmodules", "scipy", "fastapi", "app", "dicomvision"}
 
 class Blocker(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):

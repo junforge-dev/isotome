@@ -43,6 +43,43 @@
       }
     ]
   },
+  "mr_auto_window_case": {
+    "square_sizes": [512, 640, 1024],
+    "alternating_columns": [100, 1000],
+    "row_offset_period": 101,
+    "expected_window": {"ww": 997.0, "wl": 599.5}
+  },
+  "slice_voi_lut_case": {
+    "header": {
+      "protocol": "slice-v1",
+      "viewId": "stack-1",
+      "requestId": "read-1",
+      "generation": 0,
+      "frameId": "frame-1",
+      "dataVersion": "version-1",
+      "byteOrder": "little",
+      "geometry": {
+        "kind": "unreferenced",
+        "width": 8,
+        "height": 1,
+        "sourceFrameId": "frame-1",
+        "pixelToPatient": null,
+        "patientToPixel": null
+      },
+      "layers": [{
+        "key": "image", "dtype": "float32", "channels": 1,
+        "byteOffset": 0, "byteLength": 32, "unit": "HU", "monochrome1": false
+      }],
+      "metadata": {
+        "viewType": "Stack",
+        "windowFunction": "LUT",
+        "voiLut": {"first": -2, "values": [10, 12, 200, 250]}
+      }
+    },
+    "modality_values": [-999, -2, -1.3, -1, 0, 1, 999, null],
+    "expected_gray": [10, 10, 10, 12, 200, 250, 250, 0],
+    "expected_monochrome1": [245, 245, 245, 243, 55, 5, 5, 0]
+  },
   "nrrd_server_default_limits": {
     "max_voxels": 256000000,
     "max_uncompressed_bytes": 1073741824,
