@@ -86,27 +86,38 @@ def parse_gsps_dataset(
     *,
     pixel_center: float = 0.5,
 ) -> list[GspsPresentationState]:
-    """Parse a GSPS dataset into presentation-state records keyed by referenced SOPInstanceUID."""
+    """Parse image-wide GSPS overlays into records keyed by referenced SOPInstanceUID."""
     records_by_sop_uid: dict[str, dict[str, list[Any]]] = {}
-    default_referenced_sop_uids = _collect_default_referenced_sop_uids(dataset)
+    series_references = [
+        image
+        for series in _sequence_items(getattr(dataset, "ReferencedSeriesSequence", None))
+        for image in _sequence_items(getattr(series, "ReferencedImageSequence", None))
+    ]
+    default_sop_uids, restricted_sop_uids = _image_sop_uids(series_references)
+    state_scope = set(default_sop_uids) if default_sop_uids or restricted_sop_uids else None
     gsps_sop_uid = _safe_text(getattr(dataset, "SOPInstanceUID", None))
 
     for annotation_index, annotation_item in enumerate(
         _sequence_items(getattr(dataset, "GraphicAnnotationSequence", None))
     ):
-        referenced_sop_uid = _resolve_annotation_referenced_sop_uid(
-            annotation_item, default_referenced_sop_uids
+        image_references = _sequence_items(
+            getattr(annotation_item, "ReferencedImageSequence", None)
         )
-        if not referenced_sop_uid:
+        if image_references:
+            sop_uids, _ = _image_sop_uids(image_references)
+            # A graphic narrows the state's scope. Older files may supply only graphic references.
+            if state_scope is not None:
+                sop_uids = tuple(uid for uid in sop_uids if uid in state_scope)
+        else:
+            sop_uids = default_sop_uids
+        if not sop_uids:
             continue
 
-        target = records_by_sop_uid.setdefault(
-            referenced_sop_uid,
-            {"measurements": [], "annotations": []},
-        )
         layer_name = _safe_text(getattr(annotation_item, "GraphicLayer", None)).upper()
         text_records = _collect_text_records(annotation_item, pixel_center)
         graphic_records = _collect_graphic_records(annotation_item, pixel_center)
+        measurements = []
+        annotations = []
 
         for graphic_index, graphic in enumerate(graphic_records):
             text = text_records[graphic_index].text if graphic_index < len(text_records) else ""
@@ -114,12 +125,12 @@ def parse_gsps_dataset(
             if layer_name in ANNOTATION_LAYER_NAMES:
                 annotation = _build_annotation_record(overlay_id, graphic.points, text)
                 if annotation is not None:
-                    target["annotations"].append(annotation)
+                    annotations.append(annotation)
                 continue
 
             measurement = _build_measurement_record(overlay_id, graphic, text)
             if measurement is not None:
-                target["measurements"].append(measurement)
+                measurements.append(measurement)
 
         for text_index, text_record in enumerate(
             text_records[len(graphic_records):], start=len(graphic_records)
@@ -129,7 +140,12 @@ def parse_gsps_dataset(
                 text_record,
             )
             if annotation is not None:
-                target["annotations"].append(annotation)
+                annotations.append(annotation)
+
+        for uid in sop_uids:
+            target = records_by_sop_uid.setdefault(uid, {"measurements": [], "annotations": []})
+            target["measurements"].extend(measurements)
+            target["annotations"].extend(annotations)
 
     return [
         GspsPresentationState(
@@ -376,24 +392,19 @@ def _collect_text_records(annotation_item: Any, pixel_center: float) -> list[_Te
     return records
 
 
-def _collect_default_referenced_sop_uids(dataset: Any) -> list[str]:
-    sop_uids: list[str] = []
-    for series_item in _sequence_items(getattr(dataset, "ReferencedSeriesSequence", None)):
-        for image_item in _sequence_items(getattr(series_item, "ReferencedImageSequence", None)):
-            sop_uid = _safe_text(getattr(image_item, "ReferencedSOPInstanceUID", None))
-            if sop_uid:
-                sop_uids.append(sop_uid)
-    return sop_uids
-
-
-def _resolve_annotation_referenced_sop_uid(
-    annotation_item: Any, default_referenced_sop_uids: list[str]
-) -> str | None:
-    for image_item in _sequence_items(getattr(annotation_item, "ReferencedImageSequence", None)):
-        sop_uid = _safe_text(getattr(image_item, "ReferencedSOPInstanceUID", None))
-        if sop_uid:
-            return sop_uid
-    return default_referenced_sop_uids[0] if default_referenced_sop_uids else None
+def _image_sop_uids(references: Iterable[Any]) -> tuple[tuple[str, ...], set[str]]:
+    whole_images: dict[str, None] = {}
+    frame_restricted = set()
+    for item in references:
+        uid = _safe_text(getattr(item, "ReferencedSOPInstanceUID", None))
+        if not uid:
+            continue
+        if getattr(item, "ReferencedFrameNumber", None) is None:
+            whole_images[uid] = None
+        else:
+            frame_restricted.add(uid)
+    # The SOP-level return type cannot represent a subset of an image's frames.
+    return tuple(whole_images), frame_restricted.difference(whole_images)
 
 
 def _build_measurement_annotation_item(

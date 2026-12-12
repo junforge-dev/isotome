@@ -83,9 +83,12 @@ class PetReconstructor:
                              view_anchors=MprViewAnchors.centered(grids))
         pet_window = request.pet_window
         if pet_window is None or (request.value_unit and request.value_unit != unit):
-            ratio = pet.pixel_value_meta.scale_from_source / pet_base.pixel_value_meta.scale_from_source
-            upper = (pet_base.default_window.center + pet_base.default_window.width / 2) * ratio
-            pet_window = WindowLevel(upper / 2, upper)
+            if pet.value_unit_windows is not None:
+                pet_window = pet.default_window
+            else:
+                ratio = pet.pixel_value_meta.scale_from_source / pet_base.pixel_value_meta.scale_from_source
+                upper = (pet_base.default_window.center + pet_base.default_window.width / 2) * ratio
+                pet_window = WindowLevel(upper / 2, upper)
         minimum = 0.01 if pet.pixel_value_meta.is_suv else 0.001
         upper = max(minimum, pet_window.center + pet_window.width / 2)
         pet_window = WindowLevel(upper / 2, upper)

@@ -21,6 +21,13 @@ class PixelUnitOption:
     scale_from_source: float
     available: bool = True
     warning: str | None = None
+    offset_from_source: float = 0.0
+
+    def convert_source(self, values):
+        if self.scale_from_source == 1 and self.offset_from_source == 0:
+            return values
+        scaled = values * self.scale_from_source
+        return scaled + self.offset_from_source if self.offset_from_source else scaled
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +42,8 @@ class PixelValueMeta:
     unit_id: str = "native"
     scale_from_source: float = 1.0
     unit_options: tuple[PixelUnitOption, ...] = ()
+    offset_from_source: float = 0.0
+    has_pet_rwvm: bool = False
 
     @property
     def is_suv(self) -> bool:

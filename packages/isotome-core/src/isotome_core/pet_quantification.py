@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import exp, floor, isclose, isfinite, log, log10
 import re
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import numpy as np
 from pydicom.dataset import Dataset
@@ -290,14 +290,13 @@ def _rwvm_bounds(item: Dataset, *, allow_unbounded: bool) -> tuple[float, float]
     return (low, high) if low is not None and high is not None and low <= high else None
 
 
-def _measurement_unit_from_rwvm(
+def _measurement_units_from_rwvm(
     dataset: Dataset | None, stored_range: tuple[float, float] | None = None,
-) -> tuple[str | None, float, float, str | None]:
-    """One affine must cover every potentially sampled stored value in the chosen unit."""
+) -> Iterator[tuple[str, float, float, str]]:
+    """Each unit needs one affine covering all potentially sampled stored values."""
     items = _sequence_items(dataset, "RealWorldValueMappingSequence")
-    unavailable = (None, 1., 0., None)
     if not items or dataset is None:
-        return unavailable
+        return
     bits = safe_float(dataset.get("BitsStored"))
     integer = bits is not None and bits.is_integer() and 1 <= bits <= 64
     if stored_range is None and integer:
@@ -306,7 +305,7 @@ def _measurement_unit_from_rwvm(
         stored_range = (-limit if signed else 0, limit - 1)
     domain = stored_range if stored_range is not None else (-float("inf"), float("inf"))
     if domain[0] > domain[1]:
-        return unavailable
+        return
 
     groups = {}
     for item in items:
@@ -340,16 +339,28 @@ def _measurement_unit_from_rwvm(
             covered = max(covered, high)
         else:
             if covered >= domain[1]:
-                return unit, *affine, label
-    return unavailable
+                yield unit, *affine, label
 
 
-def _mapping_from_stored_to_cached(dataset: Dataset | None, rwv_slope: float, rwv_intercept: float) -> tuple[float, float]:
-    rescale_slope = safe_float(getattr(dataset, "RescaleSlope", None)) if dataset is not None else None
-    rescale_intercept = safe_float(getattr(dataset, "RescaleIntercept", None)) if dataset is not None else None
-    slope = rescale_slope if rescale_slope not in (None, 0.0) else 1.0
-    intercept = rescale_intercept or 0.0
-    return rwv_slope / slope, rwv_intercept - intercept * rwv_slope / slope
+def _measurement_unit_from_rwvm(
+    dataset: Dataset | None, stored_range: tuple[float, float] | None = None,
+) -> tuple[str | None, float, float, str | None]:
+    return next(_measurement_units_from_rwvm(dataset, stored_range), (None, 1., 0., None))
+
+
+def _mapping_from_stored_to_cached(dataset: Dataset, rwv_slope: float, rwv_intercept: float) -> tuple[float, float] | None:
+    if dataset.get("ModalityLUTSequence"):
+        return None
+    # The modality transform applies rescale only when both attributes exist.
+    if "RescaleSlope" not in dataset or "RescaleIntercept" not in dataset:
+        return rwv_slope, rwv_intercept
+    slope = safe_float(dataset.RescaleSlope)
+    intercept = safe_float(dataset.RescaleIntercept)
+    if slope in (None, 0.0) or intercept is None:
+        return None
+    scale = rwv_slope / slope
+    offset = rwv_intercept - intercept * scale
+    return (scale, offset) if isfinite(scale) and isfinite(offset) else None
 
 
 def _valid_positive(value: float | None) -> bool:
@@ -433,18 +444,17 @@ def build_pet_quantification_context(
         PET_UNIT_SOURCE: PetLinearMapping(1.0, 0.0, source_label, "DICOM source values")
     }
 
-    rwvm_unit, rwvm_slope, rwvm_intercept, rwvm_label = _measurement_unit_from_rwvm(dataset, stored_range)
-    if rwvm_unit is not None:
-        rwvm_scale, rwvm_offset = _mapping_from_stored_to_cached(dataset, rwvm_slope, rwvm_intercept)
+    for rwvm_unit, rwvm_slope, rwvm_intercept, rwvm_label in _measurement_units_from_rwvm(dataset, stored_range):
+        cached_mapping = _mapping_from_stored_to_cached(dataset, rwvm_slope, rwvm_intercept)
+        if cached_mapping is None:
+            continue
+        rwvm_scale, rwvm_offset = cached_mapping
         label = rwvm_label or PET_UNIT_LABELS.get(rwvm_unit, rwvm_unit)
         mappings[rwvm_unit] = PetLinearMapping(rwvm_scale, rwvm_offset, label, "Real World Value Mapping")
-        if rwvm_unit == "BQML":
-            mappings[PET_UNIT_KBQML] = PetLinearMapping(
-                rwvm_scale * 0.001,
-                rwvm_offset * 0.001,
-                PET_UNIT_LABELS[PET_UNIT_KBQML],
-                "Real World Value Mapping",
-            )
+    if "BQML" in mappings:
+        activity = mappings["BQML"]
+        mappings[PET_UNIT_KBQML] = replace(activity, scale=activity.scale * 0.001,
+                                          offset=activity.offset * 0.001, label=PET_UNIT_LABELS[PET_UNIT_KBQML])
 
     native_suv_unit: str | None = None
     if source_units in {"GML", "SUV", "SUVBW"}:
@@ -468,17 +478,14 @@ def build_pet_quantification_context(
             f"Native DICOM {source_units}{f' / {suv_type}' if suv_type else ''}",
         )
 
-    bqml_mapping: PetLinearMapping | None = None
+    bqml_mapping = mappings.get("BQML")
     if source_units == "BQML":
-        bqml_mapping = PetLinearMapping(1.0, 0.0, "Bq/ml", "Native DICOM BQML")
+        if bqml_mapping is None:
+            bqml_mapping = PetLinearMapping(1.0, 0.0, "Bq/ml", "Native DICOM BQML")
         mappings.setdefault(
             PET_UNIT_KBQML,
             PetLinearMapping(0.001, 0.0, PET_UNIT_LABELS[PET_UNIT_KBQML], "Native DICOM BQML"),
         )
-    elif rwvm_unit == "BQML":
-        bqml_mapping = PetLinearMapping(rwvm_scale, rwvm_offset, "Bq/ml", "Real World Value Mapping")
-    elif rwvm_unit == PET_UNIT_KBQML:
-        bqml_mapping = PetLinearMapping(rwvm_scale * 1000.0, rwvm_offset * 1000.0, "Bq/ml", "Real World Value Mapping")
 
     dose_bq, dose_reason = resolve_decay_corrected_dose_bq(dataset, series_reference=series_reference)
     weight_kg = safe_float(getattr(dataset, "PatientWeight", None)) if dataset is not None else None
@@ -522,14 +529,6 @@ def build_pet_quantification_context(
                         "BQML + Janmahasatian lean body mass",
                     ),
                 )
-
-    if rwvm_unit == PET_UNIT_PERCENT_ID_G:
-        mappings[PET_UNIT_PERCENT_ID_G] = PetLinearMapping(
-            rwvm_scale,
-            rwvm_offset,
-            PET_UNIT_LABELS[PET_UNIT_PERCENT_ID_G],
-            "Real World Value Mapping",
-        )
 
     reasons: dict[str, str] = {}
     if PET_UNIT_KBQML not in mappings:

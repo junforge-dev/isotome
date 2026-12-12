@@ -131,6 +131,7 @@ class DicomVolume:
     suv_pixels: np.ndarray | None = None
     suv_value_meta: PixelValueMeta | None = None
     fingerprint: str = ""
+    value_unit_windows: dict[str, WindowLevel] | None = None
 
     def in_unit(self, unit_id: str | None) -> DicomVolume:
         """A light view of cached quantitative pixels, never a relabelled SUV."""
@@ -139,16 +140,22 @@ class DicomVolume:
             return self
         option = next((o for o in self.pixel_value_meta.unit_options
                        if o.unit_id == unit_id and o.available), None)
+        window = self.value_unit_windows.get(unit_id, self.default_window) if self.value_unit_windows else self.default_window
         if option is not None and self.suv_value_meta is not None and unit_id == self.suv_value_meta.unit_id:
-            return replace(self, modality_pixels=self.suv_pixels, pixel_value_meta=self.suv_value_meta)
+            return replace(self, modality_pixels=self.suv_pixels, pixel_value_meta=self.suv_value_meta,
+                           default_window=window)
         if option is None or self.source_pixels is None:
             raise ValueError(_msg('text.0269', value1=unit_id))
-        meta = replace(self.source_value_meta or self.pixel_value_meta,
+        source_meta = self.source_value_meta or self.pixel_value_meta
+        meta = replace(source_meta,
                        unit=option.unit, unit_id=unit_id,
                        scale_from_source=option.scale_from_source,
-                       suv_type=None)
-        return replace(self, modality_pixels=self.source_pixels * option.scale_from_source,
-                       pixel_value_meta=meta)
+                       offset_from_source=option.offset_from_source,
+                       suv_type="BW" if unit_id == "suvbw" else source_meta.suv_type if unit_id == source_meta.unit_id else None)
+        if self.value_unit_windows is not None and unit_id != source_meta.unit_id:
+            meta = replace(meta, quantification="derived")
+        return replace(self, modality_pixels=option.convert_source(self.source_pixels),
+                       pixel_value_meta=meta, default_window=window)
 
 
 @dataclass(frozen=True, slots=True)

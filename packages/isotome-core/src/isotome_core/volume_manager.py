@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass, replace
 from collections import OrderedDict
 from hashlib import sha256
+from math import isclose
 
 import numpy as np
 
@@ -18,6 +19,7 @@ from isotome_core.model import (
     DicomSeriesRecord,
     InstanceDisplayMeta,
     WindowLevel,
+    PixelUnitOption,
     PixelValueMeta,
 )
 from isotome_core.model.dicom_core import (
@@ -256,6 +258,7 @@ class VolumeManager:
             pixel_value_meta=frames.value_meta,
             source_pixels=source_pixels,
             source_value_meta=frames.source_meta,
+            value_unit_windows=frames.unit_windows,
         )
 
     @staticmethod
@@ -348,6 +351,21 @@ class _VolumeFrames:
     source_meta: PixelValueMeta | None
     window: WindowLevel
     representative_meta: InstanceDisplayMeta
+    unit_windows: dict[str, WindowLevel] | None = None
+
+
+def _series_pet_rwvm_options(value_metas: list[PixelValueMeta]) -> tuple[PixelUnitOption, ...]:
+    """Use only maps which can be applied to the completed source volume."""
+    common = {option.unit_id: option for option in value_metas[0].unit_options if option.available}
+    for meta in value_metas[1:]:
+        available = {option.unit_id: option for option in meta.unit_options if option.available}
+        for unit_id, first in tuple(common.items()):
+            current = available.get(unit_id)
+            if (current is None
+                    or not isclose(current.scale_from_source, first.scale_from_source, rel_tol=1e-10)
+                    or not isclose(current.offset_from_source, first.offset_from_source, rel_tol=1e-10, abs_tol=1e-12)):
+                del common[unit_id]
+    return tuple(common.values())
 
 
 def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str, pet_series_start: str) -> _VolumeFrames:
@@ -366,6 +384,9 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     mr_source_window: WindowLevel | None = None
     pet_windows: list[WindowLevel] = []
     pet_source_windows: list[WindowLevel] = []
+    pet_rwvm_windows: dict[str, list[WindowLevel]] = {}
+    nonempty_pet_metas: list[PixelValueMeta] = []
+    unit_windows = None
     representative_meta: InstanceDisplayMeta | None = None
 
     for index, instance in enumerate(instances):
@@ -422,8 +443,25 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
             if source_meta is not None:
                 pet_source_windows.append(loader.resolve_window(dataset, None, modality_pixels,
                                                                  source_meta, 1.0))
+            if np.isfinite(modality_pixels).any():
+                nonempty_pet_metas.append(value_meta)
+                for option in value_meta.unit_options:
+                    if not option.available:
+                        continue
+                    if option.unit_id == value_meta.unit_id:
+                        window = pet_windows[-1]
+                    elif option.unit_id == "source":
+                        window = pet_source_windows[-1]
+                    elif not value_meta.has_pet_rwvm:
+                        upper = max(.001, pet_source_windows[-1].width * option.scale_from_source)
+                        window = WindowLevel(upper / 2, upper)
+                    else:
+                        meta = loader.pet_rwvm_value_meta(value_meta.source_unit, option, value_meta.unit_options)
+                        window = loader.resolve_window(dataset, None, option.convert_source(modality_pixels),
+                                                       meta, option.scale_from_source)
+                    pet_rwvm_windows.setdefault(option.unit_id, []).append(window)
 
-        volume_pixels[index] = display_pixels
+        volume_pixels[index] = modality_pixels if modality == "PT" and source_pixels is None else display_pixels
         if source_pixels is not None:
             source_pixels[index] = modality_pixels
 
@@ -433,7 +471,28 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     if modality == "PT":
         if len({m.source_unit for m in value_metas}) != 1:
             raise VolumeBuildError(_msg('text.0152'))
-        if value_meta.source_unit == "BQML":
+        if any(meta.has_pet_rwvm for meta in nonempty_pet_metas):
+            options = _series_pet_rwvm_options(nonempty_pet_metas)
+            available = {option.unit_id: option for option in options}
+            native_id = source_meta.unit_id
+            native = available.get(native_id)
+            if native is None:
+                raise VolumeBuildError(_msg('text.0154'))
+            if value_meta.source_unit == "GML":
+                option = native
+            else:
+                option = available.get("suvbw") or (available.get("kbqml") if value_meta.source_unit != "BQML" else None) or native
+            source_pixels = volume_pixels if source_pixels is None else source_pixels
+            source_meta = replace(source_meta, unit_options=options)
+            if any(option.unit_id not in available for meta in nonempty_pet_metas
+                   for option in meta.unit_options if option.available):
+                source_meta = replace(source_meta, warning=_msg("pet.calibrationDiffers"))
+            unit_windows = {unit_id: max(pet_rwvm_windows[unit_id], key=lambda w: w.width) for unit_id in available}
+            value_meta = (source_meta if option is native else
+                          loader.pet_rwvm_value_meta(value_meta.source_unit, option, options))
+            volume_pixels = option.convert_source(source_pixels)
+            pet_windows = pet_rwvm_windows[option.unit_id]
+        elif value_meta.source_unit == "BQML":
             warning = next((m.warning for m in value_metas if m.quantification == "unavailable"), None)
             if warning:
                 options = tuple(replace(o, available=False, warning=warning)
@@ -473,7 +532,7 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     if default_window is None or representative_meta is None:
         raise VolumeBuildError("Could not determine the volume display metadata")
     return _VolumeFrames(volume_pixels, source_pixels, value_meta, source_meta,
-                         default_window, representative_meta)
+                         default_window, representative_meta, unit_windows)
 
 
 def series_fingerprint(series: DicomSeriesRecord) -> str:

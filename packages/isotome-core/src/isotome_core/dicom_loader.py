@@ -261,6 +261,8 @@ class DicomLoader:
                 else:
                     dataset = pydicom.dcmread(instance_path)
                     pixels = self.to_modality_pixels(dataset)
+                    if "RealWorldValueMappingSequence" in dataset:
+                        header._isotome_pet_stored_range = getattr(dataset, "_isotome_pet_stored_range", None)
                 # Keep the header and decoded frame, not a second raw PixelData buffer.
                 dataset = header
                 if frame_index is not None:
@@ -380,6 +382,14 @@ class DicomLoader:
         if is_color(dataset):
             return np.ascontiguousarray(stored)
         padding_mask = DicomLoader._padding_mask(stored, dataset)
+        if str(dataset.get("Modality", "")).upper() == "PT" and dataset.get("RealWorldValueMappingSequence"):
+            # RWVM bounds describe stored samples and exclude declared padding.
+            dataset._isotome_pet_stored_range = None
+            if padding_mask is None:
+                dataset._isotome_pet_stored_range = float(stored.min()), float(stored.max())
+            elif not padding_mask.all():
+                valid = stored[~padding_mask]
+                dataset._isotome_pet_stored_range = float(valid.min()), float(valid.max())
         with np.errstate(over="ignore", invalid="ignore"):
             transformed = stored if ct_uses_stored_values(dataset) else apply_modality_lut(stored, dataset)
             values = np.asarray(transformed, dtype=np.float32)
@@ -444,6 +454,15 @@ class DicomLoader:
 
         units = (_optional_str(getattr(dataset, "Units", None)) or "").upper()
         suv_type = _optional_str(getattr(dataset, "SUVType", None))
+        rwvm_options = DicomLoader._pet_rwvm_options(dataset, units, suv_type, pet_series_start)
+        if rwvm_options:
+            native = rwvm_options[-1]
+            default = (native if units == "GML" or (units == "BQML" and rwvm_options[0].unit_id != "suvbw")
+                       else rwvm_options[0])
+            option = next((item for item in rwvm_options if item.unit_id == preferred_unit), default)
+            values = np.ascontiguousarray(option.convert_source(modality_pixels), dtype=np.float32)
+            return values, DicomLoader.pet_rwvm_value_meta(units, option, rwvm_options), option.scale_from_source
+
         if units == "GML":
             unit, normalized_type = _suv_unit(suv_type)
             option = PixelUnitOption(
@@ -536,6 +555,48 @@ class DicomLoader:
             unit_id=option.unit_id,
             unit_options=(option,),
         ), 1.0
+
+    @staticmethod
+    def _pet_rwvm_options(dataset: FileDataset, units: str, suv_type: str | None,
+                          pet_series_start: str | None) -> tuple[PixelUnitOption, ...]:
+        if not dataset.get("RealWorldValueMappingSequence"):
+            return ()
+        from isotome_core.pet_quantification import build_pet_quantification_context
+
+        context = build_pet_quantification_context(dataset, series_reference=pet_series_start,
+            stored_range=getattr(dataset, "_isotome_pet_stored_range", None))
+        explicit_units = {unit for unit, mapping in context.mappings.items()
+                          if mapping.provenance == "Real World Value Mapping"}
+        if context.support_status == "unsupported" or not explicit_units.intersection({"BQML", "kBqml", "SUVbw"}):
+            return ()
+        options = []
+        for unit_id, unit in (("suvbw", "SUVbw"), ("kbqml", "kBq/ml")):
+            if units == "GML" and unit_id == "suvbw" and unit not in explicit_units:
+                continue  # A native or computed SUV is not an additional declared mapping.
+            mapping = context.mapping_for(unit_id)
+            if mapping is not None and mapping.scale != 0 and isfinite(mapping.scale) and isfinite(mapping.offset):
+                options.append(PixelUnitOption(unit_id, mapping.label, unit, mapping.scale,
+                                               offset_from_source=mapping.offset))
+        if not options:
+            return ()
+        if units == "GML":
+            unit, native_type = _suv_unit(suv_type)
+            options.append(PixelUnitOption(f"suv-{native_type.casefold()}",
+                f"{'cm²/ml' if native_type == 'BSA' else 'g/ml'} ({unit})", unit, 1.0))
+        else:
+            options.append(PixelUnitOption("source", f"Source ({units})" if units else "Source",
+                                           _pet_native_unit(units), 1.0))
+        return tuple(options)
+
+    @staticmethod
+    def pet_rwvm_value_meta(units: str, option: PixelUnitOption,
+                            options: tuple[PixelUnitOption, ...]) -> PixelValueMeta:
+        native_suv = option.unit_id.removeprefix("suv-").upper() if option.unit_id.startswith("suv-") else None
+        return PixelValueMeta(unit=option.unit, source_unit=units or None,
+            suv_type="BW" if option.unit_id == "suvbw" else native_suv,
+            quantification="native" if option.unit_id == "source" or native_suv else "derived",
+            unit_id=option.unit_id, scale_from_source=option.scale_from_source,
+            unit_options=options, offset_from_source=option.offset_from_source, has_pet_rwvm=True)
 
     @staticmethod
     def _suvbw_scale(
@@ -648,14 +709,16 @@ class DicomLoader:
 
         if source_window is not None:
             center, width = source_window.center, source_window.width
-            if modality == "PT":
+            if modality == "PT" and value_scale > 0:
                 upper = (center + width / 2.0) * value_scale
+                if pixel_value_meta is not None:
+                    upper += pixel_value_meta.offset_from_source
                 if isfinite(upper) and upper > minimum_width:
                     return WindowLevel(
                         center=upper / 2.0,
                         width=upper,
                     )
-            else:
+            elif modality != "PT":
                 return DicomLoader.normalize_window(
                     WindowLevel(center=center, width=width),
                     minimum_width=minimum_width,
