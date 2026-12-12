@@ -12,6 +12,7 @@ from pydicom.multival import MultiValue
 from pydicom.pixels import apply_modality_lut
 from isotome_core.ct import classic_ct_value_meta, ct_rescale, ct_uses_stored_values, validate_ct_dataset
 from isotome_core.enhanced_frames import is_enhanced_ct
+from isotome_core.model.dicom_types import VoiLut
 from isotome_core.mr import MR_MINIMUM_WINDOW, automatic_mr_window, read_mr_parameters, validate_mr_dataset
 from isotome_core.pet_timing import (
     dataset_utc_offset, pet_scan_start, radiopharmaceutical_start_datetime, scan_start_key,
@@ -60,6 +61,45 @@ def source_voi(dataset, *, numeric_range=False) -> tuple[WindowLevel | None, str
             or width <= 0 or (function == "LINEAR" and width < 1)):
         return None, "LINEAR_EXACT"
     return WindowLevel(center, width), function
+
+
+def source_voi_lut(dataset, *, prefer_lut: bool = False) -> VoiLut | None:
+    """Choose a valid grayscale table when the source has no preferred window."""
+    sequence = getattr(dataset, "VOILUTSequence", None)
+    if not sequence or str(dataset.get("Modality", "")).upper() in {"PT", "PET"}:
+        return None
+    if ct_uses_stored_values(dataset) or (not prefer_lut and source_voi(dataset)[0] is not None):
+        return None
+    if str(dataset.get("PhotometricInterpretation", "")).upper() not in {"MONOCHROME1", "MONOCHROME2"}:
+        return None
+    syntax = getattr(getattr(dataset, "file_meta", None), "TransferSyntaxUID", None)
+    little_endian = syntax.is_little_endian if syntax and syntax.is_transfer_syntax else dataset.original_encoding[1]
+    for item in sequence:
+        try:
+            count, first, bits = map(int, item.LUTDescriptor)
+            count = count or 65536
+            if not (1 <= count <= 65536 and 8 <= bits <= 16 and -32768 <= first <= 65535):
+                continue
+            data = item.LUTData
+            if isinstance(data, bytes):
+                # Some 8-bit tables use one padded word per entry (PS3.3 C.11.2.1.1).
+                if bits == 8 and len(data) in (count, count + count % 2):
+                    values = np.frombuffer(data, dtype=np.uint8, count=count)
+                elif len(data) == 2 * count:
+                    values = np.frombuffer(data, dtype=">u2" if little_endian is False else "<u2")
+                else:
+                    continue
+            else:
+                values = np.atleast_1d(data)
+            maximum = (1 << bits) - 1
+            if (values.shape != (count,) or values.dtype.kind not in "iu"
+                    or values.min() < 0 or values.max() > maximum):
+                continue
+            gray = values.astype(np.uint32) * 255 // maximum
+            return VoiLut(first, gray.astype(np.uint8).tobytes())
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+    return None
 
 
 def _ct_needs_numeric_window(dataset):
@@ -224,6 +264,7 @@ class DicomLoader:
             target_window=render_request.window,
             inverted=render_request.inverted,
             preferred_unit=getattr(render_request, "value_unit", None),
+            prefer_voi_lut=getattr(render_request, "prefer_voi_lut", False),
             modality_pixels=pixels,
             pet_series_start=pet_series_start,
         )
@@ -285,6 +326,7 @@ class DicomLoader:
         preferred_unit: str | None = None,
         modality_pixels: np.ndarray | None = None,
         pet_series_start: str | None = None,
+        prefer_voi_lut: bool = False,
     ) -> DicomLoadResult:
         """Load one source DICOM frame and prepare its display result."""
         from isotome_core.color_image import is_color, color_pixels
@@ -353,6 +395,7 @@ class DicomLoader:
             inverted=inverted if modality == "PT" else instance_meta.grayscale_inverted(inverted),
             minimum_width=instance_meta.minimum_window_width(minimum_width),
             voi_lut_function=instance_meta.voi_lut_function,
+            voi_lut=instance_meta.voi_lut if effective_target_window is None or prefer_voi_lut else None,
         )
 
         return DicomLoadResult(
@@ -775,8 +818,11 @@ class DicomLoader:
         minimum_width: float = 1.0,
         *,
         voi_lut_function: str = "LINEAR_EXACT",
+        voi_lut: VoiLut | None = None,
     ) -> np.ndarray:
         """Window any modality-valued 2D array, source stack or MPR plane."""
+        if voi_lut is not None:
+            return voi_lut.apply(modality_pixels, inverted)
         effective_window = DicomLoader.normalize_window(
             target_window,
             minimum_width=minimum_width,
@@ -815,6 +861,7 @@ class DicomLoader:
             window, function = None, "LINEAR_EXACT"
         return InstanceDisplayMeta(
             voi_lut_function=function,
+            voi_lut=source_voi_lut(dataset),
             continuous_width_limit=_continuous_width_limit(dataset, window),
             mr_parameters=read_mr_parameters(dataset),
             frame_index=getattr(dataset, "_voxplane_frame_index", None),

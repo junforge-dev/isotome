@@ -20,6 +20,7 @@ from pydicom.uid import (
 )
 
 from isotome_core.errors import IsotomeValueError
+from isotome_core.model.dicom_types import VoiLut
 
 GSPS_SOP_CLASS_UIDS = frozenset({str(GrayscaleSoftcopyPresentationStateStorage)})
 GSPS_MEASUREMENT_LAYER = "MEASURE"
@@ -165,6 +166,7 @@ def build_gsps_dicom_bytes(
     measurements: Iterable[GspsOverlayInput],
     annotations: Iterable[GspsOverlayInput],
     reference_dataset: Dataset | None,
+    voi_lut: VoiLut | None = None,
     fallback_size: tuple[int, int] = (1, 1),
     manufacturer: str = "Isotome",
     content_label: str = "ISOTOME",
@@ -240,6 +242,24 @@ def build_gsps_dicom_bytes(
     series_item.SeriesInstanceUID = series_uid
     series_item.ReferencedImageSequence = Sequence([deepcopy(referenced_sop)])
     dataset.ReferencedSeriesSequence = Sequence([series_item])
+
+    if voi_lut is not None:
+        # Expand the displayed gray levels exactly. OW also fits a 65536-entry
+        # table in explicit VR, where US has a 16-bit value length.
+        table = Dataset()
+        values = np.frombuffer(voi_lut.values, dtype=np.uint8).astype("<u2") * 257
+        descriptor = [values.size % 65536, voi_lut.first, 16]
+        table.add_new(0x00283002, "SS" if voi_lut.first < 0 else "US", descriptor)
+        table.add_new(0x00283006, "OW", values.tobytes())
+        voi = Dataset()
+        voi.VOILUTSequence = Sequence([table])
+        voi.ReferencedImageSequence = Sequence([deepcopy(referenced_sop)])
+        dataset.SoftcopyVOILUTSequence = Sequence([voi])
+        if getattr(reference_dataset, "PhotometricInterpretation", "") == "MONOCHROME1":
+            dataset.PresentationLUTShape = "INVERSE"
+        for attr in ("RescaleSlope", "RescaleIntercept", "RescaleType", "ModalityLUTSequence"):
+            if hasattr(reference_dataset, attr):
+                setattr(dataset, attr, deepcopy(getattr(reference_dataset, attr)))
 
     area_item = Dataset()
     area_item.ReferencedImageSequence = Sequence([deepcopy(referenced_sop)])

@@ -57,6 +57,7 @@ class _RenderRequestBase:
     inverted: bool
     color_map: str = "grayscale"
     display_mapping: DisplayMappingIntent = field(default_factory=DisplayMappingIntent)
+    prefer_voi_lut: bool = False
     cancel_event: Event | None = field(default=None, compare=False, repr=False)
 
 

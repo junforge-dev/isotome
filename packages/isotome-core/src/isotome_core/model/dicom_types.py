@@ -85,6 +85,23 @@ class MrParameters:
 
 
 @dataclass(frozen=True, slots=True)
+class VoiLut:
+    """DICOM modality-domain lookup, normalized to display gray levels."""
+
+    first: int
+    values: bytes = field(repr=False)
+
+    def apply(self, pixels: np.ndarray, inverted: bool = False) -> np.ndarray:
+        valid = np.isfinite(pixels)
+        gray = np.zeros(pixels.shape, dtype=np.uint8)
+        values = np.frombuffer(self.values, dtype=np.uint8)
+        indices = np.clip(pixels[valid].astype(np.float64) - self.first, 0, values.size - 1)
+        mapped = values[indices.astype(np.intp)]
+        gray[valid] = 255 - mapped if inverted else mapped
+        return gray
+
+
+@dataclass(frozen=True, slots=True)
 class InstanceDisplayMeta:
     instance_number: int | None
     sop_instance_uid: str | None
@@ -107,6 +124,7 @@ class InstanceDisplayMeta:
     frame_index: int | None = None
     voi_lut_function: str = "LINEAR_EXACT"
     continuous_width_limit: float | None = None
+    voi_lut: VoiLut | None = None
 
     def grayscale_inverted(self, manual: bool = False) -> bool:
         """Combine source grayscale polarity and the user's display inversion once."""

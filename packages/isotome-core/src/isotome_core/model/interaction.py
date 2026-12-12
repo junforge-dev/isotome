@@ -17,6 +17,7 @@ class SliceIndexChange:
 class WindowLevelChange:
     window: WindowLevel
     inverted: bool
+    prefer_voi_lut: bool = False
 
 
 @dataclass(frozen=True, slots=True)
