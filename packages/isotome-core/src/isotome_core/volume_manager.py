@@ -382,6 +382,8 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     loader = DicomLoader(maximum_cache_frames=1)
     default_window: WindowLevel | None = None
     mr_source_window: WindowLevel | None = None
+    mr_window_distance = len(instances)
+    mr_window_function = "LINEAR_EXACT"
     pet_windows: list[WindowLevel] = []
     pet_source_windows: list[WindowLevel] = []
     pet_rwvm_windows: dict[str, list[WindowLevel]] = {}
@@ -430,12 +432,17 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
                 dataset
             )
 
-        if modality == "MR" and mr_source_window is None:
-            mr_source_window, function = source_voi(dataset)
-            if mr_source_window is not None:
-                # The first usable source window can belong to a later slice.
-                representative_meta = replace(representative_meta,
-                    voi_lut_function=function, continuous_width_limit=mr_source_window.width)
+        if modality == "MR":
+            # An edge slice may contain mostly background and have a very
+            # narrow, valid VOI. Use one actual source pair nearest the physical
+            # midpoint of this regular grid. On a tie, prefer the upper index
+            # (the default 2D slice for an even-sized stack).
+            distance = abs(2 * index - (len(instances) - 1))
+            if distance <= mr_window_distance:
+                window, function = source_voi(dataset)
+                if window is not None:
+                    mr_source_window, mr_window_function = window, function
+                    mr_window_distance = distance
 
         if modality == "PT":
             pet_windows.append(loader.resolve_window(dataset, None, display_pixels,
@@ -524,10 +531,13 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     check_render_cancelled()
 
     if modality == "MR":
-        # Prefer the first valid source VOI. Only absent/invalid source windows
-        # need a volume-wide fallback, which avoids sampling an empty edge slice.
-        from isotome_core.mr import automatic_mr_window
-        default_window = mr_source_window or automatic_mr_window(volume_pixels)
+        if mr_source_window is not None:
+            default_window = mr_source_window
+            representative_meta = replace(representative_meta, voi_lut=None,
+                voi_lut_function=mr_window_function, continuous_width_limit=mr_source_window.width)
+        else:
+            from isotome_core.mr import automatic_mr_window
+            default_window = automatic_mr_window(volume_pixels)
 
     if default_window is None or representative_meta is None:
         raise VolumeBuildError("Could not determine the volume display metadata")

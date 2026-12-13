@@ -49,3 +49,48 @@ def test_mr_degenerate_percentiles_retain_the_finite_extrema():
     for values in ([], [np.nan, np.inf, -np.inf]):
         window = automatic_mr_window(np.array(values))
         assert (window.width, window.center) == (1, .5)
+
+
+@pytest.mark.parametrize("widths,expected", [
+    ([40, 280, 446, 352, 38], 2),
+    ([40, 280, 446, 38], 2),
+    ([40, 280, 0, 38], 1),
+    ([40, 0, 0, 460, 38], 3),
+    ([0, 0, 0, 38], 3),
+    ([40, 0, 0, 0], 0),
+    ([0, 0, 0], None),
+])
+def test_mr_volume_uses_the_valid_source_window_closest_to_the_centre(tmp_path, widths, expected):
+    from types import SimpleNamespace
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
+
+    from isotome_core.model import WindowLevel
+    from isotome_core.volume_manager import _read_volume_frames
+
+    instances = []
+    values = np.arange(len(widths) * 64, dtype="<i2").reshape(-1, 8, 8)
+    for i, width in enumerate(widths):
+        path = tmp_path / f"slice{i}.dcm"
+        meta = FileMetaDataset()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        image = FileDataset(None, {}, file_meta=meta, preamble=bytes(128))
+        image.SOPInstanceUID, image.SOPClassUID = generate_uid(), MRImageStorage
+        image.Modality = "MR"
+        image.PhotometricInterpretation, image.SamplesPerPixel = "MONOCHROME2", 1
+        image.BitsAllocated, image.BitsStored, image.HighBit = 16, 16, 15
+        image.Rows, image.Columns, image.PixelRepresentation = 8, 8, 1
+        image.WindowWidth, image.WindowCenter = width, 60 + i
+        image.VOILUTFunction = "SIGMOID" if i == expected else "LINEAR"
+        image.PixelData = values[i].tobytes()
+        image.save_as(path, enforce_file_format=True)
+        instances.append(SimpleNamespace(path=path, frame_index=None, rows=8, columns=8))
+    frames = _read_volume_frames(tuple(instances), "MR", "")
+    np.testing.assert_array_equal(frames.pixels, values)
+    if expected is None:
+        assert frames.window == automatic_mr_window(values)
+        assert frames.representative_meta.voi_lut_function == "LINEAR_EXACT"
+    else:
+        assert frames.window == WindowLevel(60 + expected, widths[expected])
+        assert frames.representative_meta.voi_lut_function == "SIGMOID"
+        assert frames.representative_meta.continuous_width_limit == widths[expected]
