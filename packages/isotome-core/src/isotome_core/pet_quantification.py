@@ -5,15 +5,18 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import exp, floor, isclose, isfinite, log, log10
 import re
-from typing import Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator
 
 import numpy as np
-from pydicom.dataset import Dataset
 
 from isotome_core.pet_timing import (
     dataset_utc_offset, pet_scan_start, pet_scan_start_candidate,
     radiopharmaceutical_start_datetime, scan_start_key,
 )
+
+if TYPE_CHECKING:
+    from pydicom.dataset import Dataset
+
 
 PET_UNIT_SOURCE = "source"
 PET_UNIT_KBQML = "kBqml"

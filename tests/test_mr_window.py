@@ -61,13 +61,14 @@ def test_mr_degenerate_percentiles_retain_the_finite_extrema():
     ([0, 0, 0], None),
 ])
 def test_mr_volume_uses_the_valid_source_window_closest_to_the_centre(tmp_path, widths, expected):
-    from types import SimpleNamespace
+    from isotome_core.dicom_scanner import _read_instance
     from pydicom.dataset import FileDataset, FileMetaDataset
     from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
 
     from isotome_core.model import WindowLevel
     from isotome_core.volume_manager import _read_volume_frames
 
+    study, series = generate_uid(), generate_uid()
     instances = []
     values = np.arange(len(widths) * 64, dtype="<i2").reshape(-1, 8, 8)
     for i, width in enumerate(widths):
@@ -76,6 +77,7 @@ def test_mr_volume_uses_the_valid_source_window_closest_to_the_centre(tmp_path, 
         meta.TransferSyntaxUID = ExplicitVRLittleEndian
         image = FileDataset(None, {}, file_meta=meta, preamble=bytes(128))
         image.SOPInstanceUID, image.SOPClassUID = generate_uid(), MRImageStorage
+        image.StudyInstanceUID, image.SeriesInstanceUID = study, series
         image.Modality = "MR"
         image.PhotometricInterpretation, image.SamplesPerPixel = "MONOCHROME2", 1
         image.BitsAllocated, image.BitsStored, image.HighBit = 16, 16, 15
@@ -84,7 +86,7 @@ def test_mr_volume_uses_the_valid_source_window_closest_to_the_centre(tmp_path, 
         image.VOILUTFunction = "SIGMOID" if i == expected else "LINEAR"
         image.PixelData = values[i].tobytes()
         image.save_as(path, enforce_file_format=True)
-        instances.append(SimpleNamespace(path=path, frame_index=None, rows=8, columns=8))
+        instances.append(_read_instance(path))
     frames = _read_volume_frames(tuple(instances), "MR", "")
     np.testing.assert_array_equal(frames.pixels, values)
     if expected is None:

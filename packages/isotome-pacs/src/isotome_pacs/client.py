@@ -18,22 +18,21 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-import pydicom
-from pydicom.uid import ExplicitVRLittleEndian, HTJ2KLossless, HTJ2KLosslessRPCL
-
 from isotome_pacs.config import PacsProfile
 
 
 # Keep native first for servers that inspect only the first alternative.
 # Others can send stored lossless HTJ2K without expanding it on the wire.
-HTJ2K_LOSSLESS_SYNTAXES = (HTJ2KLossless, HTJ2KLosslessRPCL)
+# Keep the wire values as strings so listing saved servers does not import
+# the DICOM pixel decoders. The order is HTJ2K Lossless followed by RPCL.
+HTJ2K_LOSSLESS_SYNTAXES = ("1.2.840.10008.1.2.4.201", "1.2.840.10008.1.2.4.202")
 HTJ2K_LOSSLESS_ACCEPT = ", ".join(
     f'{media}; transfer-syntax={syntax}'
     for media in ('multipart/related; type="application/dicom"', 'application/dicom')
     for syntax in HTJ2K_LOSSLESS_SYNTAXES
 )
 _INSTANCE_ACCEPT = (
-    f'multipart/related; type="application/dicom"; transfer-syntax={ExplicitVRLittleEndian}, '
+    'multipart/related; type="application/dicom"; transfer-syntax=1.2.840.10008.1.2.1, '
     f'{HTJ2K_LOSSLESS_ACCEPT}'
 )
 
@@ -63,6 +62,7 @@ def uid(value: str) -> str:
 
 def validate_instance(source: BinaryIO, study: str, series: str, sop: str, *, require_htj2k: bool) -> None:
     """Keep the requested instance identity and lossless fallback consistent across hosts."""
+    import pydicom
     try:
         ds = pydicom.dcmread(source, stop_before_pixels=True)
         if (str(ds.StudyInstanceUID), str(ds.SeriesInstanceUID), str(ds.SOPInstanceUID)) != (study, series, sop):

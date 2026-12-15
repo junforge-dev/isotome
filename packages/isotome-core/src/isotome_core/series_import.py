@@ -2,7 +2,7 @@
 from dataclasses import replace
 
 from isotome_core.dicom_scanner import _build_series_from_map
-from isotome_core.source_identity import SourceFrameIndex
+from isotome_core.source_identity import SourceFrameIndex, require_unique_series_studies
 
 
 def _phase_sources(phase):
@@ -73,6 +73,14 @@ def _preserve_series_phase_identifiers(rebuilt, previous_series):
 def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     incoming_uids = {s.series_instance_uid for s in result.series}
     incoming_studies = {s.study_instance_uid for s in result.series}
+    # Check before filtering to affected studies. Enhanced CT/MR can have
+    # derived display UIDs, so compare the original series UIDs as well.
+    if base_series:
+        combined = (*base_series.values(), *result.series)
+        require_unique_series_studies((s.study_instance_uid, s.series_instance_uid) for s in combined)
+        require_unique_series_studies(
+            (group.instances[0].study_instance_uid, group.instances[0].series_instance_uid)
+            for s in combined for group in (s, *s.phases) if group.instances)
     # Progressive local previews can already have exposed new IDs to open tabs.
     # Their identity history is separate from the pre-import duplicate baseline.
     reference = base_series if phase_reference_series is None else phase_reference_series

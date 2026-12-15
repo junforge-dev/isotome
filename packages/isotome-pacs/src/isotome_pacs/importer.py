@@ -44,12 +44,13 @@ def import_series(client: DicomWebClient | DimseClient, selections: list[dict], 
                 client.download_instance(study, series, sop, folder / f"{index:06d}.dcm")
                 progress((index + 1) / len(requests), _msg('text.0336', value1=index + 1, value2=len(requests)))
             count = len(requests)
-        snapshot = None
-        for snapshot in DicomFolderScanner().scan(folder):
-            check_cancel(client.cancel)
-        if snapshot is None or snapshot.dicom_file_count != count or snapshot.skipped_file_count:
-            raise PacsError(_msg('text.0337'))
+        # There is no consumer for partial lists after retrieval. Keep
+        # cancellation between files without regrouping the entire prefix.
+        snapshot = next(DicomFolderScanner().scan(
+            folder, can_publish=lambda: False, cancelled=client.cancel.is_set))
         check_cancel(client.cancel)
+        if snapshot.dicom_file_count != count or snapshot.skipped_file_count:
+            raise PacsError(_msg('text.0337'))
         snapshot = merge_import_snapshot(snapshot, base_series or {})
         check_cancel(client.cancel)
         return PacsImportResult(folder, snapshot)

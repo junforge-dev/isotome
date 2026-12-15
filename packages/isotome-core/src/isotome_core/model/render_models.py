@@ -173,7 +173,9 @@ class MprRenderResult(_RenderResultBase):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class StackRenderResult(_RenderResultBase):
-    ...
+    # Optional when the renderer provides frame provenance for overlays.
+    source_pixel_fingerprint: str = ""
+    pixel_fingerprint: str = ""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

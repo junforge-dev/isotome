@@ -3,17 +3,21 @@
 Keep source UIDs and frame indices intact. HU analysis and volume tools require
 HU grayscale frames; derived scalar/color frames may use the 2D pipeline.
 """
+from __future__ import annotations
+
 from collections import defaultdict
 from dataclasses import replace
 from hashlib import sha256
 from math import isfinite
-
-from pydicom.dataset import Dataset
-from pydicom.uid import CTImageStorage
+from typing import TYPE_CHECKING
 
 from isotome_core.model.dicom_types import PixelValueMeta
 from isotome_core.enhanced_frames import ENHANCED_CT_CLASSES, is_enhanced_ct
 from isotome_core.messages import message as _msg
+
+
+if TYPE_CHECKING:
+    from pydicom.dataset import Dataset
 
 
 # Acquisition timestamps/exposure vary per slice and are deliberately excluded.
@@ -103,6 +107,7 @@ def validate_ct_dataset(dataset):
 
 def classic_ct_value_meta(dataset: Dataset) -> PixelValueMeta:
     """Identify the modality-rescaled domain for single-frame CT images."""
+    from pydicom.uid import CTImageStorage
     if ct_rescale(dataset) is None:
         return uncalibrated_ct_values()
     source = str(getattr(dataset, "RescaleType", "") or "").strip()
@@ -127,6 +132,7 @@ def classic_ct_value_meta(dataset: Dataset) -> PixelValueMeta:
 
 
 def ct_dataset_supports_hu(dataset: Dataset) -> bool:
+    from pydicom.uid import CTImageStorage
     if (str(getattr(dataset, "Modality", "")).strip().upper() != "CT"
             or set(_image_type(dataset)) & {"SCOUT", "LOCALIZER"}
             or str(getattr(dataset, "SamplesPerPixel", "")) != "1"

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from isotome_core.messages import message as _msg
 import os
 import re
@@ -5,9 +7,7 @@ import time
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
-from typing import Iterable, Iterator, cast
-
-import pydicom
+from typing import TYPE_CHECKING, Iterable, Iterator, cast
 
 from isotome_core.ct import ct_dataset_supports_hu
 from isotome_core.mr import read_mr_parameters
@@ -20,7 +20,10 @@ from isotome_core.model import (
     DicomSeriesRecord,
     PixelSpacing,
 )
-from isotome_core.source_identity import SourceFrameIndex
+from isotome_core.errors import IsotomeValueError
+from isotome_core.source_identity import (
+    SourceFrameIndex, file_revision, require_consistent_series, require_unique_series_studies,
+)
 from isotome_core.utils import (
     _as_float,
     _as_float_tuple,
@@ -28,6 +31,10 @@ from isotome_core.utils import (
     _as_str,
     _transfer_syntax_name,
 )
+
+
+if TYPE_CHECKING:
+    import pydicom
 
 
 # Ordered from explicit temporal identifiers to cautious acquisition-time
@@ -153,7 +160,8 @@ def _iter_visible_files(folder: Path, *, checkpoint=lambda: None, onerror=None):
                 yield Path(root) / filename
 
 
-def _read_instance(file_path: Path, dataset=None) -> DicomInstanceMeta | None:
+def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInstanceMeta | None:
+    import pydicom
     if dataset is None:
         try:
             dataset = pydicom.dcmread(file_path, stop_before_pixels=True)
@@ -210,7 +218,7 @@ def _read_instance(file_path: Path, dataset=None) -> DicomInstanceMeta | None:
     )
 
     return DicomInstanceMeta(
-        path=file_path,
+        path=file_path, source_revision=revision,
         patient_name=_as_str(getattr(dataset, "PatientName", "")),
         patient_id=_as_str(getattr(dataset, "PatientID", "")),
         study_description=_as_str(getattr(dataset, "StudyDescription", "")),
@@ -279,13 +287,17 @@ def _read_instance(file_path: Path, dataset=None) -> DicomInstanceMeta | None:
 
 
 def _read_frames(file_path):
+    import pydicom
     from isotome_core.enhanced_frames import is_enhanced_image, is_enhanced_ct, frame_metadata, dimension_indices
     from isotome_core.ct import ct_frame_group
     try:
+        revision = file_revision(file_path)
         dataset = pydicom.dcmread(file_path, stop_before_pixels=True)
     except Exception:
         return ()
-    base = _read_instance(file_path, dataset)
+    if revision != file_revision(file_path):
+        raise IsotomeValueError("results.changedSource")
+    base = _read_instance(file_path, dataset, revision=revision)
     if base is None:
         return ()
     if not is_enhanced_image(dataset):
@@ -297,7 +309,7 @@ def _read_frames(file_path):
         frames = []
         for index in range(base.number_of_frames):
             metadata = frame_metadata(dataset, index)
-            item = _read_instance(file_path, metadata)
+            item = _read_instance(file_path, metadata, revision=revision)
             dimensions = dimension_indices(dataset, metadata)
             grouping = ({"ct_dimension_indices": dimensions, "ct_frame_group": ct_frame_group(metadata)}
                         if is_enhanced_ct(dataset) else {"mr_dimension_indices": dimensions})
@@ -535,6 +547,12 @@ def _apply_cross_series_group(
     records_by_uid: dict[str, DicomSeriesRecord],
     linked_uids: set[str],
 ) -> None:
+    # Never join a subset of a conflicting cycle or infer ownership from
+    # its first slice. Preserve the separate 2D series for inspection.
+    owners = {(i.patient_id, i.patient_id_issuer, "" if i.patient_id else i.patient_name)
+              for _, series in phase_series for i in series.instances}
+    if len(owners) != 1:
+        return
     series_by_value = {
         phase_value: series
         for phase_value, series in phase_series
@@ -684,7 +702,6 @@ def _matches_expected_phase_count(
     )
 
 
-
 def _build_series_from_map(
     series_map: dict[tuple[str, str], list[DicomInstanceMeta]],
     *,
@@ -692,6 +709,9 @@ def _build_series_from_map(
 ) -> list[DicomSeriesRecord]:
     from isotome_core.mr import split_mr_series
     from isotome_core.ct import split_ct_series
+    require_unique_series_studies(series_map)
+    for instances in series_map.values():
+        require_consistent_series(instances)
     series = [record for instances in series_map.values()
               for record in (split_ct_series if instances[0].modality.upper() == "CT"
                              else split_mr_series)(instances, _build_series_record)]
@@ -702,7 +722,8 @@ def _build_series_from_map(
     )
 
 class DicomFolderScanner:
-    def scan(self,folder_path) -> Iterator[DicomFolderScanSnapshot]:
+    def scan(self, folder_path, *, cancelled=lambda: False,
+             can_publish=lambda: True) -> Iterator[DicomFolderScanSnapshot]:
         folder = Path(folder_path).expanduser()
         if not folder.exists():
             raise FileNotFoundError(f"Folder does not exist: {folder}")
@@ -710,7 +731,8 @@ class DicomFolderScanner:
         if not folder.is_dir():
             raise NotADirectoryError(f"Path is not a folder: {folder}")
 
-        yield from self.scan_files(_iter_visible_files(folder), folder=folder)
+        yield from self.scan_files(_iter_visible_files(folder), folder=folder,
+                                   cancelled=cancelled, can_publish=can_publish)
 
     def scan_files(self, files, *, folder, cancelled=lambda: False,
                    snapshot_interval=0.0, can_publish=lambda: True,

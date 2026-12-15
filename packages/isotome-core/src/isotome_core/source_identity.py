@@ -39,6 +39,65 @@ def file_revision(path: Path) -> FileRevision:
     return FileRevision(str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change)
 
 
+def check_source_revision(instance: DicomInstanceMeta, revision: FileRevision | None = None) -> FileRevision:
+    """Check the actual read/cache key against the revision that supplied the scan."""
+    if revision is None:
+        revision = file_revision(instance.path)
+    if instance.source_revision is not None and revision != instance.source_revision:
+        raise IsotomeValueError("results.changedSource")
+    return revision
+
+
+def check_frame_identity(instance: DicomInstanceMeta, dataset):
+    """Verify a flattened DICOM frame when no scanner revision is available."""
+    from isotome_core.dicom_scanner import _read_instance
+    actual = _read_instance(instance.path, dataset)
+    keys = ("study_instance_uid", "series_instance_uid", "sop_class_uid", "sop_instance_uid",
+            "frame_index", "patient_id", "patient_id_issuer", "patient_name", "modality",
+            "rows", "columns", "image_position_patient", "image_orientation_patient",
+            "pixel_spacing", "frame_of_reference_uid")
+    if actual is None or any(getattr(instance, k) != getattr(actual, k) for k in keys):
+        raise IsotomeValueError("results.changedSource")
+
+
+def require_consistent_series(instances):
+    """Reject contradictory evidence, including conflicts hidden by a blank first value."""
+    patient_id = issuer = ""
+    names = set()
+    missing_id = False
+    for instance in instances:
+        pid, site = instance.patient_id.strip(), instance.patient_id_issuer.strip()
+        if (pid and patient_id and pid != patient_id) or (site and issuer and site != issuer):
+            raise IsotomeValueError("import.conflictingSeries")
+        patient_id, issuer = pid or patient_id, site or issuer
+        missing_id |= not pid
+        if name := instance.patient_name.strip():
+            names.add(name)
+        # Allow name transliteration for a single known ID. A missing ID
+        # cannot be assumed to belong to a differently named patient.
+        if missing_id and len(names) > 1:
+            raise IsotomeValueError("import.conflictingSeries")
+
+
+def require_unique_series_studies(keys):
+    """A series UID must never overwrite another study in a UID-keyed catalogue."""
+    studies = {}
+    for study_uid, series_uid in keys:
+        if studies.setdefault(series_uid, study_uid) != study_uid:
+            raise IsotomeValueError("import.conflictingSeries")
+
+
+def _same_file_after_rename(old, new):
+    # Renaming a file can update its change time, even on the same volume.
+    # Require a stable file ID, byte length, modification time and frame
+    # metadata. Cross-device copies require a digest instead.
+    a, b = old.source_revision, new.source_revision
+    return (isinstance(a, FileRevision) and isinstance(b, FileRevision)
+            and bool(a.inode) and (a.device, a.inode, a.size, a.mtime_ns)
+            == (b.device, b.inode, b.size, b.mtime_ns)
+            and replace(old, path=new.path, source_revision=b) == new)
+
+
 class SourceFrameIndex:
     """Preserve distinct objects sharing UIDs, hashing only colliding file paths."""
 
@@ -48,12 +107,13 @@ class SourceFrameIndex:
         self._files = {}
         self._digest_paths = {}
         self._digests = {}
+        self._revisions = {}
 
     def _digest(self, instance):
         path = instance.path
         if path not in self._digests:
             try:
-                before = file_revision(path)
+                before = check_source_revision(instance)
             except FileNotFoundError:
                 if not instance.content_digest:
                     raise
@@ -73,6 +133,18 @@ class SourceFrameIndex:
                instance.sop_instance_uid, instance.media_storage_sop_instance_uid or instance.sop_instance_uid)
         files = self._files.setdefault(key, {})
         path = instance.path
+        if files and refresh:
+            # A replacement at the same path (or a move from a missing
+            # path) must not erase the old owner before series validation.
+            previous_frames = files.get(path) or next(iter(files.values()))
+            require_consistent_series((next(iter(previous_frames.values())), instance))
+        # An application can still have measurements on the earlier version.
+        # Check by physical path as well as UID. A replacement can change both
+        # the SOP UID and the number of frames belonging to that file.
+        if instance.source_revision is not None:
+            revision = self._revisions.setdefault(path, instance.source_revision)
+            if instance.source_revision != revision:
+                raise IsotomeValueError("import.changedVersion")
         if path not in files and files:
             if key not in self._digest_paths:
                 previous = next(iter(files))
@@ -82,9 +154,13 @@ class SourceFrameIndex:
                 except FileNotFoundError:
                     if not refresh:
                         raise
-                    # The only registered path disappeared before any collision
-                    # required hashing it. Register the incoming file as new;
-                    # carry over neither old frames nor a claim of byte equality.
+                    if previous_frame.source_revision is not None:
+                        frame = files[previous].get(instance.frame_index)
+                        if frame is None or not _same_file_after_rename(frame, instance):
+                            raise IsotomeValueError("import.changedVersion") from None
+                        self._move_frames(files, previous, instance)
+                        return False
+                    # Older unversioned snapshots have no revision to compare.
                     self._files[key] = {path: {instance.frame_index: instance}}
                     return True
                 self._digest_paths[key] = {previous_digest: previous}
@@ -95,17 +171,23 @@ class SourceFrameIndex:
                 if refresh:
                     # The matching digest proves the other enhanced frames
                     # can also be reopened at the new preferred location.
-                    files[path] = {index: replace(frame, path=path)
-                                   for index, frame in files.pop(previous).items()}
+                    self._move_frames(files, previous, instance)
                 else:
                     path = previous
-                    instance = replace(instance, path=path)
+                    instance = replace(instance, path=path, source_revision=next(iter(files[path].values())).source_revision)
             digest_paths[digest] = path
         frames = files.setdefault(path, {})
         is_new = instance.frame_index not in frames
         if refresh or is_new:
             frames[instance.frame_index] = instance
         return is_new
+
+    @staticmethod
+    def _move_frames(files, previous, instance):
+        files[instance.path] = {
+            index: replace(frame, path=instance.path, source_revision=instance.source_revision)
+            for index, frame in files.pop(previous).items()
+        }
 
     def series_map(self):
         grouped = defaultdict(list)

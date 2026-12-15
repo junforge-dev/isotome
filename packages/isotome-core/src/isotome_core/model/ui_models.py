@@ -97,6 +97,9 @@ class DicomInstanceMeta:
 
     # Set only to distinguish files that share both DICOM UID fields.
     content_digest: str = ""
+    # Captured once per physical file by the scanner. Process-local only:
+    # never use a filesystem timestamp as a persistent DICOM identity.
+    source_revision: tuple | None = field(default=None, repr=False)
 
     @property
     def file_identity(self) -> tuple[str, ...]:
@@ -303,6 +306,7 @@ class SeriesDisplayMeta:
     color_calibrated: bool = False
     study_date: str = ""
     study_time: str = ""
+    patient_id_issuer: str = ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,12 +1,15 @@
 """DICOM time references for classic PET decay correction."""
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
-from typing import Any
+from __future__ import annotations
 
-from pydicom import FileDataset
-from pydicom.valuerep import DA, DT, TM
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pydicom import FileDataset
 
 
 def _parse_dicom_datetime(value: Any) -> datetime | None:
+    from pydicom.valuerep import DT
     text = str(value).strip() if value is not None else None
     if text is None:
         return None
@@ -18,6 +21,7 @@ def _parse_dicom_datetime(value: Any) -> datetime | None:
 
 
 def _parse_dicom_date(value: Any) -> date | None:
+    from pydicom.valuerep import DA
     text = str(value).strip() if value is not None else None
     if text is None:
         return None
@@ -29,6 +33,7 @@ def _parse_dicom_date(value: Any) -> date | None:
 
 
 def _parse_dicom_time(value: Any) -> time | None:
+    from pydicom.valuerep import TM
     text = str(value).strip() if value is not None else None
     if text is None:
         return None

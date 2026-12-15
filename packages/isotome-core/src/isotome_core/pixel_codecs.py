@@ -50,6 +50,12 @@ def _header(source, header):
         return header
     if isinstance(source, Dataset):
         return source
+    if hasattr(source, "seek"):
+        source.seek(0)
+        try:
+            return pydicom.dcmread(source, stop_before_pixels=True)
+        finally:
+            source.seek(0)
     return pydicom.dcmread(Path(source), stop_before_pixels=True)
 
 
@@ -57,7 +63,15 @@ def _dataset_fallback(source, kwargs):
     # Some legacy files mix explicit and implicit VR within the same dataset.
     # The streaming pixel reader may misread their Pixel Data element, while
     # dcmread can recover it. Bound encoded memory and retain indexed decoding.
-    if isinstance(source, Dataset) or Path(source).stat().st_size > 64 * 1024 * 1024:
+    if isinstance(source, Dataset):
+        return None
+    if hasattr(source, "seek"):
+        source.seek(0, 2)
+        size = source.tell()
+        source.seek(0)
+    else:
+        size = Path(source).stat().st_size
+    if size > 64 * 1024 * 1024:
         return None
     dataset = pydicom.dcmread(source)
     target = kwargs.get("ds_out")

@@ -82,7 +82,27 @@ class Anonymizer:
         self._stacks = {}
         self._kernels = {}
         self._codes = {}
-        self.patient_id = "ANON-" + generate_uid().split(".")[-1][-16:]
+        self._patients = {}
+        self.patient_id = self._new_patient_id()
+
+    @staticmethod
+    def _new_patient_id():
+        return "ANON-" + generate_uid().split(".")[-1][-16:]
+
+    def _anonymous_patient(self, dataset):
+        # Keep one UID map for the batch (including cross-object references).
+        # Missing patient IDs cannot establish continuity across studies.
+        pid = str(dataset.get("PatientID") or "").strip()
+        issuer = str(dataset.get("IssuerOfPatientID") or "").strip()
+        if pid:
+            key = ("patient", issuer, pid)
+        else:
+            scope = (dataset.get("StudyInstanceUID") or dataset.get("SeriesInstanceUID")
+                     or dataset.get("SOPInstanceUID") or generate_uid())
+            key = ("study", issuer, str(scope), str(dataset.get("PatientName") or ""))
+        if key not in self._patients:
+            self._patients[key] = self._new_patient_id() if self._patients else self.patient_id
+        return self._patients[key]
 
     def uid(self, value):
         value = str(value)
@@ -185,10 +205,11 @@ class Anonymizer:
 
     def apply(self, dataset):
         check_pixel_identity(dataset)
+        patient_id = self._anonymous_patient(dataset)
         transfer_syntax = dataset.file_meta.TransferSyntaxUID
         self._clean(dataset)
         dataset.PatientName = "ANONYMOUS"
-        dataset.PatientID = self.patient_id
+        dataset.PatientID = patient_id
         dataset.PatientIdentityRemoved = "YES"
         dataset.DeidentificationMethod = "VoxPlane metadata de-identification; pixels unchanged"
         dataset.preamble = b"\0" * 128

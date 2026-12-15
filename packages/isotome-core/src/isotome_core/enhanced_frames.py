@@ -5,7 +5,6 @@ override authoritative geometry. Unknown non-spatial dimension indices remain
 part of the grouping key, so they cannot silently become spatial slices.
 """
 from copy import copy
-from pydicom.dataset import Dataset
 
 ENHANCED_MR_STORAGE = "1.2.840.10008.5.1.4.1.1.4.1"
 LEGACY_ENHANCED_MR_STORAGE = "1.2.840.10008.5.1.4.1.1.4.4"
@@ -57,6 +56,7 @@ def enhanced_header_error(dataset):
 
 def frame_metadata(dataset, frame_index):
     """Detached metadata for one zero-based frame; no pixel/sequence copies."""
+    from pydicom.dataset import Dataset
     if not is_enhanced_image(dataset):
         if frame_index not in (None, 0):
             raise ValueError("Single-frame object has no requested frame")

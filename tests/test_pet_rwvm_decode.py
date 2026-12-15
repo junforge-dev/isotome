@@ -56,6 +56,8 @@ def test_pet_real_world_values_use_stored_domain_and_preserve_padding(tmp_path):
     source = loader.load_dataset(header, None, False, preferred_unit="source", modality_pixels=modality_pixels)
     assert source.pixel_value_meta.unit == "counts"
     np.testing.assert_array_equal(source.modality_pixel, [[np.nan, 4], [6, 8]])
+    assert lazy.source_pixels is modality_pixels and source.source_pixels is modality_pixels
+    np.testing.assert_array_equal(eager.source_pixels, source.modality_pixel)
 
 
 def test_pet_real_world_values_use_the_actual_modality_rescale():

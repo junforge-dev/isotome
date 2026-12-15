@@ -2,17 +2,20 @@ from __future__ import annotations
 from isotome_core.messages import message as _msg
 
 import logging
+import mmap
+import sys
 from dataclasses import dataclass, replace
 from collections import OrderedDict
 from hashlib import sha256
-from math import isclose
+from math import isclose, prod
+from pathlib import Path
 
 import numpy as np
 
 from isotome_core.ct import ct_dataset_supports_hu
 from isotome_core.dicom_loader import DicomLoader, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
-from isotome_core.source_identity import file_revision
+from isotome_core.source_identity import FileRevision, check_source_revision, file_revision
 from isotome_core.pet_grid import PetGridPlan, plan_pet_grid, resample_pet_planes
 from isotome_core.model import (
     DicomInstanceMeta,
@@ -34,12 +37,35 @@ class VolumeBuildError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class _VolumeSources:
+    instances: tuple[DicomInstanceMeta, ...]
+    revisions: tuple[tuple[Path, FileRevision], ...]
+    modality: str
+    pet_start: str
+
+    @classmethod
+    def capture(cls, series, instances):
+        # Fingerprinting has already checked every instance against its source.
+        # Enhanced frames need only one check per physical file on each hit.
+        unique = {i.path: i.source_revision for i in instances}
+        revisions = tuple(unique.items()) if None not in unique.values() and isinstance(instances, tuple) else ()
+        return cls(instances, revisions, series.modality, series.pet_series_start)
+
+    def verify(self):
+        for path, revision in self.revisions:
+            check_render_cancelled()
+            if file_revision(path) != revision:
+                raise VolumeBuildError(_msg("results.changedSource"))
+
+
 class VolumeManager:
     def __init__(self, maximum_cache_bytes: int = 1024 * 1024 * 1024) -> None:
         self._maximum_cache_bytes = max(0, int(maximum_cache_bytes))
         self._volumes_by_series_uid: OrderedDict[
             tuple[str, int | None], DicomVolume
         ] = OrderedDict()
+        self._sources: dict[tuple[str, int | None], _VolumeSources] = {}
 
     @property
     def cache_bytes(self):
@@ -51,12 +77,18 @@ class VolumeManager:
                     buffers[id(array)] = array.nbytes
         return sum(buffers.values())
 
+    def clear_cache(self) -> None:
+        """Release cached volumes on the render thread when leaving a workspace."""
+        self._volumes_by_series_uid.clear()
+        self._sources.clear()
+
     def _trim_cache(self):
         # Retain one oversized volume: otherwise three MPR planes would decode
         # the same large series repeatedly. Live views own their references;
         # eviction only releases the worker cache's reference.
         while len(self._volumes_by_series_uid) > 1 and self.cache_bytes > self._maximum_cache_bytes:
-            self._volumes_by_series_uid.popitem(last=False)
+            key, _ = self._volumes_by_series_uid.popitem(last=False)
+            self._sources.pop(key, None)
 
     def get_volume(
         self,
@@ -81,39 +113,36 @@ class VolumeManager:
             if phase is None:
                 raise VolumeBuildError(
                     "Unknown temporal phase: "
-                    f"series_uid={series.series_instance_uid} "
                     f"phase={phase_identifier}"
                 )
             instances = phase.instances
 
-        fingerprint = series_fingerprint(replace(series, instances=instances))
-        cached = self.get_volume(
-            series.series_instance_uid,
-            phase_identifier,
-        )
-        if cached is not None and cached.fingerprint == fingerprint:
-            logger.debug(
-                "Using cached volume: series_uid=%s phase=%s",
-                series.series_instance_uid,
-                phase_identifier,
-            )
+        key = (series.series_instance_uid, phase_identifier)
+        cached = self.get_volume(*key)
+        source = self._sources.get(key)
+        if source is not None and (source.modality != series.modality or source.pet_start != series.pet_series_start):
+            cached = None
+        # Repeated MPR and PET requests share the immutable scan tuple.
+        # Recheck its files on every request, without serializing each pose
+        # or hashing the same metadata again on each pan or slice change.
+        if cached is not None and source is not None and source.instances is instances and source.revisions:
+            source.verify()
             return cached
 
-        logger.info(
-            "Building volume: series_uid=%s phase=%s instances=%d",
-            series.series_instance_uid,
-            phase_identifier,
-            len(instances),
-        )
+        fingerprint = series_fingerprint(replace(series, instances=instances), verify_sources=True)
+        if cached is not None and cached.fingerprint == fingerprint:
+            self._sources[key] = _VolumeSources.capture(series, instances)
+            return cached
+
+        logger.info("Building volume, phase=%s instances=%d", phase_identifier, len(instances))
 
         volume = self._build_volume(series, instances=instances)
         check_render_cancelled()
         if fingerprint != series_fingerprint(replace(series, instances=instances)):
             raise VolumeBuildError(_msg("results.changedSource"))
         volume.fingerprint = fingerprint
-        self._volumes_by_series_uid[
-            (series.series_instance_uid, phase_identifier)
-        ] = volume
+        self._volumes_by_series_uid[key] = volume
+        self._sources[key] = _VolumeSources.capture(series, instances)
         self._trim_cache()
         return volume
 
@@ -368,13 +397,29 @@ def _series_pet_rwvm_options(value_metas: list[PixelValueMeta]) -> tuple[PixelUn
     return tuple(common.values())
 
 
+def _allocate_volume(shape: tuple[int, int, int]) -> np.ndarray:
+    # On macOS the allocator can retain entire freed CT volumes in resident
+    # memory. Large, private anonymous mappings are returned to the OS once
+    # the last ndarray view (including any displayed plane) is gone.
+    if sys.platform == "darwin":
+        size = prod(shape) * np.dtype(np.float32).itemsize
+        if size >= 128 * 1024 * 1024:
+            try:
+                buffer = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE)
+            except OSError:
+                pass  # Fall back to the normal allocator if mapping is unavailable.
+            else:
+                return np.ndarray(shape, dtype=np.float32, buffer=buffer)
+    return np.empty(shape, dtype=np.float32)
+
+
 def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str, pet_series_start: str) -> _VolumeFrames:
     """Decode validated, spatially ordered frames without retaining duplicate volumes."""
     first = instances[0]
     shape = (len(instances), first.rows, first.columns)
     # Fill one destination per quantitative domain. Never retain a list of
     # decoded slices and then allocate another complete volume with np.stack.
-    volume_pixels = np.empty(shape, dtype=np.float32)
+    volume_pixels = _allocate_volume(shape)
     source_pixels = None
     value_metas: list[PixelValueMeta] = []
     source_meta = None
@@ -393,7 +438,8 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
 
     for index, instance in enumerate(instances):
         check_render_cancelled()
-        dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index)
+        dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index,
+                                                     expected_instance=instance)
 
         if modality_pixels.ndim != 2:
             raise VolumeBuildError(
@@ -415,7 +461,7 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
         value_metas.append(value_meta)
         if index == 0:
             if value_meta.source_unit == "BQML":
-                source_pixels = np.empty(shape, dtype=np.float32)
+                source_pixels = _allocate_volume(shape)
             if modality == "PT":
                 _, source_meta, _ = loader.to_display_values(
                     dataset, modality_pixels, preferred_unit="source", pet_series_start=pet_series_start,
@@ -545,7 +591,7 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
                          default_window, representative_meta, unit_windows)
 
 
-def series_fingerprint(series: DicomSeriesRecord) -> str:
+def series_fingerprint(series: DicomSeriesRecord, *, verify_sources=False) -> str:
     entries = []
     source_stats = {}
     for item in series.instances:
@@ -554,6 +600,11 @@ def series_fingerprint(series: DicomSeriesRecord) -> str:
         # but read it again on the next call to detect replaced source files.
         if item.path not in source_stats:
             source_stats[item.path] = file_revision(item.path)
+        if verify_sources:
+            try:
+                check_source_revision(item, source_stats[item.path])
+            except ValueError as exc:
+                raise VolumeBuildError(_msg("results.changedSource")) from exc
         entries.append((item.sop_instance_uid, item.frame_index, item.image_position_patient,
                         item.image_orientation_patient, item.rows, item.columns,
                         item.pixel_spacing, item.frame_of_reference_uid,

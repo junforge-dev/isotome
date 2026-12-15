@@ -172,3 +172,5 @@ class DicomLoadResult:
     window_pixels: np.ndarray | None = field(default=None, compare=False, repr=False)
     supplemental_overlay: np.ndarray | None = field(default=None, compare=False, repr=False)
     source_palette: SourcePalette | None = field(default=None, compare=False, repr=False)
+    # PET units can vary per request. Retain the unconverted plane without a copy.
+    source_pixels: np.ndarray | None = field(default=None, compare=False, repr=False)

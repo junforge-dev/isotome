@@ -1,15 +1,13 @@
+from __future__ import annotations
+
 from isotome_core.messages import message as _msg
 import os
 from collections import OrderedDict
 from math import exp, isfinite, log
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pydicom
-from pydicom import FileDataset
-from pydicom.multival import MultiValue
-from pydicom.pixels import apply_modality_lut
 from isotome_core.ct import classic_ct_value_meta, ct_rescale, ct_uses_stored_values, validate_ct_dataset
 from isotome_core.enhanced_frames import is_enhanced_ct
 from isotome_core.model.dicom_types import VoiLut
@@ -26,8 +24,12 @@ from isotome_core.model import (
     WindowLevel, RenderRequest,
 )
 
+if TYPE_CHECKING:
+    from pydicom import FileDataset
+
 
 def _first_value(value: Any) -> Any:
+    from pydicom.multival import MultiValue
     if isinstance(value, (MultiValue, list, tuple)):
         return value[0] if value else None
     return value
@@ -233,6 +235,7 @@ def _iter_visible_files(folder: Path):
 
 
 def _read_series_dataset(file_path: Path) -> FileDataset | None:
+    import pydicom
     try:
         dataset = pydicom.dcmread(file_path, stop_before_pixels=False)
         return dataset
@@ -268,8 +271,9 @@ class DicomLoader:
         render_request: RenderRequest,
         frame_index: int | None = None,
         pet_series_start: str | None = None,
+        *, expected_instance=None,
     ) -> DicomLoadResult | None:
-        dataset, pixels = self.read_frame(instance_path, frame_index)
+        dataset, pixels = self.read_frame(instance_path, frame_index, expected_instance=expected_instance)
 
         return self.load_dataset(
             dataset=dataset,
@@ -281,11 +285,16 @@ class DicomLoader:
             pet_series_start=pet_series_start,
         )
 
-    def read_frame(self, instance_path, frame_index=None):
+    def read_frame(self, instance_path, frame_index=None, *, expected_instance=None):
+        import pydicom
         from isotome_core.enhanced_frames import frame_metadata, is_enhanced_image
         from isotome_core.pixel_codecs import decode_pixels
-        from isotome_core.source_identity import file_revision
+        from isotome_core.source_identity import check_frame_identity, check_source_revision, file_revision
         source = file_revision(instance_path)
+        if expected_instance is not None:
+            if expected_instance.path != instance_path or expected_instance.frame_index != frame_index:
+                raise ValueError(_msg("results.changedSource"))
+            check_source_revision(expected_instance, source)
         key = (*source, frame_index)
         if key not in self._decoded:
             from isotome_core.color_image import is_color
@@ -331,6 +340,8 @@ class DicomLoader:
             self._decoded[key] = (dataset, pixels)
             self._trim_decoded_cache()
         self._decoded.move_to_end(key)
+        if expected_instance is not None and expected_instance.source_revision is None:
+            check_frame_identity(expected_instance, self._decoded[key][0])
         return self._decoded[key]
 
     def load_dataset(
@@ -421,6 +432,7 @@ class DicomLoader:
             supplemental_overlay=overlay,
             source_palette=source_palette(dataset) if ct_source else None,
             modality_pixel=display_pixels,
+            source_pixels=modality_pixels if modality == "PT" else None,
             instance_meta=instance_meta,
             pixel_value_meta=pixel_value_meta,
         )
@@ -436,6 +448,7 @@ class DicomLoader:
 
     @staticmethod
     def rescale_pixels(stored: np.ndarray, dataset: FileDataset) -> np.ndarray:
+        from pydicom.pixels import apply_modality_lut
         from isotome_core.color_image import is_color
         if is_color(dataset):
             return np.ascontiguousarray(stored)

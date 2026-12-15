@@ -83,8 +83,8 @@ def _display_number(value: float | int | None, precision: int | None = 2) -> str
     return text.rstrip("0").rstrip(".") if precision > 0 else text
 
 
-def atomic_write(path, data):
-    """Keep the previous file intact if writing fails."""
+def atomic_write(path, data, *, before_replace=None):
+    """Flush a sibling file, optionally validate, then replace the destination."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -94,6 +94,8 @@ def atomic_write(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)
     finally:
         if temporary is not None:
