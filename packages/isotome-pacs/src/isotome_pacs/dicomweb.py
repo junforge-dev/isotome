@@ -13,10 +13,10 @@ from pydicom.multival import MultiValue
 from pydicom.uid import UID
 
 from isotome_core.pixel_codecs import decode_pixels
-from isotome_pacs.client import PacsError
+from isotome_pacs.client import HTJ2K_LOSSLESS_ACCEPT, PacsError
 
 DICOMWEB_ACCEPT_HEADER = "application/dicom+json, application/json"
-DICOMWEB_DICOM_ACCEPT_HEADER = 'application/dicom, multipart/related; type="application/dicom"'
+DICOMWEB_DICOM_ACCEPT_HEADER = f'application/dicom, multipart/related; type="application/dicom", {HTJ2K_LOSSLESS_ACCEPT}'
 DICOMWEB_RENDERED_ACCEPT_HEADER = "image/png, image/jpeg;q=0.9, image/*;q=0.8"
 
 TAG_TRANSFER_SYNTAX_UID = "00020010"

@@ -10,6 +10,7 @@ from isotome_core.codec_check import htj2k_sample
 from isotome_core.pixel_codecs import decode_pixels
 from isotome_pacs.client import DicomWebClient, PacsError
 from isotome_pacs.config import PacsProfile
+from isotome_pacs.dicomweb import DICOMWEB_DICOM_ACCEPT_HEADER
 
 STUDY, SERIES, SOP = "1.2.3", "1.2.3.1", "1.2.3.1.1"
 
@@ -48,12 +49,29 @@ def response(syntax, *, sop=SOP, multipart=True):
 
 
 @pytest.mark.parametrize("syntax", [HTJ2KLossless, HTJ2KLosslessRPCL])
+def test_wado_offers_native_first_and_lossless_htj2k_in_one_request(tmp_path, syntax):
+    payload = response(syntax, multipart=False)
+    expected = payload.getvalue()
+    client, requests = client_with_responses(payload)
+    dest = tmp_path / "image.dcm"
+    client.download_instance(STUDY, SERIES, SOP, dest)
+    assert len(requests) == 1 and dest.read_bytes() == expected
+    assert requests[0].split(",")[0].endswith("transfer-syntax=" + ExplicitVRLittleEndian)
+    assert DICOMWEB_DICOM_ACCEPT_HEADER.startswith("application/dicom, ")
+    for accept in (requests[0], DICOMWEB_DICOM_ACCEPT_HEADER):
+        assert HTJ2K not in accept and "*" not in accept
+        for uid in (HTJ2KLossless, HTJ2KLosslessRPCL):
+            assert f'multipart/related; type="application/dicom"; transfer-syntax={uid}' in accept
+        assert all(option.count("transfer-syntax=") <= 1 for option in accept.split(","))
+
+
+@pytest.mark.parametrize("syntax", [HTJ2KLossless, HTJ2KLosslessRPCL])
 def test_wado_retries_with_only_lossless_htj2k(tmp_path, syntax):
     client, requests = client_with_responses(406, response(syntax, multipart=syntax == HTJ2KLossless))
     dest = tmp_path / "image.dcm"
     client.download_instance(STUDY, SERIES, SOP, dest)
     assert len(requests) == 2
-    assert ExplicitVRLittleEndian in requests[0] and HTJ2KLossless not in requests[0]
+    assert ExplicitVRLittleEndian in requests[0] and ExplicitVRLittleEndian not in requests[1]
     assert all(uid in requests[1] for uid in [HTJ2KLossless, HTJ2KLosslessRPCL])
     assert HTJ2K not in requests[1] and "*" not in requests[1]
     assert decode_pixels(dest)[-1, -1] == (2047 if syntax == HTJ2KLossless else 4095)

@@ -53,7 +53,7 @@ flowchart TB
 
 共享读取器通过现有的 pylibjpeg-openjpeg 插件解码完整 DICOM 帧，支持无损 HTJ2K（`.201`）、无损 RPCL（`.202`）和允许有损压缩的 HTJ2K（`.203`）。参见 [DICOM PS3.5 第 10.18 节](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_10.18.html)。保留源文件与压缩历史，不提供转码或渐进预览，测量使用完整解码帧。
 
-DICOMweb 客户端保留原有未压缩请求，仅在 HTTP 406 时追加一次无损 `.201` 和 `.202` 协商。先核对实例身份与协商的无损语法，再替换目标文件。[离线自检](packages/isotome-core/src/isotome_core/codec_check.py)使用 OpenJPH 生成的合成码流。[样本生成器](scripts/generate_htj2k_vectors.py)及其编码依赖无需随查看器安装。
+首次 WADO 请求将原有常规格式列在首位，同时接受无损 `.201` 和 `.202`，便于 PACS 直接发送已存储的无损 HTJ2K。仅在 HTTP 406 时限定为这两种无损语法重试一次。两次均核对实例身份，重试还会校验实际传输语法。客户端不会主动请求有损转码。[离线自检](packages/isotome-core/src/isotome_core/codec_check.py)使用 OpenJPH 生成的合成码流。[样本生成器](scripts/generate_htj2k_vectors.py)及其编码依赖无需随查看器安装。
 
 DIMSE C-GET 为经典 CT、MR 分别保留常规传输语法和三种独立的 HTJ2K 协商选项，允许同一序列包含不同压缩方式。经典 PET 在常规选项外增加一组 HTJ2K，每次连接由对端选定其中一种。接收时先写入临时目录，待传输完成再交付。检查、序列或实例身份不符，实例重复、写入失败或传输不完整时，导入失败。
 

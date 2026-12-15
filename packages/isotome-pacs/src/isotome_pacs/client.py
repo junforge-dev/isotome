@@ -19,17 +19,22 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pydicom
-from pydicom.uid import HTJ2KLossless, HTJ2KLosslessRPCL
+from pydicom.uid import ExplicitVRLittleEndian, HTJ2KLossless, HTJ2KLosslessRPCL
 
 from isotome_pacs.config import PacsProfile
 
 
-# Offer only lossless representations when the ordinary WADO request is refused.
+# Keep native first for servers that inspect only the first alternative.
+# Others can send stored lossless HTJ2K without expanding it on the wire.
 HTJ2K_LOSSLESS_SYNTAXES = (HTJ2KLossless, HTJ2KLosslessRPCL)
 HTJ2K_LOSSLESS_ACCEPT = ", ".join(
     f'{media}; transfer-syntax={syntax}'
     for media in ('multipart/related; type="application/dicom"', 'application/dicom')
     for syntax in HTJ2K_LOSSLESS_SYNTAXES
+)
+_INSTANCE_ACCEPT = (
+    f'multipart/related; type="application/dicom"; transfer-syntax={ExplicitVRLittleEndian}, '
+    f'{HTJ2K_LOSSLESS_ACCEPT}'
 )
 
 
@@ -237,9 +242,8 @@ class DicomWebClient:
 
     def download_instance(self, study: str, series: str, sop: str, target: Path):
         path = f"/studies/{uid(study)}/series/{uid(series)}/instances/{uid(sop)}"
-        accept = 'multipart/related; type="application/dicom"; transfer-syntax=1.2.840.10008.1.2.1'
         try:
-            response = self._open(path, None, accept)
+            response = self._open(path, None, _INSTANCE_ACCEPT)
             retry = False
         except _NotAcceptable:
             response = self._open(path, None, HTJ2K_LOSSLESS_ACCEPT)
