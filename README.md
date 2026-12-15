@@ -55,6 +55,8 @@ The shared reader decodes complete DICOM frames with the existing pylibjpeg-open
 
 The DICOMweb client keeps its initial uncompressed request. Only HTTP 406 causes one retry offering `.201` and `.202`. It checks instance identity and the requested lossless syntax before replacing the destination. The offline [codec checks](packages/isotome-core/src/isotome_core/codec_check.py) use synthetic OpenJPH codestreams. The [generator](scripts/generate_htj2k_vectors.py) has no runtime dependency in either viewer.
 
+DIMSE C-GET offers independent native and HTJ2K storage contexts for classic CT and MR, so a server can return mixed representations without transcoding. Classic PET has a native context and one additional compressed context, with one HTJ2K syntax selected by the peer per association. Received files are staged until the complete transfer succeeds. Wrong study, series or instance identities, duplicates, failed stores and incomplete transfers fail the import.
+
 ## Installation
 
 The 0.2.1 workspace includes HTJ2K decoding, exact MR automatic windows and the Stack grayscale LUT contract. The examples below reference the existing v0.1.0 tag. To test 0.2.1 before publication, replace each `tag` with `rev` and the same verified Git commit for all three packages. In the pip URL replace `v0.1.0` with that commit.

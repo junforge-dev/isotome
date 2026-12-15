@@ -5,10 +5,15 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from typing import Any
 
 from pydicom.dataset import Dataset
+from pydicom.uid import (
+    CTImageStorage, HTJ2K, HTJ2KLossless, HTJ2KLosslessRPCL, MRImageStorage,
+    PositronEmissionTomographyImageStorage,
+)
 from pynetdicom import AE, evt
 from pynetdicom.pdu_primitives import A_ABORT
 from pynetdicom.sop_class import (
@@ -22,6 +27,15 @@ from isotome_pacs.client import PacsError, check_cancel, study_filters, uid, val
 DIMSE_PENDING_STATUSES = frozenset({0xFF00, 0xFF01})
 DIMSE_SUCCESS_STATUS = 0x0000
 DIMSE_WARNING_STATUSES = frozenset({0xB000, 0xB006, 0xB007})
+
+# One C-GET and 120 ordinary storage contexts leave seven of the 128 IDs.
+# A peer selects just one syntax per context. Keep the native contexts and
+# propose each compressed CT/MR representation separately for mixed series.
+_HTJ2K_SYNTAXES = (HTJ2KLossless, HTJ2KLosslessRPCL, HTJ2K)
+_GET_HTJ2K_CONTEXTS = (
+    *((sop, [syntax]) for sop in (CTImageStorage, MRImageStorage) for syntax in _HTJ2K_SYNTAXES),
+    (PositronEmissionTomographyImageStorage, list(_HTJ2K_SYNTAXES)),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +282,7 @@ def store_c_get_dataset(event: Any, output_dir: Path, index: int) -> Path:
     dataset.file_meta = event.file_meta
     sop_instance_uid = safe_sop_instance_uid(getattr(dataset, "SOPInstanceUID", "unknown"))
     output_path = output_dir / f"IM_{index:04d}_{sop_instance_uid}.dcm"
-    dataset.save_as(output_path, write_like_original=False)
+    dataset.save_as(output_path, enforce_file_format=True)
     return output_path
 
 
@@ -283,6 +297,7 @@ def _associate_endpoint(
     ae_factory: Callable[[str], Any] | None = None,
     ext_neg: list[Any] | None = None,
     evt_handlers: list[Any] | None = None,
+    storage_contexts: Iterable[tuple[str, list[str]]] = (),
 ) -> Any:
     factory = ae_factory or _default_ae_factory
     try:
@@ -292,6 +307,8 @@ def _associate_endpoint(
         ae.network_timeout = endpoint.timeout_seconds
         for context in contexts:
             ae.add_requested_context(context)
+        for sop_class, syntaxes in storage_contexts:
+            ae.add_requested_context(sop_class, syntaxes)
         return ae.associate(
             endpoint.host.strip(),
             endpoint.port,
@@ -376,10 +393,32 @@ def dimse_c_get_series(
     should_cancel: Callable[[], bool] | None = None,
     ae_factory: Callable[[str], Any] | None = None,
 ) -> int:
+    # Do not expose a partial series when a later compressed store fails.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".c-get-", dir=output_dir) as temp:
+        staging = Path(temp)
+        count = _receive_c_get_series(
+            endpoint, study_instance_uid.strip(), series_instance_uid.strip(), staging,
+            progress_callback, should_cancel, ae_factory,
+        )
+        for path in staging.glob("*.dcm"):
+            path.replace(output_dir / path.name)
+    return count
+
+
+def _receive_c_get_series(
+    endpoint: DimseEndpoint,
+    study_instance_uid: str,
+    series_instance_uid: str,
+    output_dir: Path,
+    progress_callback: Callable[[int, int], None] | None,
+    should_cancel: Callable[[], bool] | None,
+    ae_factory: Callable[[str], Any] | None,
+) -> int:
     dataset = Dataset()
     dataset.QueryRetrieveLevel = "SERIES"
-    dataset.StudyInstanceUID = study_instance_uid.strip()
-    dataset.SeriesInstanceUID = series_instance_uid.strip()
+    dataset.StudyInstanceUID = study_instance_uid
+    dataset.SeriesInstanceUID = series_instance_uid
 
     symbols = _load_extended_dimse_symbols()
     context = (
@@ -387,18 +426,30 @@ def dimse_c_get_series(
         if endpoint.query_model == "patient-root"
         else symbols["StudyRootQueryRetrieveInformationModelGet"]
     )
-    output_dir.mkdir(parents=True, exist_ok=True)
     received_count = 0
     expected_total = 0
+    seen = set()
+    store_failed = False
+    completed = False
 
     def handle_store(event: Any) -> int:
-        nonlocal received_count, expected_total
+        nonlocal received_count, expected_total, store_failed
         if should_cancel is not None and should_cancel():
+            store_failed = True
             return 0xC000
         try:
+            item, meta = event.dataset, event.file_meta
+            sop = uid(str(item.SOPInstanceUID))
+            if (item.StudyInstanceUID != study_instance_uid or item.SeriesInstanceUID != series_instance_uid
+                    or item.SOPClassUID != meta.MediaStorageSOPClassUID
+                    or sop != meta.MediaStorageSOPInstanceUID or sop in seen):
+                store_failed = True
+                return 0xA900
+            store_c_get_dataset(event, output_dir, received_count + 1)
+            seen.add(sop)
             received_count += 1
-            store_c_get_dataset(event, output_dir, received_count)
         except Exception:
+            store_failed = True
             return 0xA701
         expected_total = max(expected_total, received_count)
         if progress_callback is not None:
@@ -413,6 +464,7 @@ def dimse_c_get_series(
         ae_factory=ae_factory,
         ext_neg=ext_neg,
         evt_handlers=[(evt.EVT_C_STORE, handle_store)],
+        storage_contexts=_GET_HTJ2K_CONTEXTS,
     )
     if not association.is_established:
         raise PacsError("DIMSE association was rejected or timed out.")
@@ -426,7 +478,10 @@ def dimse_c_get_series(
                     progress_callback(received_count, expected_total)
             if code in DIMSE_PENDING_STATUSES:
                 continue
-            if code in {DIMSE_SUCCESS_STATUS, *DIMSE_WARNING_STATUSES}:
+            if code == DIMSE_SUCCESS_STATUS:
+                completed = not any(getattr(status, name, 0) for name in (
+                    "NumberOfRemainingSuboperations", "NumberOfFailedSuboperations", "NumberOfWarningSuboperations",
+                ))
                 break
             raise PacsError(f"DIMSE C-GET returned {format_status(code)}.")
     finally:
@@ -436,6 +491,8 @@ def dimse_c_get_series(
         raise PacsError("PACS download was cancelled.")
     if received_count <= 0:
         raise PacsError("DIMSE C-GET returned no instances for this series.")
+    if store_failed or not completed or received_count != expected_total:
+        raise PacsError("DIMSE C-GET returned an incomplete series.")
     if progress_callback is not None:
         progress_callback(received_count, max(expected_total, received_count))
     return received_count
