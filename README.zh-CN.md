@@ -35,9 +35,9 @@ flowchart TB
 
 | 子包 | 版本 | 依赖与可选特性 | 核心职责与主要模块 |
 | --- | --- | --- | --- |
-| [`isotome-core`](packages/isotome-core) | `0.2.0` | 核心：`pydicom`, `highdicom`, `numpy`, `pyjpegls`, `pylibjpeg`, `pylibjpeg-openjpeg`, `python-gdcm`, `py7zr`, `unrar2-cffi`<br>可选：`qa` (`scipy>=1.14`), `vtk` (`vtk>=9.5`) | • **导入与编解码**：`pixel_codecs`, `codec_check`, `dicom_loader`, `dicom_scanner`, `dicom_tag_reader`, `local_import`, `series_import`, `rar_archive`, `enhanced_frames`, `mr_frames`<br>• **几何、重采样与体数据**：`geometry_2d`, `patient_orientation`, `sampling`, `mpr_reslicer`, `mpr_rotation`, `mpr_voi`, `cpr_geometry`, `cpr_reslicer`, `cpr_session`, `volume_manager`, `volume_sampling`, `volume_edit`, `volume_render_data`, `volume_view`<br>• **定量与显示映射**：`ct`, `ct_display`, `mr`, `pet`, `pet_quantification`, `pet_fusion`, `pet_reconstruction`, `pet_timing`, `scalar_display`, `display_mapping`, `color_image`, `color_maps`, `pseudocolor`, `presets/*`<br>• **物理 QA**：`bead_mtf`, `mtf_quality`, `ramp_fwhm`, `water_qa`<br>• **分割、测量与交换导出**：`segmentation_masks`, `segmentation_refine`, `segmentation_import`, `segmentation_display`, `connected_components`, `nrrd_exchange`, `freehand_roi`, `curve_geometry`, `measurement_geometry`, `measurement_format`, `measurement_hit_test`, `sr`, `gsps`, `deidentify`, `dicom_anonymizer`, `confidentiality_profile`, `dicom_results`, `errors`, `messages`, `render_cancellation` |
-| [`isotome-pacs`](packages/isotome-pacs) | `0.2.0` | `isotome-core`, `pynetdicom` | • **DICOMweb 与 DIMSE**：`dicomweb`, `dimse_client`, `dimse_receiver`（`C-ECHO`, `C-FIND`, `C-GET`, `C-MOVE`）, `client`, `config`, `importer`, `transport` |
-| [`isotome-ai`](packages/isotome-ai) | `0.2.0` | `isotome-core` | • **本地 AI 监管与预处理**：`managed_ai`, `model_download`, `process_supervisor`, `posix_inference_supervisor`, `windows_inference_job`, `windows_slot`, `local_inference_process`, `ai_tasks`, `ct_pixels`, `ct_inference`, `ct_analysis_state`<br>• **任务桥接与组学**：`local_segmentation`, `local_segmentation_environment`, `existing_totalseg`, `totalsegmentator_bridge`, `renal_cysts`, `nodule_detection`, `nodule_detection_bridge`, `ct_radiomics`, `radiomics_bridge` |
+| [`isotome-core`](packages/isotome-core) | `0.2.1` | 核心：`pydicom`, `highdicom`, `numpy`, `pyjpegls`, `pylibjpeg`, `pylibjpeg-openjpeg`, `python-gdcm`, `py7zr`, `unrar2-cffi`<br>可选：`qa` (`scipy>=1.14`), `vtk` (`vtk>=9.5`) | • **导入与编解码**：`pixel_codecs`, `codec_check`, `dicom_loader`, `dicom_scanner`, `dicom_tag_reader`, `local_import`, `series_import`, `rar_archive`, `enhanced_frames`, `mr_frames`<br>• **几何、重采样与体数据**：`geometry_2d`, `patient_orientation`, `sampling`, `mpr_reslicer`, `mpr_rotation`, `mpr_voi`, `cpr_geometry`, `cpr_reslicer`, `cpr_session`, `volume_manager`, `volume_sampling`, `volume_edit`, `volume_render_data`, `volume_view`<br>• **定量与显示映射**：`ct`, `ct_display`, `mr`, `pet`, `pet_quantification`, `pet_fusion`, `pet_reconstruction`, `pet_timing`, `scalar_display`, `display_mapping`, `color_image`, `color_maps`, `pseudocolor`, `presets/*`<br>• **物理 QA**：`bead_mtf`, `mtf_quality`, `ramp_fwhm`, `water_qa`<br>• **分割、测量与交换导出**：`segmentation_masks`, `segmentation_refine`, `segmentation_import`, `segmentation_display`, `connected_components`, `nrrd_exchange`, `freehand_roi`, `curve_geometry`, `measurement_geometry`, `measurement_format`, `measurement_hit_test`, `sr`, `gsps`, `deidentify`, `dicom_anonymizer`, `confidentiality_profile`, `dicom_results`, `errors`, `messages`, `render_cancellation` |
+| [`isotome-pacs`](packages/isotome-pacs) | `0.2.1` | `isotome-core`, `pynetdicom` | • **DICOMweb 与 DIMSE**：`dicomweb`, `dimse_client`, `dimse_receiver`（`C-ECHO`, `C-FIND`, `C-GET`, `C-MOVE`）, `client`, `config`, `importer`, `transport` |
+| [`isotome-ai`](packages/isotome-ai) | `0.2.1` | `isotome-core` | • **本地 AI 监管与预处理**：`managed_ai`, `model_download`, `process_supervisor`, `posix_inference_supervisor`, `windows_inference_job`, `windows_slot`, `local_inference_process`, `ai_tasks`, `ct_pixels`, `ct_inference`, `ct_analysis_state`<br>• **任务桥接与组学**：`local_segmentation`, `local_segmentation_environment`, `existing_totalseg`, `totalsegmentator_bridge`, `renal_cysts`, `nodule_detection`, `nodule_detection_bridge`, `ct_radiomics`, `radiomics_bridge` |
 
 ## 跨语言契约（`contracts/`）
 
@@ -49,9 +49,15 @@ flowchart TB
 | [`contracts/volume_v1.schema.json`](contracts/volume_v1.schema.json) | 版本化 `volume-v1` 体传输头契约，覆盖 KJI 维度（`shapeKji`、`fullShapeKji`、`lodStrideKji`）、4x4 LPS 仿射（`kjiToPatient`、`patientToKji`）、定标极性（`unit`、`rescaleSlope`、`rescaleIntercept`、`monochrome1`）与 `quantitativeFullResRequired`。 |
 | [`contracts/geometry_and_quant_v1.json`](contracts/geometry_and_quant_v1.json) | 黄金数值基线：绝对 LPS 像素中心映射校验（`(col=3, row=2) -> (11.2, 21.8, 30.0) mm`）、KJI/IJK 仿射换算、41 点高斯斜坡线 FWHM 真值基线（`2.83611 mm`）、重复 `SOPInstanceUID` 冲突夹具与 NRRD `ExchangeLimits` 边界定义。 |
 
+## HTJ2K 解码
+
+共享读取器通过现有的 pylibjpeg-openjpeg 插件解码完整 DICOM 帧，支持无损 HTJ2K（`.201`）、无损 RPCL（`.202`）和允许有损压缩的 HTJ2K（`.203`）。参见 [DICOM PS3.5 第 10.18 节](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_10.18.html)。保留源文件与压缩历史，不提供转码或渐进预览，测量使用完整解码帧。
+
+DICOMweb 客户端保留原有未压缩请求，仅在 HTTP 406 时追加一次无损 `.201` 和 `.202` 协商。先核对实例身份与协商的无损语法，再替换目标文件。[离线自检](packages/isotome-core/src/isotome_core/codec_check.py)使用 OpenJPH 生成的合成码流。[样本生成器](scripts/generate_htj2k_vectors.py)及其编码依赖无需随查看器安装。
+
 ## 安装与集成
 
-0.2.0 工作区增加了全体有效像素参与的 MR 自动调窗和 Stack 灰阶查找表契约。下方安装示例使用已有的 v0.1.0 标签。发布前验证 0.2.0 时，把三个包的 `tag` 同时换成 `rev` 并填写同一份经过验证的 Git 提交。使用 pip 时也将 URL 中的 `v0.1.0` 替换为该提交。
+0.2.1 工作区包括 HTJ2K 解码、全体有效像素参与的 MR 自动调窗和 Stack 灰阶查找表契约。下方安装示例使用已有的 v0.1.0 标签。发布前验证 0.2.1 时，把三个包的 `tag` 同时换成 `rev` 并填写同一份经过验证的 Git 提交。使用 pip 时也将 URL 中的 `v0.1.0` 替换为该提交。
 
 ### 通过 `uv` 引用（`pyproject.toml`）
 

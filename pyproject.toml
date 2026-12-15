@@ -1,6 +1,6 @@
 [project]
 name = "isotome-workspace"
-version = "0.2.0"
+version = "0.2.1"
 description = "Headless medical imaging computation, PACS, and AI workspace."
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"

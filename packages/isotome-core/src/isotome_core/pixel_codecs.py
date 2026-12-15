@@ -8,7 +8,7 @@ from pathlib import Path
 import pydicom
 from pydicom.dataset import Dataset
 from pydicom.pixels import get_decoder, pixel_array, iter_pixels
-from pydicom.uid import UID
+from pydicom.uid import HTJ2K, HTJ2KLossless, HTJ2KLosslessRPCL, UID
 
 from isotome_core.errors import IsotomeValueError
 
@@ -17,6 +17,9 @@ PLUGINS = {
     "1.2.840.10008.1.2.5": "pydicom",  # RLE
     **{f"1.2.840.10008.1.2.4.{n}": "gdcm" for n in (50, 51, 57, 70)},
     **{f"1.2.840.10008.1.2.4.{n}": "pylibjpeg" for n in (90, 91)},
+    # Part 15 codestreams use the existing pylibjpeg-openjpeg plugin.
+    # RPCL also goes through full-frame decoding, never a reduced-resolution preview.
+    **{str(uid): "pylibjpeg" for uid in (HTJ2KLossless, HTJ2KLosslessRPCL, HTJ2K)},
     **{f"1.2.840.10008.1.2.4.{n}": "pyjpegls" for n in (80, 81)},
 }
 

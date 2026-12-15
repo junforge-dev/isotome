@@ -578,7 +578,7 @@ wheels = [
 
 [[package]]
 name = "isotome-ai"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "packages/isotome-ai" }
 dependencies = [
     { name = "isotome-core" },
@@ -589,7 +589,7 @@ requires-dist = [{ name = "isotome-core", editable = "packages/isotome-core" }]
 
 [[package]]
 name = "isotome-core"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "packages/isotome-core" }
 dependencies = [
     { name = "highdicom" },
@@ -631,7 +631,7 @@ provides-extras = ["qa", "vtk"]
 
 [[package]]
 name = "isotome-pacs"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "packages/isotome-pacs" }
 dependencies = [
     { name = "isotome-core" },
@@ -646,7 +646,7 @@ requires-dist = [
 
 [[package]]
 name = "isotome-workspace"
-version = "0.2.0"
+version = "0.2.1"
 source = { virtual = "." }
 
 [package.dev-dependencies]

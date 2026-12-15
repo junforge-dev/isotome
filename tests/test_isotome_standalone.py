@@ -114,7 +114,7 @@ def _imported_roots(py_file: Path) -> tuple[set[str], set[str]]:
 @pytest.mark.parametrize("module", ["isotome_core", "isotome_pacs", "isotome_ai"])
 def test_installed_distribution_version_matches_runtime(module):
     package = importlib.import_module(module)
-    assert package.__version__ == importlib.metadata.version(module) == "0.2.0"
+    assert package.__version__ == importlib.metadata.version(module) == "0.2.1"
 
 
 def test_isotome_core_dependency_isolation() -> None:

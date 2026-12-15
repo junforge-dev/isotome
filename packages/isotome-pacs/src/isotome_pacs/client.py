@@ -12,18 +12,33 @@ from email.message import Message
 from email.parser import BytesHeaderParser
 from http.client import HTTPException
 from pathlib import Path
+from typing import BinaryIO
 from threading import Event
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pydicom
+from pydicom.uid import HTJ2KLossless, HTJ2KLosslessRPCL
 
 from isotome_pacs.config import PacsProfile
 
 
+# Offer only lossless representations when the ordinary WADO request is refused.
+HTJ2K_LOSSLESS_SYNTAXES = (HTJ2KLossless, HTJ2KLosslessRPCL)
+HTJ2K_LOSSLESS_ACCEPT = ", ".join(
+    f'{media}; transfer-syntax={syntax}'
+    for media in ('multipart/related; type="application/dicom"', 'application/dicom')
+    for syntax in HTJ2K_LOSSLESS_SYNTAXES
+)
+
+
 class PacsError(Exception):
     """A safe, user-facing error, without response bodies or credentials."""
+
+
+class _NotAcceptable(PacsError):
+    pass
 
 
 class Cancelled(PacsError):
@@ -39,6 +54,20 @@ def uid(value: str) -> str:
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", value) or len(value) > 64:
         raise PacsError(_msg('text.0339'))
     return value
+
+
+def validate_instance(source: BinaryIO, study: str, series: str, sop: str, *, require_htj2k: bool) -> None:
+    """Keep the requested instance identity and lossless fallback consistent across hosts."""
+    try:
+        ds = pydicom.dcmread(source, stop_before_pixels=True)
+        if (str(ds.StudyInstanceUID), str(ds.SeriesInstanceUID), str(ds.SOPInstanceUID)) != (study, series, sop):
+            raise PacsError(_msg('text.0365'))
+        if str(ds.file_meta.MediaStorageSOPInstanceUID) != sop:
+            raise PacsError(_msg('text.0366'))
+        if require_htj2k and ds.file_meta.TransferSyntaxUID not in HTJ2K_LOSSLESS_SYNTAXES:
+            raise PacsError(_msg('text.0347'))
+    except (AttributeError, ValueError, OSError, pydicom.errors.InvalidDicomError):
+        raise PacsError(_msg('text.0367')) from None
 
 
 def value(row: dict, tag: str) -> str:
@@ -104,8 +133,10 @@ class DicomWebClient:
         except HTTPError as exc:
             status = exc.code
             exc.close()
+            if status == 406:
+                raise _NotAcceptable(_msg('text.0347')) from None
             messages = {401: _msg('text.0344'), 403: _msg('text.0345'),
-                        404: _msg('text.0346'), 406: _msg('text.0347')}
+                        404: _msg('text.0346')}
             raise PacsError(messages.get(status, _msg('text.0348', value1=status))) from None
         except (URLError, HTTPException, OSError) as exc:
             reason = getattr(exc, "reason", exc)
@@ -207,7 +238,13 @@ class DicomWebClient:
     def download_instance(self, study: str, series: str, sop: str, target: Path):
         path = f"/studies/{uid(study)}/series/{uid(series)}/instances/{uid(sop)}"
         accept = 'multipart/related; type="application/dicom"; transfer-syntax=1.2.840.10008.1.2.1'
-        with self._open(path, None, accept) as response, tempfile.TemporaryFile() as spool:
+        try:
+            response = self._open(path, None, accept)
+            retry = False
+        except _NotAcceptable:
+            response = self._open(path, None, HTJ2K_LOSSLESS_ACCEPT)
+            retry = True
+        with response, tempfile.TemporaryFile() as spool:
             if response.status != 200:
                 raise PacsError(_msg('text.0362'))
             total = 0
@@ -219,25 +256,27 @@ class DicomWebClient:
             if expected is not None and total != int(expected):
                 raise PacsError(_msg('text.0363'))
             spool.seek(0)
-            with target.open("wb") as output:
-                content_type = response.headers.get_content_type()
-                if content_type == "application/dicom":
-                    while chunk := spool.read(65536):
-                        check_cancel(self.cancel)
-                        output.write(chunk)
-                elif content_type == "multipart/related":
-                    self._extract_instance(spool, response.headers, output)
-                else:
-                    raise PacsError(_msg('text.0364'))
-        check_cancel(self.cancel)
-        try:
-            ds = pydicom.dcmread(target, stop_before_pixels=True)
-            if (str(ds.StudyInstanceUID), str(ds.SeriesInstanceUID), str(ds.SOPInstanceUID)) != (study, series, sop):
-                raise PacsError(_msg('text.0365'))
-            if str(ds.file_meta.MediaStorageSOPInstanceUID) != sop:
-                raise PacsError(_msg('text.0366'))
-        except (AttributeError, ValueError, OSError, pydicom.errors.InvalidDicomError):
-            raise PacsError(_msg('text.0367')) from None
+            # A refused or mismatched fallback must never replace a verified file.
+            output = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+            pending = Path(output.name)
+            try:
+                with output:
+                    content_type = response.headers.get_content_type()
+                    if content_type == "application/dicom":
+                        while chunk := spool.read(65536):
+                            check_cancel(self.cancel)
+                            output.write(chunk)
+                    elif content_type == "multipart/related":
+                        self._extract_instance(spool, response.headers, output)
+                    else:
+                        raise PacsError(_msg('text.0364'))
+                    check_cancel(self.cancel)
+                    output.seek(0)
+                    validate_instance(output, study, series, sop, require_htj2k=retry)
+                check_cancel(self.cancel)
+                pending.replace(target)
+            finally:
+                pending.unlink(missing_ok=True)
 
     def _extract_instance(self, spool, headers: Message, output):
         boundary = headers.get_param("boundary")
