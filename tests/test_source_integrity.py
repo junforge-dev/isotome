@@ -287,6 +287,31 @@ def test_reimport_after_local_rename_requires_continuity(tmp_path, changed):
     assert [i.path for i in merged.series[0].instances] == [current]
 
 
+def test_moved_file_cannot_discard_evidence_of_different_content(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+    import os
+    from isotome_core.source_identity import _same_file_after_rename
+
+    old = write_ct(tmp_path / "image", 0)
+    initial = scan([old]).series[0].instances[0]
+
+    def with_digest(item):
+        revision = item.source_revision._replace(change=sha256(item.path.read_bytes()).hexdigest())
+        return replace(item, source_revision=revision)
+
+    previous = with_digest(initial)
+    info = old.stat()
+    path = old.rename(tmp_path / "renamed")
+    ds = pydicom.dcmread(path)
+    ds.PixelData = np.full((4, 4), 987, "<i2").tobytes()
+    ds.save_as(path, enforce_file_format=True)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    current = with_digest(scan([path]).series[0].instances[0])
+    assert previous.source_revision.change != current.source_revision.change
+    assert not _same_file_after_rename(previous, current)
+
+
 def test_atomic_write_can_abort_after_flush_without_replacing_destination(tmp_path):
     from isotome_core.utils import atomic_write
 

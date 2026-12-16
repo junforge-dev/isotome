@@ -4,6 +4,7 @@ from dataclasses import replace
 from hashlib import file_digest
 import os
 from pathlib import Path
+from struct import unpack_from
 from typing import NamedTuple
 
 from isotome_core.errors import IsotomeValueError
@@ -16,7 +17,46 @@ class FileRevision(NamedTuple):
     inode: int
     size: int
     mtime_ns: int
-    change: int | str
+    # POSIX change time, Windows (change time, USN), or a content digest.
+    change: int | tuple[int, int] | str
+
+
+def _usn_from_record(record: bytes) -> int | None:
+    """Read only the fixed prefix of a Windows USN_RECORD_V2 or USN_RECORD_V3."""
+    if len(record) < 8:
+        return None
+    length, version = unpack_from("<IH", record)
+    # V2 has two 64-bit file IDs before Usn. V3 uses two 128-bit IDs.
+    offset = {2: 24, 3: 40}.get(version)
+    if offset is None or not offset + 8 <= length <= len(record):
+        return None
+    value, = unpack_from("<q", record, offset)
+    return value if value > 0 else None
+
+
+def _windows_change(stream) -> tuple[int, int] | str:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    # FILE_BASIC_INFO.ChangeTime can be identical across a quick rewrite,
+    # even on NTFS. Pair it with the last journal sequence for this file.
+    api = ctypes.windll.kernel32
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    basic = (ctypes.c_longlong * 5)()
+    if api.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)) and basic[3]:
+        # FSCTL_READ_FILE_USN_DATA queries the file handle, never the volume.
+        versions = (ctypes.c_ushort * 2)(2, 3)
+        record = ctypes.create_string_buffer(1024)
+        size = wintypes.DWORD()
+        if api.DeviceIoControl(handle, 0x000900EB, ctypes.byref(versions), ctypes.sizeof(versions),
+                               record, ctypes.sizeof(record), ctypes.byref(size), None):
+            usn = _usn_from_record(record.raw[:size.value])
+            if usn is not None:
+                return basic[3], usn
+    # Shares, removable media and volumes without a usable journal need a
+    # content check. Do not silently fall back to the same coarse clock.
+    return file_digest(stream, "sha256").hexdigest()
 
 
 def file_revision(path: Path) -> FileRevision:
@@ -24,18 +64,8 @@ def file_revision(path: Path) -> FileRevision:
     info = path.stat()
     change = info.st_ctime_ns
     if os.name == "nt":
-        # Python's Windows st_ctime can be the creation time. Query the actual
-        # change time when available; use content on filesystems without it.
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-
         with path.open("rb") as stream:
-            basic_info = (ctypes.c_longlong * 5)()
-            handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
-            ok = ctypes.windll.kernel32.GetFileInformationByHandleEx(
-                handle, 0, ctypes.byref(basic_info), ctypes.sizeof(basic_info))
-            change = basic_info[3] if ok and basic_info[3] else file_digest(stream, "sha256").hexdigest()
+            change = _windows_change(stream)
     return FileRevision(str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change)
 
 
@@ -92,8 +122,12 @@ def _same_file_after_rename(old, new):
     # Require a stable file ID, byte length, modification time and frame
     # metadata. Cross-device copies require a digest instead.
     a, b = old.source_revision, new.source_revision
-    return (isinstance(a, FileRevision) and isinstance(b, FileRevision)
-            and bool(a.inode) and (a.device, a.inode, a.size, a.mtime_ns)
+    if not isinstance(a, FileRevision) or not isinstance(b, FileRevision):
+        return False
+    # A content digest, unlike metadata, should survive a rename.
+    if (isinstance(a.change, str) or isinstance(b.change, str)) and a.change != b.change:
+        return False
+    return (bool(a.inode) and (a.device, a.inode, a.size, a.mtime_ns)
             == (b.device, b.inode, b.size, b.mtime_ns)
             and replace(old, path=new.path, source_revision=b) == new)
 
