@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from isotome_core.messages import message as _msg
+from isotome_core.volume_storage import empty_voxel_grid
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +20,28 @@ def volume_data_key(volume):
             volume.representative_instance_meta.mr_parameters is not None)
 
 
+_CHECK_BLOCK = 4 * 1024 * 1024  # One byte of scratch per voxel.
+
+
+def _finite_mask(pixels: np.ndarray) -> np.ndarray | None:
+    """Build a full validity mask only if padding or a non-finite value is present."""
+    if pixels.size <= _CHECK_BLOCK:
+        valid = np.isfinite(pixels)
+        return None if valid.all() else valid
+
+    flat = pixels.reshape(-1)  # Already C-contiguous.
+    for start in range(0, flat.size, _CHECK_BLOCK):
+        if np.isfinite(flat[start:start + _CHECK_BLOCK]).all():
+            continue
+        # Previous blocks passed. Fill the rest directly into the output mask.
+        valid = empty_voxel_grid(pixels.shape, dtype=np.bool_)
+        out = valid.reshape(-1)
+        out[:start] = True
+        np.isfinite(flat[start:], out=out[start:])
+        return valid
+    return None
+
+
 def prepare_volume_data(volume, padding="mr"):
     """Validate/copy arrays before handing them to GUI-owned VTK objects.
 
@@ -32,8 +55,8 @@ def prepare_volume_data(volume, padding="mr"):
     spacing = (geometry.column_spacing, geometry.row_spacing, geometry.slice_spacing)
     if not all(np.isfinite(v) and v > 0 for v in spacing):
         raise ValueError(_msg('text.0016'))
-    finite = np.isfinite(pixels)
-    if finite.all():
+    finite = _finite_mask(pixels)
+    if finite is None:
         return PreparedVolumeData(pixels)
     if not finite.any():
         raise ValueError(_msg('text.0017'))

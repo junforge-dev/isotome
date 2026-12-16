@@ -2,12 +2,10 @@ from __future__ import annotations
 from isotome_core.messages import message as _msg
 
 import logging
-import mmap
-import sys
 from dataclasses import dataclass, replace
 from collections import OrderedDict
 from hashlib import sha256
-from math import isclose, prod
+from math import isclose
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +27,7 @@ from isotome_core.model.dicom_core import (
     DicomVolume,
     VolumeGeometry,
 )
+from isotome_core.volume_storage import empty_voxel_grid as _allocate_volume
 
 logger = logging.getLogger(__name__)
 
@@ -407,22 +406,6 @@ def _series_pet_rwvm_options(value_metas: list[PixelValueMeta]) -> tuple[PixelUn
                     or not isclose(current.offset_from_source, first.offset_from_source, rel_tol=1e-10, abs_tol=1e-12)):
                 del common[unit_id]
     return tuple(common.values())
-
-
-def _allocate_volume(shape: tuple[int, int, int]) -> np.ndarray:
-    # On macOS the allocator can retain entire freed CT volumes in resident
-    # memory. Large, private anonymous mappings are returned to the OS once
-    # the last ndarray view (including any displayed plane) is gone.
-    if sys.platform == "darwin":
-        size = prod(shape) * np.dtype(np.float32).itemsize
-        if size >= 128 * 1024 * 1024:
-            try:
-                buffer = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE)
-            except OSError:
-                pass  # Fall back to the normal allocator if mapping is unavailable.
-            else:
-                return np.ndarray(shape, dtype=np.float32, buffer=buffer)
-    return np.empty(shape, dtype=np.float32)
 
 
 def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str, pet_series_start: str) -> _VolumeFrames:
