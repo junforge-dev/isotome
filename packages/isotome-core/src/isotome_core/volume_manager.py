@@ -38,6 +38,14 @@ class VolumeBuildError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class ReconstructionPlan:
+    """Metadata-only grid and source order shared by navigation and pixel assembly."""
+    geometry: VolumeGeometry
+    instances: tuple[DicomInstanceMeta, ...]
+    pet_grid: PetGridPlan | None
+
+
+@dataclass(frozen=True, slots=True)
 class _VolumeSources:
     instances: tuple[DicomInstanceMeta, ...]
     revisions: tuple[tuple[Path, FileRevision], ...]
@@ -208,21 +216,17 @@ class VolumeManager:
         validate_volume_series(series)
         return None
 
-    def _build_volume(
-        self,
-        series: DicomSeriesRecord,
-        *,
-        instances: tuple[DicomInstanceMeta, ...] | None = None,
-    ) -> DicomVolume:
-        instances = series.instances if instances is None else instances
+    @classmethod
+    def plan_reconstruction(cls, series: DicomSeriesRecord) -> ReconstructionPlan:
+        """Validate and describe one source grid without allocating or decoding pixels."""
+        instances = series.instances
         from isotome_core.mr import validate_mr_series
-        validate_mr_series(replace(series, instances=instances), volume=True)
+        validate_mr_series(series, volume=True)
         from isotome_core.ct import ct_series_error
-        if error := ct_series_error(replace(series, instances=instances), volume=True):
+        if error := ct_series_error(series, volume=True):
             raise VolumeBuildError(error)
-        pet_grid = self.validate_reconstruction_grid(replace(series, instances=instances), allow_resampled_pet=True)
+        pet_grid = cls.validate_reconstruction_grid(series, allow_resampled_pet=True)
         first = instances[0]
-
 
         orientation = np.asarray(
             first.image_orientation_patient,
@@ -230,10 +234,10 @@ class VolumeManager:
         )
 
         # DICOM IOP 前三项是列索引增加方向，后三项是行索引增加方向。
-        column_index_direction = self._normalize(orientation[:3])
-        row_index_direction = self._normalize(orientation[3:])
+        column_index_direction = cls._normalize(orientation[:3])
+        row_index_direction = cls._normalize(orientation[3:])
 
-        slice_index_direction = self._normalize(
+        slice_index_direction = cls._normalize(
             np.cross(column_index_direction, row_index_direction)
         )
 
@@ -246,6 +250,29 @@ class VolumeManager:
             order = pet_grid.order
             slice_spacing = pet_grid.slice_spacing
         ordered = tuple(instances[index] for index in order)
+        geometry = VolumeGeometry(
+            slice_count=len(ordered),
+            rows=first.rows,
+            columns=first.columns,
+            row_spacing=first.pixel_spacing.row,
+            column_spacing=first.pixel_spacing.column,
+            slice_spacing=slice_spacing,
+            origin_patient=ordered[0].image_position_patient,
+            slice_index_direction_patient=cls._to_vector3(slice_index_direction),
+            row_index_direction_patient=cls._to_vector3(row_index_direction),
+            column_index_direction_patient=cls._to_vector3(column_index_direction),
+        )
+        return ReconstructionPlan(geometry, ordered, pet_grid)
+
+    def _build_volume(
+        self,
+        series: DicomSeriesRecord,
+        *,
+        instances: tuple[DicomInstanceMeta, ...] | None = None,
+    ) -> DicomVolume:
+        instances = series.instances if instances is None else instances
+        plan = self.plan_reconstruction(replace(series, instances=instances))
+        ordered, pet_grid = plan.instances, plan.pet_grid
         frames = _read_volume_frames(ordered, series.modality.upper(), series.pet_series_start)
         volume_pixels = frames.pixels
         source_pixels = frames.source_pixels
@@ -257,28 +284,13 @@ class VolumeManager:
                 source_pixels = volume_pixels
             elif frames.source_pixels is not None:
                 source_pixels = resample_pet_planes(frames.source_pixels, pet_grid)
-        origin = ordered[0].image_position_patient
+        geometry = plan.geometry
+        if volume_pixels.shape != (geometry.slice_count, geometry.rows, geometry.columns):
+            raise VolumeBuildError(_msg("results.geometryMismatch"))
 
         return DicomVolume(
             modality_pixels=volume_pixels,
-            geometry=VolumeGeometry(
-                slice_count=volume_pixels.shape[0],
-                rows=volume_pixels.shape[1],
-                columns=volume_pixels.shape[2],
-                row_spacing=first.pixel_spacing.row,
-                column_spacing=first.pixel_spacing.column,
-                slice_spacing=slice_spacing,
-                origin_patient=origin,
-                slice_index_direction_patient=self._to_vector3(
-                    slice_index_direction
-                ),
-                row_index_direction_patient=self._to_vector3(
-                    row_index_direction
-                ),
-                column_index_direction_patient=self._to_vector3(
-                    column_index_direction
-                ),
-            ),
+            geometry=geometry,
             series_uid=series.series_instance_uid,
             default_window=frames.window,
             representative_instance_meta=frames.representative_meta,

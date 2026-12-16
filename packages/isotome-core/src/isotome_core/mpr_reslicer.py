@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 
 from isotome_core.model import MprPlane, MprProjectionMode
@@ -16,6 +18,10 @@ from isotome_core.model.dicom_core import (
 )
 from isotome_core.mpr_rotation import resolve_sampling_basis
 from isotome_core.volume_sampling import sample_volume, VolumeSamplingError
+
+
+if TYPE_CHECKING:
+    from isotome_core.volume_manager import ReconstructionPlan
 
 
 class MprResliceError(RuntimeError):
@@ -75,7 +81,7 @@ class MprReslicer:
             slice_count=navigation_count,
         )
 
-    def prepare_plane(self, volume: DicomVolume, plane: MprPlane,
+    def prepare_plane(self, volume: DicomVolume | ReconstructionPlan, plane: MprPlane,
                       frame: MprFrame | None = None, view_roll_radians: float = 0.0,
                       grid_spec: MprGridSpec | None = None,
                       grid_anchor: MprGridAnchor | None = None) -> tuple[MprImageGeometry, int, int]:
@@ -476,7 +482,7 @@ class MprReslicer:
 
     @staticmethod
     def _spacing_along_direction(
-        volume: DicomVolume,
+        volume: DicomVolume | ReconstructionPlan,
         patient_direction: np.ndarray,
     ) -> float:
         # 沿 row_direction_patient 在患者空间移动 1 mm。
@@ -546,7 +552,7 @@ class MprReslicer:
 
     @staticmethod
     def _volume_corners_mpr(
-        volume: DicomVolume,
+        volume: DicomVolume | ReconstructionPlan,
         frame: MprFrame,
     ) -> np.ndarray:
         """返回源 Volume 的 8 个极端体素中心在 MPR 中的毫米坐标。"""

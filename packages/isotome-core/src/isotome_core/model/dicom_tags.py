@@ -1,6 +1,6 @@
 """Immutable metadata exchanged between the tag reader and the GUI thread."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -22,6 +22,7 @@ class TagReadRequest:
     tab_id: str
     instance_uid: str
     path: Path
+    source_revision: tuple | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

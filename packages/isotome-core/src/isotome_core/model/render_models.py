@@ -175,6 +175,7 @@ class MprRenderResult(_RenderResultBase):
 class StackRenderResult(_RenderResultBase):
     # Optional when the renderer provides frame provenance for overlays.
     source_pixel_fingerprint: str = ""
+    source_revision: tuple | None = field(default=None, repr=False)
     pixel_fingerprint: str = ""
 
 

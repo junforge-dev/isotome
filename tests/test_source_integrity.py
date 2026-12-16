@@ -338,3 +338,49 @@ def test_cache_hit_rechecks_every_source_without_rebuilding_an_immutable_key(tmp
     assert rebuilt
     manager.clear_cache()
     assert manager.get_or_build(series) is not volume
+
+
+def test_plan_reuses_render_geometry_before_decoding_pixels(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from isotome_core import volume_manager
+    from isotome_core.model import MprPlane
+    from isotome_core.mpr_reslicer import MprReslicer
+
+    series = scan([write_ct(tmp_path / f"{i}", i) for i in range(4)]).series[0]
+    backwards = replace(series, instances=tuple(reversed(series.instances)))
+    manager = volume_manager.VolumeManager()
+    volume = manager.get_or_build(backwards)
+
+    def no_decode(*args):
+        pytest.fail("Planning the reconstruction must not read pixels")
+
+    monkeypatch.setattr(volume_manager, "_read_volume_frames", no_decode)
+    planned = manager.plan_reconstruction(backwards)
+    assert planned.geometry == volume.geometry
+    assert planned.instances == series.instances
+    assert planned.geometry.slice_count == 4
+    assert planned.geometry.origin_patient == (0., 0., 0.)
+    assert planned.geometry.slice_spacing == 2.
+    sampler = MprReslicer()
+    for plane in MprPlane:
+        assert sampler.prepare_plane(planned, plane) == sampler.prepare_plane(volume, plane)
+    with pytest.raises((ValueError, volume_manager.VolumeBuildError)):
+        manager.plan_reconstruction(replace(series, instances=series.instances[:1]))
+
+
+def test_tag_requests_and_rendered_stacks_can_share_a_private_revision(tmp_path):
+    from dataclasses import replace
+    from isotome_core.model.dicom_tags import TagReadRequest
+    from isotome_core.model.render_models import StackRenderResult
+    from isotome_core.model import TwoDViewType
+    from isotome_core.source_identity import file_revision
+
+    revision = file_revision(write_ct(tmp_path / "private", 0))
+    for record in (TagReadRequest("req", "tab", "uid", Path("relative")),
+                   StackRenderResult(response_id="ok", viewport_id="v", series_uid="uid",
+                                     view_type=TwoDViewType.STACK, frame_meta=None, image=None,
+                                     modality_pixel=None)):
+        assert record.source_revision is None
+        versioned = replace(record, source_revision=revision)
+        assert versioned.source_revision == revision
+        assert str(tmp_path) not in repr(versioned)
