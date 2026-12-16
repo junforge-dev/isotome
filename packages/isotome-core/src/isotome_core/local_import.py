@@ -1,6 +1,7 @@
 """Prepare local inputs in a private session directory; never extract into sources."""
 from isotome_core.messages import message as _msg
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import bz2
@@ -91,6 +92,7 @@ class LocalImportStore:
         self._root = Path(root) if root is not None else None
         self.limits = limits
         self._archive_sources = {}
+        self._pending_archives = None
 
     def source_for(self, path):
         """Resolve extracted instances back to the persistent outer archive."""
@@ -115,6 +117,54 @@ class LocalImportStore:
             self._temporary = None
             self._root = None
         self._archive_sources.clear()
+        self._pending_archives = None
+
+    @property
+    def accepted_archives(self):
+        pending = self._pending_archives
+        return tuple(source for folder, source in self._archive_sources.copy().items()
+                     if pending is None or folder not in pending)
+
+    def _register_archive(self, folder, path):
+        source = self.source_for(path)
+        if self._pending_archives is not None:
+            self._pending_archives.add(folder)
+        self._archive_sources[folder] = source
+
+    def _discard(self, folders):
+        for folder in folders:
+            self._archive_sources.pop(folder, None)
+            shutil.rmtree(folder, ignore_errors=True)
+
+    @contextmanager
+    def staged_inputs(self, paths, **options):
+        """Keep extracted files as soon as a scan publishes a viewable snapshot.
+
+        A store has one active scan. Previously published previews can outlive
+        cancellation or a later scan error. Keep whole containing directories,
+        including any companion files, until the session is closed.
+        """
+        if self._pending_archives is not None:
+            raise RuntimeError("Concurrent scans require separate import stores")
+        pending = set()
+        self._pending_archives = pending
+
+        def retain(referenced_paths):
+            if not pending:
+                return
+            for path in referenced_paths:
+                pending.difference_update(path.parents)
+                if not pending:
+                    break
+
+        try:
+            files = self.prepare(paths, **options)
+            try:
+                yield files, retain
+            finally:
+                self._discard(pending)
+        finally:
+            self._pending_archives = None
 
     def prepare(self, paths, *, cancelled=lambda: False, progress=lambda message: None):
         preparation = _Preparation(self, cancelled, progress)
@@ -151,8 +201,7 @@ class LocalImportStore:
             preparation.check()
             return tuple(dict.fromkeys(p.resolve() for p in result))
         except BaseException:
-            for folder in preparation.created:
-                shutil.rmtree(folder, ignore_errors=True)
+            self._discard(preparation.created)
             raise
 
 
@@ -234,28 +283,14 @@ class _Preparation:
         if depth >= self.store.limits.max_depth:
             raise ImportErrorDetail(_msg('text.0205'))
         root = Path(tempfile.mkdtemp(prefix="archive-", dir=self.store.root))
-        self.store._archive_sources[root] = self.store.source_for(path)
         self.created.append(root)
+        self.store._register_archive(root, path)
         self.report(_msg('text.0206'))
         used, extracted = set(), []
         try:
             if kind == "zip":
                 with zipfile.ZipFile(path) as archive:
-                    for info in archive.infolist():
-                        self.check()
-                        target = self.member(root, info.filename, used)
-                        mode = stat.S_IFMT(info.external_attr >> 16)
-                        if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
-                            raise ImportErrorDetail(
-                                _msg('text.0110')
-                            )
-                        if info.flag_bits & 1:
-                            raise ImportErrorDetail(_msg('text.0207'))
-                        if info.is_dir():
-                            continue
-                        self.count_file(info.file_size)
-                        with archive.open(info) as stream:
-                            extracted.append(self.copy(stream, target))
+                    extracted = self._zip_files(archive, root, used)
             elif kind == "tar":
                 with tarfile.open(path, "r:*") as archive:
                     for info in archive:
@@ -300,6 +335,69 @@ class _Preparation:
             raise ImportErrorDetail(
                 _msg('text.0208')
             ) from error
+
+    def _zip_files(self, archive, root, used):
+        # Only decompression runs off the import thread. Keep path checks, limits,
+        # writes and progress callbacks in archive order. Bound queued output to
+        # eight MiB, even on a very large study.
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+        from io import BytesIO
+
+        def inflate(info):
+            with archive.open(info) as stream:
+                data = stream.read(info.file_size + 1)
+            if len(data) != info.file_size:
+                raise zipfile.BadZipFile("Unexpected member length")
+            return data
+
+        pending, extracted = deque(), []
+        reserved = 0
+
+        def write_next():
+            nonlocal reserved
+            self.check()
+            target, future = pending.popleft()
+            data = future.result()
+            reserved -= len(data)
+            with BytesIO(data) as stream:
+                extracted.append(self.copy(stream, target))
+
+        members = archive.infolist()
+        pool = None
+        try:
+            for info in members:
+                self.check()
+                target = self.member(root, info.filename, used)
+                mode = stat.S_IFMT(info.external_attr >> 16)
+                if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ImportErrorDetail(_msg('text.0110'))
+                if info.flag_bits & 1:
+                    raise ImportErrorDetail(_msg('text.0207'))
+                if info.is_dir():
+                    continue
+                self.count_file(info.file_size)
+                if self.bytes + reserved + info.file_size > self.store.limits.max_total_bytes:
+                    raise ImportErrorDetail(_msg('text.0202'))
+                if (len(members) >= 16 and info.compress_type == zipfile.ZIP_DEFLATED
+                        and 64 * 1024 <= info.file_size <= 1024 * 1024):
+                    if pool is None:
+                        pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="zip-read")
+                    pending.append((target, pool.submit(inflate, info)))
+                    reserved += info.file_size
+                    if len(pending) == 8:
+                        write_next()
+                else:
+                    while pending:
+                        write_next()
+                    with archive.open(info) as stream:
+                        extracted.append(self.copy(stream, target))
+            while pending:
+                write_next()
+            return extracted
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
     def seven_zip(self, path, root, used):
         import py7zr
