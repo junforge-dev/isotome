@@ -314,6 +314,8 @@ class SeriesDisplayMeta:
     study_time: str = ""
     patient_id_issuer: str = ""
     scalar_ct: bool = False
+    # Phase identifiers can be sparse or reordered when restoring a workspace.
+    phase_descriptions: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
