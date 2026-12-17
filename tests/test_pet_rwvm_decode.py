@@ -212,3 +212,156 @@ def test_pet_real_world_volume_offers_only_globally_calibrated_units(tmp_path, l
         with pytest.raises(ValueError):
             volume.in_unit("kbqml")
     assert np.isnan(volume.modality_pixels[:, 0, 0]).all()
+
+
+@pytest.mark.parametrize("units", ("BQML", "GML", "MR"))
+@pytest.mark.parametrize("problem", ("zero", "nonfinite", "missing", "half", "empty"))
+def test_invalid_calibration_never_becomes_suv_or_physical_mr(tmp_path, units, problem):
+    from pydicom.uid import MRImageStorage
+    from isotome_core.pet_quantification import build_pet_quantification_context
+    from isotome_core.volume_manager import VolumeBuildError
+
+    study, series, reference = generate_uid(), generate_uid(), generate_uid()
+    for z in range(2):
+        ds = pet_counts(study, series, reference, z, 0.)
+        del ds.RealWorldValueMappingSequence
+        ds.RescaleSlope, ds.RescaleIntercept = 10, 0
+        if units == "MR":
+            ds.Modality, ds.SOPClassUID, ds.RescaleType = "MR", MRImageStorage, "ms"
+            del ds.Units, ds.SeriesType
+        else:
+            ds.Units, ds.DecayCorrection, ds.CorrectedImage = units, "ADMIN", ["ATTN", "DECY"]
+            ds.PatientWeight = 70
+            drug = Dataset()
+            drug.RadionuclideTotalDose = 70_000_000
+            ds.RadiopharmaceuticalInformationSequence = [drug]
+        if problem == "missing":
+            del ds.RescaleSlope, ds.RescaleIntercept
+        if problem == "zero":
+            ds.RescaleSlope = 0
+        if problem == "half":
+            del ds.RescaleIntercept
+        if problem == "nonfinite":
+            ds.RescaleIntercept = "NaN"
+        if problem == "empty":
+            ds.RescaleSlope = None
+        ds.WindowCenter, ds.WindowWidth = 5000, 1
+        ds.save_as(tmp_path / f"bad-{z}", enforce_file_format=True)
+
+    loader = DicomLoader()
+    header, pixels = loader.read_frame(tmp_path / "bad-1")
+    frame = loader.load_dataset(header, None, False, "suvbw", pixels)
+    assert frame.pixel_value_meta.unit == "a.u."
+    assert frame.pixel_value_meta.quantification == "unavailable"
+    assert frame.pixel_value_meta.warning and not frame.pixel_value_meta.is_suv
+    assert not any(o.available and o.unit_id != "source" for o in frame.pixel_value_meta.unit_options)
+    np.testing.assert_equal(frame.modality_pixel, [[np.nan, 0], [1, 2]])
+    assert frame.image.max() > frame.image.min()
+    if units != "MR":
+        context = build_pet_quantification_context(header)
+        assert not context.quantitative and context.mapping_for("SUVbw") is None
+        assert not context.mapping_for("kBqml")
+    stack = list(DicomFolderScanner().scan(tmp_path))[-1].series[0]
+    expected_error = ValueError if units == "MR" else VolumeBuildError
+    with pytest.raises(expected_error):
+        VolumeManager().get_or_build(stack)
+    if units == "MR":
+        from isotome_core.mr import mr_view_error
+        assert not mr_view_error(stack, "2d")
+        assert mr_view_error(stack, "mpr")
+    else:
+        from isotome_core.pet_fusion import fusion_series_error
+        assert fusion_series_error(stack)
+    with pytest.raises(expected_error):
+        VolumeManager.plan_reconstruction(stack)
+
+
+def test_ordinary_mr_without_optional_rescale_remains_reconstructable(tmp_path):
+    from pydicom.uid import MRImageStorage
+    study, series, reference = generate_uid(), generate_uid(), generate_uid()
+    for z in range(2):
+        ds = pet_counts(study, series, reference, z, 0.)
+        del ds.RealWorldValueMappingSequence, ds.Units, ds.SeriesType
+        del ds.RescaleIntercept, ds.RescaleSlope
+        ds.Modality, ds.SOPClassUID = "MR", MRImageStorage
+        ds.save_as(tmp_path / f"mr-{z}", enforce_file_format=True)
+    stack = list(DicomFolderScanner().scan(tmp_path))[-1].series[0]
+    volume = VolumeManager().get_or_build(stack)
+    assert volume.pixel_value_meta.unit == "a.u."
+    np.testing.assert_equal(volume.modality_pixels[:, 1, 1], [2., 2.])
+
+
+def test_invalid_native_pet_does_not_poison_independent_stored_mapping():
+    ds = pet_counts(generate_uid(), generate_uid(), generate_uid(), 0, 10.)
+    ds.Units, ds.RescaleSlope = "GML", 0
+    frame = DicomLoader().load_dataset(ds, None, False)
+    assert frame.pixel_value_meta.unit == "kBq/ml"
+    assert not any(o.unit.startswith("SUV") for o in frame.pixel_value_meta.unit_options)
+    np.testing.assert_allclose(frame.modality_pixel, [[np.nan, .01], [.016, .022]], rtol=1e-6)
+
+
+def test_nonzero_native_pet_intercept_cannot_back_derived_suv():
+    from isotome_core.pet_quantification import build_pet_quantification_context
+
+    ds = pet_counts(generate_uid(), generate_uid(), generate_uid(), 0, 10.)
+    ds.Units, ds.DecayCorrection, ds.CorrectedImage = "BQML", "ADMIN", ["ATTN", "DECY"]
+    ds.PatientWeight = 70
+    drug = Dataset()
+    drug.RadionuclideTotalDose = 70_000_000
+    ds.RadiopharmaceuticalInformationSequence = [drug]
+    rwvm = ds.RealWorldValueMappingSequence
+    del ds.RealWorldValueMappingSequence
+    frame = DicomLoader().load_dataset(ds, None, False, preferred_unit="suvbw")
+    assert frame.pixel_value_meta.unit == "Bq/ml" and frame.pixel_value_meta.warning
+    assert not frame.pixel_value_meta.is_suv
+    assert frame.modality_pixel[1, 0] == 6.
+    ctx = build_pet_quantification_context(ds)
+    assert ctx.mapping_for("SUVbw") is None and ctx.mapping_for("kBqml") is not None
+    assert any("intercept" in warning for warning in ctx.warnings)
+
+    # A separate activity mapping acts directly on the stored pixel (1).
+    ds.RealWorldValueMappingSequence = rwvm
+    frame = DicomLoader().load_dataset(ds, None, False, preferred_unit="suvbw")
+    assert frame.pixel_value_meta.unit == "SUVbw"
+    assert frame.modality_pixel[1, 0] == pytest.approx(0.016)
+
+
+@pytest.mark.parametrize("case", ("text", "private", "ambiguous", "suffix", "zero", "overflow", "underflow"))
+def test_pet_cannot_infer_a_real_world_unit_from_a_name_or_unusable_transform(case):
+    from isotome_core.pet_quantification import build_pet_quantification_context
+
+    ds = pet_counts(generate_uid(), generate_uid(), generate_uid(), 0, 10.)
+    _set_direct_suv_mapping(ds, 3., 1.)
+    entry = ds.RealWorldValueMappingSequence[0]
+    unit = entry.MeasurementUnitsCodeSequence[0]
+    if case == "text":
+        unit.CodeValue = "mg/mL"  # CodeMeaning still says SUVbw.
+    if case == "private":
+        unit.CodingSchemeDesignator = "99TEST"
+    if case == "ambiguous":
+        entry.MeasurementUnitsCodeSequence.append(deepcopy(unit))
+    if case == "suffix":
+        unit.CodeValue = "NotSUVbw"
+    if case in ("zero", "overflow", "underflow"):
+        entry.RealWorldValueSlope = {"zero": 0., "overflow": 1e40, "underflow": 1e-50}[case]
+    frame = DicomLoader().load_dataset(ds, None, False, preferred_unit="suvbw")
+    assert frame.pixel_value_meta.unit == "counts"
+    np.testing.assert_equal(frame.modality_pixel, [[np.nan, 4.], [6., 8.]])
+    assert build_pet_quantification_context(ds, stored_range=(0, 2)).mapping_for("SUVbw") is None
+
+
+@pytest.mark.parametrize("value,key", [("g/ml{SUVbw}", "SUVbw"), ("cm2/ml{SUVbsa}", "SUVbsa"),
+                                       ("g/ml{SUVlbm(Janma)}", "SUL"), ("%{ID}/g", "percentIDg")])
+def test_pet_calibration_uses_coded_units_including_long_ucum(value, key):
+    from isotome_core.pet_quantification import build_pet_quantification_context
+    ds = pet_counts(generate_uid(), generate_uid(), generate_uid(), 0, 10.)
+    unit = ds.RealWorldValueMappingSequence[0].MeasurementUnitsCodeSequence[0]
+    if len(value) > 16:
+        del unit.CodeValue
+        unit.LongCodeValue = value
+    else:
+        unit.CodeValue = value
+    unit.CodeMeaning = "Untrusted display text"
+    option = build_pet_quantification_context(ds, stored_range=(0, 2)).mapping_for(key)
+    assert option is not None and option.label != unit.CodeMeaning
+    assert option.scale * 6 + option.offset == pytest.approx(16)

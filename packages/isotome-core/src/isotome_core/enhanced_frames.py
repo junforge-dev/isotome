@@ -24,6 +24,22 @@ _CT_GROUPS = (
     "CardiacSynchronizationSequence", "RespiratorySynchronizationSequence",
     "TemporalPositionSequence",
 )
+# These values belong to the indicated functional groups only. In
+# particular, an unrelated nested sequence must never override calibration.
+_CT_SOURCE_GROUP = {
+    0x00200032: "PlanePositionSequence", 0x00200037: "PlaneOrientationSequence",
+    0x00280030: "PixelMeasuresSequence", 0x00180050: "PixelMeasuresSequence",
+    0x00281052: "PixelValueTransformationSequence", 0x00281053: "PixelValueTransformationSequence",
+    0x00281054: "PixelValueTransformationSequence", 0x00281050: "FrameVOILUTSequence",
+    0x00281051: "FrameVOILUTSequence", 0x00281056: "FrameVOILUTSequence",
+    0x00209128: "FrameContentSequence", 0x00209157: "FrameContentSequence",
+    0x00209056: "FrameContentSequence", 0x00209057: "FrameContentSequence",
+    0x00089007: "CTImageFrameTypeSequence", 0x0020930D: "TemporalPositionSequence",
+    # Separate group, or Classic-only attributes, never flattened from a child.
+    0x00409096: None, 0x00283000: None, 0x00283010: None, 0x00200100: None,
+    0x00189364: None, 0x0018937C: None,
+}
+_MR_SOURCE_GROUP = {**_CT_SOURCE_GROUP, 0x00089007: "MRImageFrameTypeSequence"}
 _SPATIAL_DIMENSIONS = {0x00209057, 0x00200032, 0x00201041}
 
 
@@ -70,32 +86,36 @@ def frame_metadata(dataset, frame_index):
     syntax = getattr(getattr(dataset, "file_meta", None), "TransferSyntaxUID", None)
     result._voxplane_little_endian = syntax.is_little_endian if syntax else dataset.original_encoding[1] is not False
     excluded = {0x52009229, 0x52009230, 0x7fe00010, 0x7fe00008, 0x7fe00009}
-    if is_enhanced_ct(dataset):
-        # CT frame geometry and quantitative transforms must come from functional
-        # groups, not stale classic attributes at the top level of an Enhanced object.
-        excluded |= {0x00200032, 0x00200037, 0x00280030, 0x00180050,
-                     0x00281052, 0x00281053, 0x00281054, 0x00281050, 0x00281051,
-                     0x00281056, 0x00283000}
+    # Geometry, pixel transforms and frame VOI come exclusively from the
+    # functional groups. Never borrow missing values from a classic header.
+    is_ct = is_enhanced_ct(dataset)
+    source_groups = _CT_SOURCE_GROUP if is_ct else _MR_SOURCE_GROUP
+    excluded.update(source_groups)
     for element in dataset:
         if element.tag not in excluded:
             result.add(copy(element))
-    if is_enhanced_ct(dataset):
-        shared = getattr(dataset, "SharedFunctionalGroupsSequence", ())
-        frames = getattr(dataset, "PerFrameFunctionalGroupsSequence", ())
-        if shared and frames and set(shared[0].keys()) & set(frames[frame_index].keys()):
-            from isotome_core.messages import message
-            raise ValueError(message("ct.invalidFrames"))
-    for group in (*getattr(dataset, "SharedFunctionalGroupsSequence", ()),
-                  (dataset.PerFrameFunctionalGroupsSequence[frame_index]
-                   if getattr(dataset, "PerFrameFunctionalGroupsSequence", ()) else Dataset())):
-        for keyword in _GROUPS + (_CT_GROUPS if is_enhanced_ct(dataset) else ()):
+    shared = getattr(dataset, "SharedFunctionalGroupsSequence", ())
+    frames = getattr(dataset, "PerFrameFunctionalGroupsSequence", ())
+    current = frames[frame_index] if frames else Dataset()
+    if is_ct and shared and set(shared[0].keys()) & set(current.keys()):
+        from isotome_core.messages import message
+        raise ValueError(message("ct.invalidFrames"))
+    for group in (*shared, current):
+        for keyword in _GROUPS + (_CT_GROUPS if is_ct else ()):
+            # Some MR writers duplicate macros. A complete per-frame macro
+            # takes precedence. Never splice two partial transforms together.
+            if group is not current and keyword in current:
+                continue
             items = getattr(group, keyword, ())
             if len(items) > 1:
                 raise ValueError("Invalid Enhanced CT/MR functional group cardinality")
             if items:
                 for element in items[0]:
+                    if source_groups.get(element.tag, keyword) != keyword:
+                        continue
                     result.add(copy(element))
-        for keyword in ("MRDiffusionSequence", "RealWorldValueMappingSequence"):
+        direct = ("MultienergyCTCharacteristicsSequence",) if is_ct else ("MRDiffusionSequence",)
+        for keyword in (*direct, "RealWorldValueMappingSequence"):
             if keyword in group:
                 result.add(copy(group.data_element(keyword)))
     # These Enhanced attributes replace their classic counterparts for display.

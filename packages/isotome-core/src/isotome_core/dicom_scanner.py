@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from isotome_core.messages import message as _msg
+from math import dist
 import os
 import re
 import time
@@ -9,10 +10,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator, cast
 
-from isotome_core.ct import ct_volume_domain, volume_domain
+from isotome_core.ct import ct_energy_kev, ct_series_error, ct_volume_domain, volume_domain
 from isotome_core.mr import read_mr_parameters
 from isotome_core.pet_timing import pet_scan_start_candidate
 from isotome_core.pet import pet_2d_support_error
+from isotome_core.pixel_calibration import invalid_pet_mr_rescale
 from isotome_core.model import (
     DicomFolderScanSnapshot,
     DicomInstanceMeta,
@@ -160,6 +162,21 @@ def _iter_visible_files(folder: Path, *, checkpoint=lambda: None, onerror=None):
                 yield Path(root) / filename
 
 
+def _ct_reconstruction(dataset):
+    # DS values compare numerically. "120", "120." and "120.00" are the same kVp.
+    def number(name):
+        value = dataset.get(name)
+        parsed = _as_float(value)
+        return parsed if parsed is not None else str(value or "").strip()
+
+    def text(name, default=""):
+        return str(dataset.get(name, default)).strip().upper()
+
+    return (text("ImageType"), text("ConvolutionKernel"), text("ReconstructionAlgorithm"),
+            text("MultienergyCTAcquisition", "NO"), number("KVP"), number("ReconstructionDiameter"),
+            text("PhotometricInterpretation"), ct_energy_kev(dataset))
+
+
 def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInstanceMeta | None:
     import pydicom
     if dataset is None:
@@ -250,12 +267,10 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         study_time=_as_str(getattr(dataset, "StudyTime", "")),
         patient_id_issuer=_as_str(getattr(dataset, "IssuerOfPatientID", "")),
         sop_class_uid=sop_class_uid,
+        invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
         ct_hu_supported=domain == "HU",
         ct_scalar_domain=domain if domain != "HU" else "",
-        ct_reconstruction=tuple(str(dataset.get(key, "")).strip().upper() for key in (
-            "ImageType", "ConvolutionKernel", "ReconstructionAlgorithm", "MultienergyCTAcquisition",
-            "KVP", "ReconstructionDiameter", "PhotometricInterpretation",
-        )) if modality.upper() == "CT" else (),
+        ct_reconstruction=_ct_reconstruction(dataset) if modality.upper() == "CT" else (),
         number_of_frames=number_of_frames,
         samples_per_pixel=_as_int(getattr(dataset, "SamplesPerPixel", None)) or 1,
         mr_parameters=read_mr_parameters(dataset),
@@ -478,19 +493,72 @@ def _explicit_time(instances):
     return None
 
 
-def _compatible_ct_phases(candidates, keyword):
+_CT_WEAK_TIMES = frozenset({"AcquisitionNumber", "FrameAcquisitionNumber", "ContentTime",
+                            "FrameAcquisitionDateTime", "AcquisitionDateTime", "AcquisitionTime"})
+
+
+def _consistent_ct_indices(candidates):
+    # Two explicit indices may have different numbering, but must describe
+    # the same partition. A missing or contradictory slice invalidates it.
+    order = None
+    for key in ("TemporalPositionIndex", "TemporalPositionIdentifier",
+                "NominalPercentageOfRespiratoryPhase", "NominalPercentageOfCardiacPhase"):
+        bins = [{i.phase_value(key) for i in record.instances} for _, record in candidates]
+        if all(values == {None} for values in bins):
+            continue
+        if any(len(values) != 1 or None in values for values in bins):
+            return False
+        indices = [next(iter(values)) for values in bins]
+        if key.startswith("NominalPercentage"):
+            if not all(0 <= x <= 100 for x in indices):
+                return False
+            continue
+        if len(set(indices)) != len(indices) or (key == "TemporalPositionIndex" and min(indices) < 1):
+            return False
+        ranked = sorted(range(len(indices)), key=indices.__getitem__)
+        if order is not None and ranked != order:
+            return False
+        order = ranked
+    return True
+
+
+_CT_TEMPORAL_HINT = re.compile(r"(?:^|[^a-z0-9])(?:4d(?:ct)?|dynamic|gated|cine)(?:$|[^a-z0-9])", re.I)
+
+
+def _phase_partition(groups):
+    return frozenset(frozenset((i.series_instance_uid, i.frame_identity) for i in group.instances)
+                     for group in groups)
+
+
+def _compatible_ct_phases(candidates, keyword, *, saved_partitions=()):
     from isotome_core.volume_view import validate_volume_series
     values = [value for value, _ in candidates]
-    if len(set(values)) != len(values):
+    if len(set(values)) != len(values) or not _consistent_ct_indices(candidates):
         return False
-    if keyword == "AcquisitionNumber" and not any(
-            i.number_of_temporal_positions or i.number_of_phases for _, r in candidates for i in r.instances):
-        return False
-    if keyword == "SeriesDescriptionPhaseSuffix" and all(isinstance(v, int) for v in values):
-        # Numeric phase suffixes are ordinal. Percentages may be nonuniform.
-        percentages = all("%" in record.series_description for _, record in candidates)
-        if not percentages and max(values) - min(values) + 1 != len(values):
-            return False
+    if keyword in _CT_WEAK_TIMES:
+        # Ordinary reconstructions often have different content/acquisition
+        # times. Require independent evidence before forming a time series.
+        declared = any((i.number_of_temporal_positions or 0) > 1 or (i.number_of_phases or 0) > 1
+                       for _, r in candidates for i in r.instances)
+        if not declared and not all(_CT_TEMPORAL_HINT.search(r.series_description) for _, r in candidates):
+            if not saved_partitions or _phase_partition(r for _, r in candidates) not in saved_partitions:
+                return False
+    # A second tag cannot repair an incomplete ordinal series. Percentage
+    # phases are allowed to have non-uniform intervals. Same-series frames
+    # may all share the one label, so only compare distinct source series.
+    if len({r.instances[0].series_instance_uid for _, r in candidates}) > 1:
+        labels = [r.series_description for _, r in candidates]
+        markers = [_series_description_phase_marker(label) for label in labels]
+        if all(markers):
+            numbers = [m[0] for m in markers]
+            percent = ["%" in label for label in labels]
+            if len(set(percent)) > 1 or len(set(numbers)) != len(numbers):
+                return False
+            if all(percent):
+                if not all(0 <= n <= 100 for n in numbers):
+                    return False
+            elif all(isinstance(n, int) for n in numbers) and max(numbers) - min(numbers) + 1 != len(numbers):
+                return False
     first = candidates[0][1]
     reference = first.frame_of_reference_uid
     signature = _series_geometry_signature(first)
@@ -499,14 +567,17 @@ def _compatible_ct_phases(candidates, keyword):
         return False
     domains = set()
     for _, record in candidates:
-        if _series_geometry_signature(record) != signature:
+        if len(record.instances) != len(signature) or ct_series_error(record, volume=True):
             return False
         try:
             validate_volume_series(record)
         except ValueError:
             return False
-        for i in record.instances:
+        for i, anchor in zip(record.instances, first.instances):
+            # Compare the unrounded LPS positions, independently of origin.
+            # Each stack still has to pass the regular-grid check above.
             if (i.frame_of_reference_uid != reference or not volume_domain(i)
+                    or dist(i.image_position_patient, anchor.image_position_patient) > 1e-3
                     or i.image_orientation_patient != first.instances[0].image_orientation_patient
                     or i.pixel_spacing != first.instances[0].pixel_spacing
                     or i.rows != first.rows or i.columns != first.columns):
@@ -518,38 +589,56 @@ def _compatible_ct_phases(candidates, keyword):
     return len(domains) == 1
 
 
+def _phase_identifiers(values):
+    # Floating point offsets and percentages are not ordinal IDs. Assign
+    # stable 1-based IDs to the entire group, never mix ordinals and indices.
+    integers = all(isinstance(value, int) for value in values)
+    return {value: value if integers else index for index, value in enumerate(values, start=1)}
+
+
 def _link_internal_ct(records):
-    """Keep all source slices available in 2D. Partition only on explicit time indices."""
+    """Keep all source slices in 2D. Partition only complete, repeated spatial grids."""
     if not records or records[0].modality.upper() != "CT":
         return records
     instances = [item for record in records for item in record.instances]
     keyword = _explicit_time(instances)
     if not keyword:
+        for key in ("PhaseNumber", "TemporalPositionTimeOffset", "NominalPercentageOfCardiacPhase",
+                    "NominalPercentageOfRespiratoryPhase", "TriggerTime"):
+            if len({i.phase_value(key) for i in instances}) > 1:
+                keyword = key
+                break
+    if not keyword:
         return records
     bins = defaultdict(list)
     for item in instances:
         value = item.phase_value(keyword)
-        if not isinstance(value, int):
+        if not isinstance(value, (int, float)):
             return records
         bins[value].append(item)
-    if len(bins) < 2:
+    if len(bins) < 2 or any(len(items) < 2 for items in bins.values()):
         return records
     candidates = [(value, _build_series_record(items)) for value, items in sorted(bins.items())]
     if not _compatible_ct_phases(candidates, keyword):
         return records
-    phases = tuple(DicomPhaseRecord(value, record.instances) for value, record in candidates)
-    if len(records) == 1:
-        return [replace(records[0], phases=phases, phase_source_keyword=keyword)]
-    by_time = {r.instances[0].phase_value(keyword): r for r in records}
-    if len(by_time) != len(records) or any(by_time.get(value) is None or
-            by_time[value].instances != record.instances for value, record in candidates):
-        return records
-    phases = tuple(DicomPhaseRecord(value, by_time[value].instances) for value, _ in candidates)
+    if len(records) > 1:
+        by_time = {r.instances[0].phase_value(keyword): r for r in records}
+        if len(by_time) != len(records) or any(by_time.get(value) is None or
+                by_time[value].instances != record.instances for value, record in candidates):
+            return records
+    ids = _phase_identifiers(list(sorted(bins)))
+    phases = tuple(DicomPhaseRecord(ids[value], record.instances) for value, record in candidates)
     return [replace(record, phases=phases, phase_source_keyword=keyword) for record in records]
 
 
+def _ct_family(series):
+    marker = _series_description_phase_marker(series.series_description)
+    base = marker[1] if marker else series.series_description.strip()
+    return (series.study_instance_uid, series.frame_of_reference_uid, series.modality, base.casefold(), 0)
+
+
 def _link_cross_series_phases(
-    series_records: list[DicomSeriesRecord],
+    series_records: list[DicomSeriesRecord], *, saved_ct_phases=(),
 ) -> list[DicomSeriesRecord]:
     records_by_uid = {
         series.series_instance_uid: series
@@ -558,6 +647,13 @@ def _link_cross_series_phases(
     linked_uids = {s.series_instance_uid for s in series_records if s.phases}
     explicit_keys = {s.series_instance_uid: _explicit_time(s.instances)
                      for s in series_records if s.modality.upper() == "CT"}
+    saved_partitions = {_phase_partition(group) for group in saved_ct_phases if group}
+    # Build the candidate population *before* filtering by tag. Otherwise
+    # a single bad slice in one series silently removes that entire phase.
+    ct_families = defaultdict(set)
+    for series in series_records:
+        if series.modality.upper() == "CT" and not series.phases:
+            ct_families[_ct_family(series)].add(series.series_instance_uid)
     candidate_sources = (
         # Explicit phase descriptions outrank acquisition/content timestamps:
         # a timestamp may be repeated across phases and split one cycle.
@@ -610,7 +706,8 @@ def _link_cross_series_phases(
                 continue
 
             if candidate_series[0][1].modality.upper() == "CT":
-                if _compatible_ct_phases(candidate_series, source_keyword):
+                if (len(candidate_series) == len(ct_families[group_key])
+                        and _compatible_ct_phases(candidate_series, source_keyword, saved_partitions=saved_partitions)):
                     _apply_cross_series_group(phase_series=candidate_series, source_keyword=source_keyword,
                                               records_by_uid=records_by_uid, linked_uids=linked_uids)
                 continue
@@ -669,21 +766,7 @@ def _apply_cross_series_group(
         source_keyword,
         series_by_value,
     )
-    # Preserve explicit integer identifiers only when the whole group uses
-    # integers. Mixing them with ordinal IDs for fractional values can collide
-    # (for example 0, 0.5, 2 previously became 0, 2, 2).
-    integer_identifiers = all(isinstance(value, int) for value in source_values)
-    phase_identifiers = {
-        source_value: (
-            source_value
-            if integer_identifiers
-            else index
-        )
-        for index, source_value in enumerate(
-            source_values,
-            start=1,
-        )
-    }
+    phase_identifiers = _phase_identifiers(source_values)
     phases = tuple(
         DicomPhaseRecord(
             phase_identifier=phase_identifiers[source_value],
@@ -806,7 +889,7 @@ def _matches_expected_phase_count(
 def _build_series_from_map(
     series_map: dict[tuple[str, str], list[DicomInstanceMeta]],
     *,
-    link_cross_series: bool = True,
+    link_cross_series: bool = True, saved_ct_phases=(),
 ) -> list[DicomSeriesRecord]:
     from isotome_core.mr import split_mr_series
     from isotome_core.ct import split_ct_series
@@ -821,7 +904,7 @@ def _build_series_from_map(
         else:
             series.extend(split_mr_series(instances, _build_series_record))
     return (
-        _link_cross_series_phases(series)
+        _link_cross_series_phases(series, saved_ct_phases=saved_ct_phases)
         if link_cross_series
         else series
     )

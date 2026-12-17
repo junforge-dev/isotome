@@ -12,6 +12,7 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 from isotome_core.model.dicom_types import PixelValueMeta
+from isotome_core.pixel_calibration import linear_rescale as ct_rescale
 from isotome_core.enhanced_frames import ENHANCED_CT_CLASSES, is_enhanced_ct
 from isotome_core.messages import message as _msg
 
@@ -39,21 +40,6 @@ def _values(value):
     if isinstance(value, str) or not hasattr(value, "__iter__"):
         return (str(value),)
     return tuple(str(v) for v in value)
-
-
-def ct_rescale(dataset) -> tuple[float, float] | None:
-    """Return the linear transform of this classic instance or flattened Enhanced frame."""
-    # DICOM modality processing applies a populated LUT before considering a
-    # slope/intercept pair. Such pixels do not represent this linear transform.
-    if dataset.get("ModalityLUTSequence"):
-        return None
-    try:
-        slope, intercept = float(dataset.RescaleSlope), float(dataset.RescaleIntercept)
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return None
-    if not isfinite(slope) or not isfinite(intercept) or slope == 0:
-        return None
-    return slope, intercept
 
 
 def ct_uses_stored_values(dataset) -> bool:
@@ -105,6 +91,12 @@ def validate_ct_dataset(dataset):
         raise ValueError(_msg("ct.unsupportedPixels"))
 
 
+def ct_rescale_unit(source: str) -> str:
+    """Use the same display label for both CT IODs. Keep scaled units intact."""
+    return {"HU": "HU", "MGML": "mg/mL", "PCT": "%", "US": "a.u.",
+            "UNSPECIFIED": "a.u.", "": "a.u."}.get(source.strip().upper(), source.strip())
+
+
 def classic_ct_value_meta(dataset: Dataset) -> PixelValueMeta:
     """Identify the modality-rescaled domain for single-frame CT images."""
     from pydicom.uid import CTImageStorage
@@ -117,8 +109,7 @@ def classic_ct_value_meta(dataset: Dataset) -> PixelValueMeta:
     original = (classic and energy == "NO" and len(image_type) >= 3
                 and image_type[0] == "ORIGINAL" and image_type[2] not in ("", "LOCALIZER", "SCOUT"))
     if source:
-        unit = {"HU": "HU", "MGML": "mg/mL", "US": "a.u.", "UNSPECIFIED": "a.u."}.get(
-            source.upper(), source)
+        unit = ct_rescale_unit(source)
         conflict = original and unit != "HU"
         return PixelValueMeta(unit=unit, source_unit=source,
                               ct_unit_basis="conflict" if conflict else "unspecified" if unit == "a.u." else "explicit",
@@ -129,10 +120,37 @@ def classic_ct_value_meta(dataset: Dataset) -> PixelValueMeta:
     return PixelValueMeta(unit="a.u.", ct_unit_basis="missing", warning=_msg("ct.unitUnknown"))
 
 
+_PROJECTIONS = frozenset({"SCOUT", "LOCALIZER", "MIP", "MINIP", "MAX_IP", "MIN_IP",
+                          "3D", "VOLUME_RENDER", "VOLUME_RENDERING", "VR"})
+
+
+def ct_energy_kev(dataset) -> float | None:
+    """VMI energy is nested in the same macro in classic CT and flattened frames."""
+    sequence = dataset.get("MultienergyCTCharacteristicsSequence") or ()
+    if len(sequence) != 1:
+        return None
+    try:
+        energy = float(sequence[0].MonoenergeticEnergyEquivalent)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return energy if isfinite(energy) and energy > 0 else None
+
+
+def _is_section(dataset) -> bool:
+    """A projection can be expressed in HU without representing a voxel."""
+    image_type = _image_type(dataset)
+    if (_PROJECTIONS.intersection(image_type)
+            or ("VMI" in image_type and ct_energy_kev(dataset) is None)
+            or str(dataset.get("VolumeBasedCalculationTechnique", "")).strip().upper() in _PROJECTIONS
+            or str(dataset.get("VolumetricProperties", "VOLUME")).strip().upper() != "VOLUME"):
+        return False
+    return is_enhanced_ct(dataset) or str(dataset.get("NumberOfFrames", 1)) == "1"
+
+
 def ct_dataset_supports_hu(dataset: Dataset) -> bool:
     from pydicom.uid import CTImageStorage
     if (str(getattr(dataset, "Modality", "")).strip().upper() != "CT"
-            or set(_image_type(dataset)) & {"SCOUT", "LOCALIZER"}
+            or not _is_section(dataset)
             or str(getattr(dataset, "SamplesPerPixel", "")) != "1"
             or getattr(dataset, "PhotometricInterpretation", "") not in ("MONOCHROME1", "MONOCHROME2")):
         return False
@@ -161,7 +179,7 @@ def ct_volume_domain(dataset):
     if (dataset.get("Modality") != "CT"
             or dataset.get("SamplesPerPixel") != 1
             or dataset.get("PhotometricInterpretation") not in ("MONOCHROME1", "MONOCHROME2")
-            or set(_image_type(dataset)) & {"SCOUT", "LOCALIZER"}
+            or not _is_section(dataset)
             or dataset.get("RealWorldValueMappingSequence")
             or dataset.get("MultienergyCTAcquisition", "NO") != "NO"
             or ct_rescale(dataset) is None):
@@ -170,7 +188,7 @@ def ct_volume_domain(dataset):
         return "US" if (str(dataset.get("RescaleType", "")).strip().upper() == "US"
                         and _image_type(dataset)[:1] == ("DERIVED",)) else ""
     meta = classic_ct_value_meta(dataset)
-    if meta.ct_unit_basis == "unspecified" and not set(_image_type(dataset)) & {"3D", "MIP", "MINIP", "VOLUME_RENDER"}:
+    if meta.ct_unit_basis == "unspecified":
         return "US"
     if meta.ct_unit_basis == "missing" and not _image_type(dataset) and not any(
             k in dataset for k in ("DerivationDescription", "DerivationCodeSequence", "SourceImageSequence")):
@@ -188,6 +206,22 @@ def ct_hu_tools_supported(series):
     return bool(series.instances) and all(i.ct_hu_supported for i in series.instances)
 
 
+# Only identifiers and nominal bins describe a common time coordinate.
+# Per-slice acquisition times and actual trigger delays can legitimately vary.
+_CT_BIN_KEYS = frozenset({"TemporalPositionIndex", "TemporalPositionIdentifier", "PhaseNumber",
+                          "TemporalPositionTimeOffset", "NominalPercentageOfCardiacPhase",
+                          "NominalPercentageOfRespiratoryPhase"})
+
+
+def _ct_bin(instance):
+    result = tuple((name, value) for name, value in instance.phase_values if name in _CT_BIN_KEYS)
+    if not result and max(instance.number_of_temporal_positions or 0, instance.number_of_phases or 0) > 1:
+        # Without a stronger index, the only available trigger bins cannot
+        # be combined into one grid when the acquisition declares phases.
+        return tuple((k, v) for k, v in instance.phase_values if k == "TriggerTime")
+    return result
+
+
 def ct_series_error(series, *, volume=False):
     if series.modality.upper() != "CT":
         return ""
@@ -202,7 +236,10 @@ def ct_series_error(series, *, volume=False):
     domains = {volume_domain(i) for i in series.instances}
     if not domains or "" in domains or len(domains) != 1:
         return _msg("ct.unsupportedUnits")
-    if domains != {"HU"} and len({i.ct_reconstruction for i in series.instances}) != 1:
+    # Uniform slice spacing does not prove the samples belong to one acquisition.
+    if (len({i.ct_reconstruction for i in series.instances}) != 1
+            or len({_ct_bin(i) for i in series.instances}) != 1
+            or (series.phases and any(len(p.instances) < len(series.instances) for p in series.phases))):
         return _msg("ct.geometry")
     if not enhanced:
         return ""
@@ -229,12 +266,35 @@ def ct_series_error(series, *, volume=False):
     return ""
 
 
+def _spatial_view_error(series):
+    if error := ct_series_error(series, volume=True):
+        return error
+    if series.instances[0].sop_class_uid not in ENHANCED_CT_CLASSES:
+        # Classic slices also need consistent directions, spacing and positions.
+        # Use the builder's checks without allocating a volume or decoding data.
+        from isotome_core.volume_manager import VolumeBuildError, VolumeManager
+        try:
+            VolumeManager.validate_reconstruction_grid(series)
+        except (ValueError, VolumeBuildError):
+            return _msg("ct.geometry")
+    return ""
+
+
 def ct_view_error(series, view):
-    if series is None or view == "tag":
+    if series is None or series.modality.upper() != "CT" or view == "tag":
         return ""
     if view in ("fusion", "petctfusion") and not ct_hu_tools_supported(series):
         return _msg("ct.unsupportedUnits")
-    return ct_series_error(series, volume=view in ("mpr", "cpr", "3d", "comparempr", "fusion", "petctfusion", "4d"))
+    if view == "4d" and series.phases:
+        # Same-Series 4D retains the original interleaved 2D stack. Only
+        # a single temporal bin may be submitted for spatial reconstruction.
+        for phase in series.phases:
+            if error := _spatial_view_error(replace(series, instances=phase.instances, phases=())):
+                return error
+        return ""
+    if view in ("mpr", "cpr", "3d", "comparempr", "fusion", "petctfusion", "4d"):
+        return _spatial_view_error(series)
+    return ct_series_error(series)
 
 
 def split_ct_series(instances, build):

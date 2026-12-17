@@ -145,3 +145,240 @@ def test_mixed_slices_and_missing_units(tmp_path):
     assert classic_ct_value_meta(d).ct_unit_basis == "standard"
     d.RescaleType = "US"
     assert classic_ct_value_meta(d).ct_unit_basis == "conflict"
+
+
+@pytest.mark.parametrize("unit", ("HU", "US"))
+@pytest.mark.parametrize("problem", ("kernel", "time", "partial-time", "projection", "energy", "sampled", "mixed-index"))
+def test_invalid_static_stacks_keep_2d_without_joining_slices(tmp_path, problem, unit):
+    def change(ds, t, z):
+        if problem == "kernel":
+            ds.ConvolutionKernel = "SOFT" if z == 1 else "BONE"
+        if problem == "time":
+            ds.TemporalPositionIdentifier = 1 + z % 2
+        if problem == "partial-time" and z == 1:
+            ds.TemporalPositionIdentifier = 2
+        if problem == "projection":
+            ds.ImageType = ["DERIVED", "SECONDARY", "AXIAL", "MAX_IP"]
+        if problem == "sampled":
+            ds.VolumetricProperties = "SAMPLED"
+        if problem == "energy":
+            ds.KVP = 80 if z == 1 else 140
+        if problem == "mixed-index":
+            ds.TemporalPositionIndex = z + 1
+
+    series = make_cycle(tmp_path, count=1, unit=unit, change=change)[0]
+    assert not ct_view_error(series, "2d")
+    assert not series.supports_four_d
+    with pytest.raises(VolumeBuildError):
+        VolumeManager().get_or_build(series)
+    for view in ("mpr", "cpr", "3d", "comparempr", "fusion"):
+        assert ct_view_error(series, view)
+
+
+@pytest.mark.parametrize("problem", ("partial", "missing-series", "conflict", "zero-index", "empty-time",
+                                     "creation-time", "acquisition-time", "acquisition-and-time"))
+def test_do_not_lose_series_or_prove_a_cycle_with_timestamps(tmp_path, problem):
+    def change(ds, t, z):
+        if problem == "partial" and (t, z) != (1, 2):
+            ds.TemporalPositionIdentifier = t + 1
+        if problem == "missing-series" and t != 1:
+            ds.TemporalPositionIdentifier = t + 1
+        if problem == "conflict":
+            ds.TemporalPositionIdentifier = 1
+            ds.TemporalPositionIndex = t + 1
+        if problem == "zero-index":
+            ds.TemporalPositionIndex = t
+        if problem == "empty-time":
+            ds.TemporalPositionIdentifier = t + 1 if t != 1 else None
+        if problem.endswith("-time") and problem != "empty-time":
+            ds.SeriesDescription = "Routine"
+            if problem == "creation-time":
+                ds.ContentTime = f"0920{t:02d}"
+            else:
+                ds.AcquisitionTime = f"0920{t:02d}"
+                if problem == "acquisition-and-time":
+                    ds.AcquisitionNumber = t + 1
+
+    series = make_cycle(tmp_path, count=3, change=change)
+    assert len(series) == 3 and not any(s.phases or s.supports_four_d for s in series)
+    assert not any(ct_view_error(s, "2d") for s in series)
+
+
+@pytest.mark.parametrize("keyword", ("TriggerTime", "NominalPercentageOfRespiratoryPhase",
+                                     "TemporalPositionTimeOffset", "TemporalPositionIndex"))
+def test_same_series_temporal_markers_require_a_full_regular_grid(tmp_path, keyword):
+    def change(ds, t, z):
+        del ds.TemporalPositionIdentifier
+        setattr(ds, keyword, t + 1 if keyword == "TemporalPositionIndex" else float(t * 20))
+
+    series = make_cycle(tmp_path, same=True, change=change)[0]
+    assert series.supports_four_d and series.phase_source_keyword == keyword
+    assert ct_view_error(series, "mpr") and not ct_view_error(series, "4d")
+    for t, phase in enumerate(series.phases):
+        volume = VolumeManager().get_or_build(series, phase.phase_identifier)
+        np.testing.assert_equal(volume.modality_pixels[:, 0, 0], (10*t + np.arange(3))*2 - 33)
+    (tmp_path / "1-2").unlink()
+    records = list(DicomFolderScanner().scan_files(sorted(tmp_path.iterdir()), folder=tmp_path,
+                                                    can_publish=lambda: False))[-1].series
+    assert not any(s.supports_four_d for s in records)
+
+
+@pytest.mark.parametrize("keyword", ("ContentTime", "AcquisitionTime", "AcquisitionNumber"))
+def test_declared_temporal_count_can_confirm_repeated_acquisitions(tmp_path, keyword):
+    def change(ds, t, z):
+        ds.SeriesDescription = "Routine"
+        ds.NumberOfTemporalPositions = 3
+        setattr(ds, keyword, t + 1 if keyword == "AcquisitionNumber" else f"0955{t:02d}")
+    records = make_cycle(tmp_path, change=change)
+    assert all(s.supports_four_d and s.phase_source_keyword == keyword for s in records)
+
+
+def test_semantically_equal_numeric_parameters_do_not_split_a_cycle(tmp_path):
+    def change(ds, t, z):
+        ds.KVP = "120" if t else "120.00"
+        ds.ReconstructionDiameter = "360." if z == 1 else "360"
+        if z:
+            ds.MultienergyCTAcquisition = "NO"
+
+    series = make_cycle(tmp_path, change=change)
+    assert all(r.supports_four_d for r in series)
+    assert VolumeManager().get_or_build(series[0]).pixel_value_meta.unit == "a.u."
+
+
+@pytest.mark.parametrize("mode", ("one", "alternating", "different-phases", "same-energy", "missing", "zero"))
+def test_vmi_energy_is_not_a_time_or_spatial_coordinate(tmp_path, mode):
+    def change(ds, t, z):
+        ds.MultienergyCTAcquisition = "YES"
+        ds.ImageType = ["DERIVED", "PRIMARY", "AXIAL", "VMI"]
+        energy = 40 + (40*t if mode == "different-phases" else 40*(z % 2) if mode == "alternating" else 0)
+        if mode != "missing":
+            ds.MultienergyCTCharacteristicsSequence = [item(
+                MonoenergeticEnergyEquivalent=float(energy if mode != "zero" else 0))]
+
+    series = make_cycle(tmp_path, count=2 if mode in ("different-phases", "same-energy") else 1,
+                        unit="HU", change=change)
+    assert all(s.supports_four_d == (mode == "same-energy") for s in series)
+    for r in series:
+        assert not ct_view_error(r, "2d")
+        if mode in ("alternating", "missing", "zero"):
+            with pytest.raises(VolumeBuildError):
+                VolumeManager().get_or_build(r)
+        else:
+            assert VolumeManager().get_or_build(r).pixel_value_meta.unit == "HU"
+
+
+@pytest.mark.parametrize("mode", ("suffix-gap", "reversed-index", "item-gap", "respiratory", "cardiac", "malformed"))
+def test_another_time_tag_cannot_hide_conflicting_evidence(tmp_path, mode):
+    def change(ds, t, z):
+        ds.TriggerTime = 50 * t
+        if mode == "suffix-gap":
+            ds.SeriesDescription = f"Dynamic ph{(0, 1, 4)[t]}"
+        if mode == "reversed-index":
+            ds.TemporalPositionIndex = t + 1
+            ds.TemporalPositionIdentifier = 3 - t
+        if mode == "item-gap":
+            ds.NominalPercentageOfRespiratoryPhase = float(20*t) if t != 1 else None
+        if mode == "respiratory":
+            ds.NominalPercentageOfRespiratoryPhase = float(t * 80)
+        if mode == "cardiac":
+            ds.NominalPercentageOfCardiacPhase = float((t-1) * 20)
+        if mode == "malformed":
+            ds.SeriesDescription = "Dynamic ph" + ("0", "10%", "20%")[t]
+
+    series = make_cycle(tmp_path, change=change)
+    assert not any(r.supports_four_d for r in series)
+
+
+@pytest.mark.parametrize("shift, allowed", [(0., True), (.0001, True), (.01, False)])
+def test_ct_phase_coordinate_roundoff_has_an_absolute_limit(tmp_path, shift, allowed):
+    def change(ds, t, z):
+        ds.ImagePositionPatient = [0, shift if t else 0., z * 2]
+    records = make_cycle(tmp_path, change=change)
+    assert all(r.supports_four_d is allowed for r in records)
+
+
+@pytest.mark.parametrize("count", [None, 2])
+def test_per_slice_trigger_delay_is_not_implicitly_a_time_dimension(tmp_path, count):
+    def change(ds, t, z):
+        ds.TriggerTime = 100 + 50 * (z % 2)
+        if count is not None:
+            ds.NumberOfTemporalPositions = count
+
+    series = make_cycle(tmp_path, count=1, unit="HU", change=change)[0]
+    assert not series.supports_four_d
+    assert not ct_view_error(series, "2d")
+    assert bool(ct_view_error(series, "mpr")) == bool(count)
+    if count:
+        with pytest.raises(VolumeBuildError):
+            VolumeManager.plan_reconstruction(series)
+    else:
+        VolumeManager.plan_reconstruction(series)
+
+
+@pytest.mark.parametrize("case", ("linear", "missing", "precision", "ambiguous", "invalid", "hu"))
+def test_classic_ct_measures_stored_rwvm_without_rewindowing_source(tmp_path, case):
+    d = image()
+    d.ImageType = ["DERIVED", "PRIMARY", "AXIAL"]
+    d.MultienergyCTAcquisition = "YES"
+    d.RescaleSlope, d.RescaleIntercept, d.RescaleType = 2., -3., "US"
+    d.WindowCenter, d.WindowWidth = 1, 10
+    d.PixelData = np.array([[-1, 0, 1], [2, 3, 4]], dtype="<i2").tobytes()
+    d.PixelPaddingValue = -1
+    if case == "missing":
+        del d.RescaleSlope
+    if case == "precision":
+        d.RescaleIntercept = 1e9
+    if case == "hu":
+        d.RescaleType = "HU"
+    reference = DicomLoader().load_dataset(d, None, False)
+    mapping = item(RealWorldValueFirstValueMapped=0, RealWorldValueLastValueMapped=3,
+                   RealWorldValueSlope=.25, RealWorldValueIntercept=-.125,
+                   MeasurementUnitsCodeSequence=[item(CodeValue="mg/mL", CodingSchemeDesignator="UCUM",
+                                                      CodeMeaning="milligrams per milliliter")])
+    if case == "invalid":
+        mapping.RealWorldValueLUTData = [4., 3., 2., 1.]
+    d.RealWorldValueMappingSequence = [mapping] * (2 if case == "ambiguous" else 1)
+    path = tmp_path / "material"
+    d.save_as(path, enforce_file_format=True)
+    loader = DicomLoader()
+    header, pixels = loader.read_frame(path)
+    frame = loader.load_dataset(header, None, False, modality_pixels=pixels)
+    np.testing.assert_equal(frame.image, reference.image)
+    if case == "hu":
+        assert frame.pixel_value_meta.unit == "HU"
+        np.testing.assert_equal(frame.modality_pixel, reference.modality_pixel)
+    elif case in ("ambiguous", "invalid"):
+        assert frame.pixel_value_meta.warning and frame.pixel_value_meta.unit == "a.u."
+        np.testing.assert_equal(frame.modality_pixel, reference.modality_pixel)
+    else:
+        assert frame.pixel_value_meta.ct_unit_basis == "rwvm"
+        assert frame.pixel_value_meta.unit == "mg/mL"
+        np.testing.assert_equal(frame.window_pixels, reference.modality_pixel)
+        np.testing.assert_equal(frame.modality_pixel, [[np.nan, -.125, .125], [.375, .625, np.nan]])
+
+
+@pytest.mark.parametrize("defect", ["orientation", "spacing", "dimensions", "reference", "duplicate", "position", "single"])
+def test_classic_view_preflight_agrees_with_grid_rejection(tmp_path, defect):
+    def change(d, t, z):
+        if defect == "single":
+            return z > 0
+        if z == 1:
+            if defect == "orientation":
+                d.ImageOrientationPatient = [0, 1, 0, -1, 0, 0]
+            if defect == "spacing":
+                d.PixelSpacing = [0.7, 1.]
+            if defect == "dimensions":
+                d.Rows, d.Columns = 3, 2
+            if defect == "reference":
+                d.FrameOfReferenceUID = generate_uid()
+            if defect == "duplicate":
+                d.ImagePositionPatient = [0, 0, 0]
+            if defect == "position":
+                d.ImagePositionPatient = [0, .2, 2]
+
+    series = make_cycle(tmp_path, count=1, unit="HU", change=change)[0]
+    assert not ct_view_error(series, "2d")
+    with pytest.raises((ValueError, VolumeBuildError)):
+        VolumeManager.plan_reconstruction(series)
+    for view in ("mpr", "cpr", "3d", "comparempr", "fusion"):
+        assert ct_view_error(series, view)

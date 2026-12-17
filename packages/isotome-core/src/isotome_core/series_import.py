@@ -106,7 +106,8 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
             files = new_files if sources.add(instance, refresh=True) else existing_files
             files.add(instance.path)
     # An enhanced object is an existing file only if every incoming frame existed.
-    rebuilt = _build_series_from_map(sources.series_map())
+    rebuilt = _build_series_from_map(sources.series_map(), saved_ct_phases=(
+        s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
     stable = _preserve_series_phase_identifiers(rebuilt, reference)
     return replace(result, series=[series for series in stable
         if series.series_instance_uid in incoming_uids

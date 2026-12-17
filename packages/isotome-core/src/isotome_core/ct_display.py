@@ -5,7 +5,9 @@ pixels never pass through windowing, inversion, or a user pseudocolor map.
 """
 import numpy as np
 
-from isotome_core.ct import ct_rescale, uncalibrated_ct_values
+from isotome_core.ct import classic_ct_value_meta, ct_rescale, ct_rescale_unit, uncalibrated_ct_values
+from isotome_core.enhanced_frames import is_enhanced_ct
+from isotome_core.pixel_calibration import mapping_unit
 from isotome_core.model.dicom_types import PixelValueMeta
 
 
@@ -68,33 +70,55 @@ def composite_palette(image, overlay):
 
 
 def quantitative_values(dataset, modality_pixels):
-    if ct_rescale(dataset) is None:
-        return modality_pixels, uncalibrated_ct_values()
-    source = str(getattr(dataset, 'RescaleType', '')).strip()
-    unit = source if source and source.upper() not in ('US', 'UNSPECIFIED') else 'a.u.'
-    if source.upper() == 'HU' and str(getattr(dataset, 'PixelPresentation', 'MONOCHROME')).strip().upper() == 'MONOCHROME':
+    # Real-world and display calibrations both start at the stored samples.
+    classic = None if is_enhanced_ct(dataset) else classic_ct_value_meta(dataset)
+    if classic and classic.unit == "HU":
+        return modality_pixels, classic
+    calibrated = ct_rescale(dataset) is not None
+    source = str(getattr(dataset, 'RescaleType', '') or '').strip()
+    unit = ct_rescale_unit(source)
+    if (calibrated and source.upper() == 'HU'
+            and str(getattr(dataset, 'PixelPresentation', 'MONOCHROME')).strip().upper() == 'MONOCHROME'):
         return modality_pixels, PixelValueMeta(unit='HU', source_unit=source, ct_unit_basis='explicit')
     mappings = getattr(dataset, 'RealWorldValueMappingSequence', ())
     if len(mappings) == 1:
         mapping = mappings[0]
         try:
-            units = mapping.MeasurementUnitsCodeSequence
-            if len(units) != 1:
+            code = mapping_unit(mapping)
+            if code is None or "RealWorldValueLUTData" in mapping:
                 raise ValueError()
-            code = units[0]
-            unit = str(code.CodeValue if str(code.CodingSchemeDesignator) == 'UCUM' else code.CodeMeaning)
+            scheme, token = code
+            if scheme == "UCUM":
+                unit = token
+            elif scheme == "DCM" and token in ("129320", "129321"):
+                unit = {"129320": "Z_EFF", "129321": "HU_MOD"}[token]
+            else:
+                # Unverified free-text CodeMeaning cannot establish HU or any
+                # other calibrated unit. Preserve its coded identity instead.
+                unit = f"{scheme} {token}"
             slope, intercept = float(mapping.RealWorldValueSlope), float(mapping.RealWorldValueIntercept)
             first, last = float(mapping.RealWorldValueFirstValueMapped), float(mapping.RealWorldValueLastValueMapped)
             if not unit or not np.isfinite([slope, intercept, first, last]).all() or slope == 0 or last < first:
                 raise ValueError()
             stored = stored_values(dataset, modality_pixels)
-            values = np.where((stored >= first) & (stored <= last), stored*slope+intercept, np.nan)
-            return np.ascontiguousarray(values, dtype=np.float32), PixelValueMeta(
+            mask = (stored >= first) & (stored <= last)
+            with np.errstate(over="ignore", invalid="ignore"):
+                values = np.where(mask, stored*slope+intercept, np.nan).astype(np.float32)
+            if np.any(mask & ~np.isfinite(values)):
+                raise ValueError()
+            return np.ascontiguousarray(values), PixelValueMeta(
                 unit=unit, source_unit=source, quantification='real-world', ct_unit_basis='rwvm')
-        except (AttributeError, TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
             # Never choose an arbitrary mapping or pretend an unhandled LUT is linear.
-            unit = source if source and source.upper() not in ('US', 'UNSPECIFIED') else 'a.u.'
+            unit = ct_rescale_unit(source)
     from isotome_core.messages import message
+    if classic:
+        from dataclasses import replace
+        if mappings and not classic.warning:
+            classic = replace(classic, warning=message("ct.mappingUnavailable"))
+        return modality_pixels, classic
+    if not calibrated:
+        return modality_pixels, uncalibrated_ct_values()
     warning = None
     basis = "unspecified" if unit == "a.u." else "explicit"
     if not source:
@@ -104,5 +128,5 @@ def quantitative_values(dataset, modality_pixels):
           and source.upper() != "HU"):
         basis, warning = "conflict", message("ct.unitConflict")
     if mappings:
-        warning = "Real-world mapping is unavailable; values use the source rescale."
+        warning = message("ct.mappingUnavailable")
     return modality_pixels, PixelValueMeta(unit=unit, source_unit=source, ct_unit_basis=basis, warning=warning)

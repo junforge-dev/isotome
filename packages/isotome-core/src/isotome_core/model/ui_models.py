@@ -102,6 +102,7 @@ class DicomInstanceMeta:
     # Captured once per physical file by the scanner. Process-local only:
     # never use a filesystem timestamp as a persistent DICOM identity.
     source_revision: tuple | None = field(default=None, repr=False)
+    invalid_pet_mr_rescale: bool = False
 
     @property
     def file_identity(self) -> tuple[str, ...]:

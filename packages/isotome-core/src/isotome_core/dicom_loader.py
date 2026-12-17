@@ -11,6 +11,7 @@ import numpy as np
 from isotome_core.ct import classic_ct_value_meta, ct_rescale, ct_uses_stored_values, validate_ct_dataset
 from isotome_core.enhanced_frames import is_enhanced_ct
 from isotome_core.model.dicom_types import VoiLut
+from isotome_core.pixel_calibration import invalid_pet_mr_rescale, linear_rescale
 from isotome_core.mr import MR_MINIMUM_WINDOW, automatic_mr_window, read_mr_parameters, validate_mr_dataset
 from isotome_core.pet_timing import (
     dataset_utc_offset, pet_scan_start, radiopharmaceutical_start_datetime, scan_start_key,
@@ -59,7 +60,7 @@ def stored_padding_mask(stored_pixels: np.ndarray, dataset) -> np.ndarray | None
 
 def source_voi(dataset, *, numeric_range=False) -> tuple[WindowLevel | None, str]:
     """Return a valid source WC/WW pair and its DICOM window function."""
-    if ct_uses_stored_values(dataset):
+    if ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset):
         return None, "LINEAR_EXACT"
     center = _optional_float(getattr(dataset, "WindowCenter", None))
     width = _optional_float(getattr(dataset, "WindowWidth", None))
@@ -82,7 +83,8 @@ def source_voi_lut(dataset, *, prefer_lut: bool = False) -> VoiLut | None:
     sequence = getattr(dataset, "VOILUTSequence", None)
     if not sequence or str(dataset.get("Modality", "")).upper() in {"PT", "PET"}:
         return None
-    if ct_uses_stored_values(dataset) or (not prefer_lut and source_voi(dataset)[0] is not None):
+    if (ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset)
+            or (not prefer_lut and source_voi(dataset)[0] is not None)):
         return None
     if str(dataset.get("PhotometricInterpretation", "")).upper() not in {"MONOCHROME1", "MONOCHROME2"}:
         return None
@@ -319,7 +321,10 @@ class DicomLoader:
                     full = header if "PixelData" in header else pydicom.dcmread(instance_path)
                     pixels = self.to_modality_pixels(full)
                     if full is not header and "RealWorldValueMappingSequence" in full:
-                        header._isotome_pet_stored_range = getattr(full, "_isotome_pet_stored_range", None)
+                        if hasattr(full, "_isotome_ct_stored"):
+                            header._isotome_ct_stored = full._isotome_ct_stored
+                        if hasattr(full, "_isotome_pet_stored_range"):
+                            header._isotome_pet_stored_range = full._isotome_pet_stored_range
                 # No raw pixel payload may outlive the decode for classic images.
                 for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009):
                     if tag in header:
@@ -406,7 +411,8 @@ class DicomLoader:
         from isotome_core.ct_display import supplemental_overlay, composite_palette
         from isotome_core.display_mapping import source_palette
         ct_source = modality == "CT" and is_enhanced_ct(dataset)
-        window_pixels = modality_pixels if ct_source else display_pixels
+        separate_window = ct_source or pixel_value_meta.ct_unit_basis == "rwvm"
+        window_pixels = modality_pixels if separate_window else display_pixels
         overlay = supplemental_overlay(dataset, modality_pixels) if ct_source else None
         effective_window = self.resolve_window(
             dataset=dataset,
@@ -429,7 +435,7 @@ class DicomLoader:
             window=effective_window,
             inverted=inverted,
             image=composite_palette(image, overlay),
-            window_pixels=window_pixels if ct_source else None,
+            window_pixels=window_pixels if separate_window else None,
             supplemental_overlay=overlay,
             source_palette=source_palette(dataset) if ct_source else None,
             modality_pixel=display_pixels,
@@ -456,10 +462,11 @@ class DicomLoader:
         padding_mask = stored_padding_mask(stored, dataset)
         # RWVM and supplemental palettes address stored samples, independently
         # of rescale. Keep exact signed integers only for frames needing them.
-        if is_enhanced_ct(dataset) and (dataset.get("RealWorldValueMappingSequence")
-                                        or dataset.get("PixelPresentation") == "COLOR"):
+        modality = str(dataset.get("Modality", "")).upper()
+        if modality == "CT" and (dataset.get("RealWorldValueMappingSequence")
+                                 or (is_enhanced_ct(dataset) and dataset.get("PixelPresentation") == "COLOR")):
             dataset._isotome_ct_stored = stored.copy()
-        if str(dataset.get("Modality", "")).upper() == "PT" and dataset.get("RealWorldValueMappingSequence"):
+        if modality == "PT" and dataset.get("RealWorldValueMappingSequence"):
             # RWVM bounds describe stored samples and exclude declared padding.
             dataset._isotome_pet_stored_range = None
             if padding_mask is None:
@@ -467,16 +474,17 @@ class DicomLoader:
             elif not padding_mask.all():
                 valid = stored[~padding_mask]
                 dataset._isotome_pet_stored_range = float(valid.min()), float(valid.max())
+        use_stored = ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset)
         with np.errstate(over="ignore", invalid="ignore"):
-            transformed = stored if ct_uses_stored_values(dataset) else apply_modality_lut(stored, dataset)
+            transformed = stored if use_stored else apply_modality_lut(stored, dataset)
             values = np.asarray(transformed, dtype=np.float32)
-        if str(dataset.get("Modality", "")).upper() == "CT" and ct_rescale(dataset) is not None:
-            # Only a stored padding match is allowed to introduce NaN into a CT volume.
+        if modality in ("CT", "PT", "MR") and not use_stored:
+            # Only source padding may create NaN during the linear transform.
             invalid = ~np.isfinite(values)
             if padding_mask is not None:
                 invalid &= ~padding_mask
             if invalid.any():
-                raise ValueError(_msg("ct.invalidSamples"))
+                raise ValueError(_msg("ct.invalidSamples" if modality == "CT" else "pixel.invalidSamples"))
         if padding_mask is not None:
             values = values.copy()
             values[padding_mask] = np.nan
@@ -494,11 +502,28 @@ class DicomLoader:
     ) -> tuple[np.ndarray, PixelValueMeta, float]:
         modality = (_optional_str(getattr(dataset, "Modality", None)) or "").upper()
         if modality == "CT":
-            if is_enhanced_ct(dataset):
+            if is_enhanced_ct(dataset) or dataset.get("RealWorldValueMappingSequence"):
                 from isotome_core.ct_display import quantitative_values
                 values, meta = quantitative_values(dataset, modality_pixels)
                 return values, meta, 1.0
             return modality_pixels, classic_ct_value_meta(dataset), 1.0
+        if invalid_pet_mr_rescale(dataset):
+            # Keep browsing possible. Never promote stored integers to
+            # declared physical units. PET RWVM is independently calibrated.
+            raw = PixelUnitOption("source", "a.u.", "a.u.", 1.0)
+            options = (raw,)
+            if modality == "PT":
+                mapped = DicomLoader._pet_rwvm_options(dataset, "", None, pet_series_start)
+                if mapped:
+                    options = (*mapped[:-1], raw)
+                    option = next((o for o in options if o.unit_id == preferred_unit), options[0])
+                    if option is not raw:
+                        values = option.convert_source(modality_pixels)
+                        meta = DicomLoader.pet_rwvm_value_meta("", option, options)
+                        return values, meta, option.scale_from_source
+            return modality_pixels, PixelValueMeta(
+                unit="a.u.", unit_id="source", quantification="unavailable",
+                warning=_msg("pixel.invalidRescale"), unit_options=options if modality == "PT" else ()), 1.0
         if modality == "MR":
             source_unit = _optional_str(getattr(dataset, "RescaleType", None))
             unit = source_unit if source_unit and source_unit.upper() not in ("US", "UNSPECIFIED") else "a.u."
@@ -536,6 +561,7 @@ class DicomLoader:
                 unit=unit,
                 suv_type=normalized_type,
                 source_unit=units,
+                warning=_msg("pet.nonzeroIntercept") if float(dataset.RescaleIntercept) != 0 else None,
                 quantification="native",
                 unit_id=option.unit_id,
                 unit_options=(option,),
@@ -664,11 +690,11 @@ class DicomLoader:
         dataset: FileDataset,
         pet_series_start: str | None,
     ) -> tuple[float | None, str | None]:
-        if (
-            getattr(dataset, "RescaleSlope", None) is None
-            or getattr(dataset, "RescaleIntercept", None) is None
-        ):
+        calibration = linear_rescale(dataset)
+        if calibration is None:
             return None, _msg('text.0063')
+        if calibration[1] != 0:
+            return None, _msg("pet.nonzeroIntercept")
 
         corrected = {
             value.upper()

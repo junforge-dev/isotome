@@ -131,6 +131,8 @@ def mr_series_error(series, *, volume=False):
     if not series.instances:
         return _msg('mr.unsupportedPixels')
     for item in series.instances:
+        if volume and item.invalid_pet_mr_rescale:
+            return _msg("pixel.invalidRescale")
         if item.mr_support_error:
             return item.mr_support_error
         if (item.rows or 0) <= 0 or (item.columns or 0) <= 0:

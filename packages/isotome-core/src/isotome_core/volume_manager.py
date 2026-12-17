@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from isotome_core.ct import ct_volume_domain, volume_domain
+from isotome_core.pixel_calibration import invalid_pet_mr_rescale
 from isotome_core.dicom_loader import DicomLoader, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.source_identity import FileRevision, check_source_revision, file_revision
@@ -194,6 +195,8 @@ class VolumeManager:
         """Validate native source geometry by default, or plan a derived PET grid."""
         from isotome_core.volume_view import validate_volume_series
         cls._validate_instances(series.instances)
+        if any(i.invalid_pet_mr_rescale for i in series.instances):
+            raise VolumeBuildError(_msg("pixel.invalidRescale"))
         if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR"
                for i in series.instances):
             raise VolumeBuildError(_msg("viewer.colorVolumeUnsupported"))
@@ -206,6 +209,13 @@ class VolumeManager:
             raise VolumeBuildError("Invalid DICOM PixelSpacing")
         for item in series.instances:
             check_render_cancelled()
+            # Avoid two NumPy comparisons per slice in the common case.
+            # The grid check below still verifies all positions and directions.
+            if (item.rows == first.rows and item.columns == first.columns
+                    and item.pixel_spacing == first.pixel_spacing
+                    and item.image_orientation_patient == first.image_orientation_patient
+                    and item.image_position_patient is not None):
+                continue
             cls._validate_instance_geometry(item, first.rows, first.columns,
                                            first.pixel_spacing.row, first.pixel_spacing.column, orientation)
         if allow_resampled_pet and series.modality.upper() == "PT":
@@ -437,6 +447,8 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
         dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index,
                                                      expected_instance=instance)
 
+        if invalid_pet_mr_rescale(dataset):
+            raise VolumeBuildError(_msg("pixel.invalidRescale"))
         if modality_pixels.ndim != 2:
             raise VolumeBuildError(
                 f"Only single-frame 2D instances are currently "

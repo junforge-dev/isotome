@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator
 
 import numpy as np
 
+from isotome_core.pixel_calibration import invalid_pet_mr_rescale, linear_rescale, mapping_unit
 from isotome_core.pet_timing import (
     dataset_utc_offset, pet_scan_start, pet_scan_start_candidate,
     radiopharmaceutical_start_datetime, scan_start_key,
@@ -262,25 +263,24 @@ def resolve_decay_corrected_dose_bq(
 
 
 def _rwvm_unit(item: Dataset) -> tuple[str | None, float, str]:
-    units = _first_sequence_item(item, "MeasurementUnitsCodeSequence")
-    value = str(getattr(units, "CodeValue", "") or "").strip()
-    meaning = str(getattr(units, "CodeMeaning", "") or "").strip()
-    label = meaning or value
-    # UCUM prefixes are case sensitive: MBq and mBq differ by nine orders of magnitude.
-    activity = re.fullmatch(r"([kKmM]?)(?:bq/ml|bq\.ml-1)", value, re.IGNORECASE | re.ASCII)
+    code = mapping_unit(item)
+    if not code or code[0] != "UCUM":
+        return None, 1., ""
+    value = code[1]
+    # UCUM prefixes are case sensitive. MBq and mBq differ by nine orders of magnitude.
+    activity = re.fullmatch(r"([kmM]?)Bq(?:/m[lL]|\.m[lL]-1)", value)
     if activity:
-        scale = {"": 1., "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6}[activity[1]]
-        return "BQML", scale, label
-    description = f"{value} {meaning}".upper()
-    if "%ID/G" in description or "PERCENT INJECTED DOSE PER GRAM" in description:
-        return PET_UNIT_PERCENT_ID_G, 1., label
-    if "SUVBSA" in description or "UPTAKE VALUE" in description and "BODY SURFACE" in description:
-        return PET_UNIT_SUV_BSA, 1., label
-    if "JANMA" in description and ("SUV" in description or "SUL" in description or "LEAN BODY" in description):
-        return PET_UNIT_SUL, 1., label
-    if "SUVBW" in description or "UPTAKE VALUE" in description and "BODY WEIGHT" in description:
-        return PET_UNIT_SUV_BW, 1., label
-    return None, 1., label
+        scale = {"": 1., "k": 1e3, "m": 1e-3, "M": 1e6}[activity[1]]
+        return "BQML", scale, "Bq/ml"
+    # DICOM CID 85. A generic concentration or different normalization
+    # cannot become SUVbw just because its human-readable name mentions it.
+    unit = {
+        "g/ml{SUVbw}": PET_UNIT_SUV_BW, "g/mL{SUVbw}": PET_UNIT_SUV_BW,
+        "cm2/ml{SUVbsa}": PET_UNIT_SUV_BSA, "cm2/mL{SUVbsa}": PET_UNIT_SUV_BSA,
+        "g/ml{SUVlbm(Janma)}": PET_UNIT_SUL, "g/mL{SUVlbm(Janma)}": PET_UNIT_SUL,
+        "%{ID}/g": PET_UNIT_PERCENT_ID_G, "%ID/g": PET_UNIT_PERCENT_ID_G,
+    }.get(value)
+    return unit, 1., PET_UNIT_LABELS[unit] if unit else ""
 
 
 def _rwvm_bounds(item: Dataset, *, allow_unbounded: bool) -> tuple[float, float] | None:
@@ -325,7 +325,7 @@ def _measurement_units_from_rwvm(
             continue
         slope, intercept = safe_float(item.get("RealWorldValueSlope")), safe_float(item.get("RealWorldValueIntercept"))
         affine = None
-        if slope is not None and intercept is not None and "RealWorldValueLUTData" not in item:
+        if slope and intercept is not None and "RealWorldValueLUTData" not in item:
             affine = (slope * factor, intercept * factor)
         pieces.append((first, last, affine, label))
 
@@ -351,19 +351,26 @@ def _measurement_unit_from_rwvm(
     return next(_measurement_units_from_rwvm(dataset, stored_range), (None, 1., 0., None))
 
 
-def _mapping_from_stored_to_cached(dataset: Dataset, rwv_slope: float, rwv_intercept: float) -> tuple[float, float] | None:
+def _mapping_from_stored_to_cached(dataset: Dataset, rwv_slope: float, rwv_intercept: float,
+                                   stored_range=None) -> tuple[float, float] | None:
     if dataset.get("ModalityLUTSequence"):
         return None
-    # The modality transform applies rescale only when both attributes exist.
-    if "RescaleSlope" not in dataset or "RescaleIntercept" not in dataset:
-        return rwv_slope, rwv_intercept
-    slope = safe_float(dataset.RescaleSlope)
-    intercept = safe_float(dataset.RescaleIntercept)
-    if slope in (None, 0.0) or intercept is None:
-        return None
+    # Match the loader's actual cache domain for missing and invalid pairs.
+    calibration = linear_rescale(dataset)
+    slope, intercept = calibration or (1., 0.)
     scale = rwv_slope / slope
     offset = rwv_intercept - intercept * scale
-    return (scale, offset) if isfinite(scale) and isfinite(offset) else None
+    # The cached representation and unit switching both use float32.
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        if not np.isfinite(np.float32(scale)) or not np.float32(scale) or not np.isfinite(np.float32(offset)):
+            return None
+        if stored_range is not None:
+            low, high = stored_range
+            cached = (np.asarray(stored_range, dtype=np.float64) * slope + intercept).astype(np.float32)
+            converted = cached * np.float32(scale) + np.float32(offset)
+            if not np.isfinite(converted).all() or (low != high and converted[0] == converted[1]):
+                return None
+    return scale, offset
 
 
 def _valid_positive(value: float | None) -> bool:
@@ -414,8 +421,11 @@ def build_pet_quantification_context(
 ) -> PetQuantificationContext:
     source_units = str(getattr(dataset, "Units", "") or "").strip().upper() if dataset is not None else ""
     suv_type = str(getattr(dataset, "SUVType", "") or "").strip().upper() or None if dataset is not None else None
-    source_label = source_units or "stored value"
     warnings: list[str] = []
+    if dataset is not None and invalid_pet_mr_rescale(dataset):
+        warnings.append("Invalid PET rescale. Only independent stored-value mappings can provide physical units.")
+        source_units, suv_type = "", None
+    source_label = source_units or "stored value"
     photometric = str(getattr(dataset, "PhotometricInterpretation", "") or "").strip().upper() if dataset is not None else ""
     if photometric and photometric != "MONOCHROME2":
         warnings.append(
@@ -448,7 +458,7 @@ def build_pet_quantification_context(
     }
 
     for rwvm_unit, rwvm_slope, rwvm_intercept, rwvm_label in _measurement_units_from_rwvm(dataset, stored_range):
-        cached_mapping = _mapping_from_stored_to_cached(dataset, rwvm_slope, rwvm_intercept)
+        cached_mapping = _mapping_from_stored_to_cached(dataset, rwvm_slope, rwvm_intercept, stored_range)
         if cached_mapping is None:
             continue
         rwvm_scale, rwvm_offset = cached_mapping
@@ -481,9 +491,15 @@ def build_pet_quantification_context(
             f"Native DICOM {source_units}{f' / {suv_type}' if suv_type else ''}",
         )
 
+    # PS3.3 C.8.9.4 requires zero intercept for native PET. A separate
+    # activity RWVM maps stored samples directly and remains independent.
     bqml_mapping = mappings.get("BQML")
+    native = linear_rescale(dataset) if dataset is not None else None
+    nonzero_intercept = native is not None and native[1] != 0
+    if nonzero_intercept and source_units in {"BQML", "GML"}:
+        warnings.append("A nonzero PET rescale intercept cannot be used to derive SUV.")
     if source_units == "BQML":
-        if bqml_mapping is None:
+        if bqml_mapping is None and not nonzero_intercept:
             bqml_mapping = PetLinearMapping(1.0, 0.0, "Bq/ml", "Native DICOM BQML")
         mappings.setdefault(
             PET_UNIT_KBQML,
@@ -533,6 +549,8 @@ def build_pet_quantification_context(
                     ),
                 )
 
+    if source_units == "BQML" and bqml_mapping is None and nonzero_intercept:
+        dose_reason = "Cannot derive SUV from a nonzero PET rescale intercept"
     reasons: dict[str, str] = {}
     if PET_UNIT_KBQML not in mappings:
         reasons[PET_UNIT_KBQML] = "Requires native BQML or a reliable Real World Value Mapping"
