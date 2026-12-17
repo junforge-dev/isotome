@@ -311,6 +311,7 @@ class SeriesDisplayMeta:
     study_date: str = ""
     study_time: str = ""
     patient_id_issuer: str = ""
+    scalar_ct: bool = False
 
 
 @dataclass(frozen=True, slots=True)

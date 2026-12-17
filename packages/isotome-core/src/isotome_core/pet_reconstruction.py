@@ -69,6 +69,8 @@ class PetReconstructor:
         if request.ct_series_uid and (ct_series is None or ct_series.modality.upper() != "CT"):
             raise ValueError(_msg('text.0148'))
         pet_base, ct = self._volumes(request, pet_series, ct_series)
+        if ct is not None and ct.pixel_value_meta.unit != "HU":
+            raise ValueError(_msg("ct.unsupportedUnits"))
         available = {o.unit_id for o in pet_base.pixel_value_meta.unit_options if o.available}
         unit = request.value_unit if request.value_unit in available else pet_base.pixel_value_meta.unit_id
         pet = self._cached(("unit", pet_base.fingerprint, pet_base.series_uid, unit),

@@ -94,6 +94,9 @@ def test_temporal_domains_and_phase_pixels(tmp_path, same, count, unit):
     assert series.supports_four_d and len(series.phases) == count
     assert not ct_view_error(series, "4d")
     assert bool(ct_view_error(series, "fusion")) == (unit != "HU")
+    from isotome_core.pet_fusion import fusion_series_error
+    if unit != "HU":
+        assert fusion_series_error(series)
     manager = VolumeManager()
     for t, phase in enumerate(series.phases):
         v = manager.get_or_build(series, phase.phase_identifier)

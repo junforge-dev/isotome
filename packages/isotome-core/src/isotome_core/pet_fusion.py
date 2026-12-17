@@ -16,6 +16,10 @@ def fusion_series_error(series):
     try:
         if series.modality.upper() not in ("CT", "PT"):
             raise ValueError(_msg('text.0260'))
+        if series.modality.upper() == "CT":
+            from isotome_core.ct import ct_view_error
+            if error := ct_view_error(series, "fusion"):
+                raise ValueError(error)
         VolumeManager.validate_reconstruction_grid(series, allow_resampled_pet=True)
         return ""
     except (ValueError, RuntimeError, TypeError) as error:
