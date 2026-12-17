@@ -43,3 +43,28 @@ def mapping_unit(mapping) -> tuple[str, str] | None:
     if not scheme or len(tokens) != 1 or not tokens[0]:
         return None
     return scheme, tokens[0]
+
+
+# DICOM CID 301 and PS3.3 C.11.1.1.2. Preserve the measured scale.
+# A multiplier in a Rescale Type (e.g. 10^-2MGML) must not be stripped.
+_REPORT_UNITS = {
+    "a.u.": ("[arb'U]", "UCUM", "arbitrary unit"),
+    "mg/mL": ("mg/ml", "UCUM", "milligram per milliliter"),
+    "mg/ml": ("mg/ml", "UCUM", "milligram per milliliter"),
+    "mg/cm3": ("mg/cm3", "UCUM", "milligram per cubic centimeter"),
+    "ED": ("10*23/ml", "UCUM", "Electron density per milliliter"),
+    "EDW": ("{ratio}", "UCUM", "Electron density relative to water"),
+    "Z_EFF": ("129320", "DCM", "Effective Atomic Number"),
+    "HU_MOD": ("129321", "DCM", "Modified Hounsfield Unit"),
+    "ms": ("ms", "UCUM", "millisecond"),
+    "s": ("s", "UCUM", "second"),
+    "1/s": ("1/s", "UCUM", "per second"),
+    "[hnsf'U]": ("[hnsf'U]", "UCUM", "Hounsfield unit"),
+    "[arb'U]": ("[arb'U]", "UCUM", "arbitrary unit"),
+    "10*23/ml": ("10*23/ml", "UCUM", "Electron density per milliliter"),
+    "{ratio}": ("{ratio}", "UCUM", "ratio"),
+}
+
+
+def report_unit_code(unit: str | None) -> tuple[str, str, str] | None:
+    return _REPORT_UNITS.get(unit)

@@ -375,7 +375,21 @@ def build_segmentation(result, cache, number=1, *, additional=(), product_name="
     return seg, sources
 
 
+def _validate_hu_result(unit, instances, cache, *, volume):
+    # Historical records can still carry HU from an earlier interpretation.
+    # Check the selected plane, or every source in the reconstructed grid.
+    if unit != "HU":
+        return
+    from isotome_core.ct import ct_dataset_supports_hu, ct_has_hu_pixels
+    valid = ct_dataset_supports_hu if volume else ct_has_hu_pixels
+    if not instances or not all(valid(_frame_header(item, cache)) for item in instances):
+        raise ValueError(_msg("results.changedSource"))
+
+
 def _unit(unit):
+    from isotome_core.pixel_calibration import report_unit_code
+    if code := report_unit_code(unit):
+        return Code(*code)
     known = {
         "HU": codes.UCUM.HounsfieldUnit,
         "SUVbw": Code("g/ml", "UCUM", "g/ml"),
@@ -517,6 +531,9 @@ def planar_group(result, cache):
             matching.append(instance)
     if len(matching) > 1:
         raise ValueError(_msg("results.ambiguousFrame"))
+    if isinstance(item, RoiMeasurement):
+        _validate_hu_result(item.metrics.unit, result.instances if result.is_mpr else matching,
+                            cache, volume=result.is_mpr)
     if matching:
         instance = matching[0]
         source = cache[Path(instance.path)]
@@ -645,6 +662,8 @@ def write_results(
             seg.save_as(staging / f"SEG-{index:03}.dcm", enforce_file_format=True)
             count += 1
             if report:
+                if any(result.record["unitLabel"] == "HU" for result in batch):
+                    _validate_hu_result("HU", batch[0].instances, cache, volume=True)
                 for number, result in enumerate(batch, 1):
                     add(
                         segment_group(result, seg, number),

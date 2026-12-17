@@ -391,6 +391,9 @@ def _private_code_sequence(code_meaning: str, *, coding_scheme: str) -> Sequence
 
 
 def _unit_code_sequence(unit_text: str | None, *, coding_scheme: str) -> Sequence:
+    from isotome_core.pixel_calibration import report_unit_code
+    if code := report_unit_code(unit_text):
+        return _code_sequence(*code)
     if unit_text in _QUANTITATIVE_UNITS:
         code, meaning = _QUANTITATIVE_UNITS[unit_text]
         return _code_sequence(code, "UCUM", meaning)

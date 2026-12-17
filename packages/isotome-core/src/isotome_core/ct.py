@@ -147,6 +147,18 @@ def _is_section(dataset) -> bool:
     return is_enhanced_ct(dataset) or str(dataset.get("NumberOfFrames", 1)) == "1"
 
 
+def ct_has_hu_pixels(dataset: Dataset) -> bool:
+    """Per-frame CT readout, independent of eligibility for volumetric tools."""
+    if str(dataset.get("Modality", "")).strip().upper() != "CT":
+        return False
+    if is_enhanced_ct(dataset):
+        return (getattr(dataset, "_voxplane_frame_index", None) is not None
+                and ct_rescale(dataset) is not None
+                and str(dataset.get("RescaleType", "")).strip().upper() == "HU"
+                and str(dataset.get("PixelPresentation", "MONOCHROME")).strip().upper() == "MONOCHROME")
+    return classic_ct_value_meta(dataset).unit == "HU"
+
+
 def ct_dataset_supports_hu(dataset: Dataset) -> bool:
     from pydicom.uid import CTImageStorage
     if (str(getattr(dataset, "Modality", "")).strip().upper() != "CT"
@@ -154,13 +166,8 @@ def ct_dataset_supports_hu(dataset: Dataset) -> bool:
             or str(getattr(dataset, "SamplesPerPixel", "")) != "1"
             or getattr(dataset, "PhotometricInterpretation", "") not in ("MONOCHROME1", "MONOCHROME2")):
         return False
-    if is_enhanced_ct(dataset):
-        return (getattr(dataset, "_voxplane_frame_index", None) is not None
-                and ct_rescale(dataset) is not None
-                and str(getattr(dataset, "RescaleType", "")).strip().upper() == "HU"
-                and str(getattr(dataset, "PixelPresentation", "MONOCHROME")).strip().upper() == "MONOCHROME")
-    return (getattr(dataset, "SOPClassUID", "") == CTImageStorage
-            and classic_ct_value_meta(dataset).unit == "HU")
+    return ((is_enhanced_ct(dataset) or getattr(dataset, "SOPClassUID", "") == CTImageStorage)
+            and ct_has_hu_pixels(dataset))
 
 
 def ct_volume_domain(dataset):

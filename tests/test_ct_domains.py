@@ -382,3 +382,21 @@ def test_classic_view_preflight_agrees_with_grid_rejection(tmp_path, defect):
         VolumeManager.plan_reconstruction(series)
     for view in ("mpr", "cpr", "3d", "comparempr", "fusion"):
         assert ct_view_error(series, view)
+
+
+@pytest.mark.parametrize(("unit", "scheme", "token"), [
+    ("a.u.", "UCUM", "[arb'U]"), ("mg/mL", "UCUM", "mg/ml"),
+    ("mg/cm3", "UCUM", "mg/cm3"), ("ED", "UCUM", "10*23/ml"),
+    ("EDW", "UCUM", "{ratio}"), ("Z_EFF", "DCM", "129320"),
+    ("HU_MOD", "DCM", "129321"), ("ms", "UCUM", "ms"),
+])
+def test_measurement_sr_uses_standard_scalar_unit_codes(unit, scheme, token):
+    from isotome_core.sr import _unit_code_sequence
+    coded, = _unit_code_sequence(unit, coding_scheme="99TEST")
+    assert (coded.CodingSchemeDesignator, coded.CodeValue) == (scheme, token)
+
+
+@pytest.mark.parametrize("unit", ("10^-2MGML", "10^-3EDW", "10^-2 Z_EFF", "10^-1 PCT"))
+def test_report_does_not_drop_unit_multiplier(unit):
+    from isotome_core.pixel_calibration import report_unit_code
+    assert report_unit_code(unit) is None
