@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from isotome_core.ct import ct_dataset_supports_hu
+from isotome_core.ct import ct_volume_domain, volume_domain
 from isotome_core.dicom_loader import DicomLoader, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.source_identity import FileRevision, check_source_revision, file_revision
@@ -431,6 +431,7 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     unit_windows = None
     representative_meta: InstanceDisplayMeta | None = None
 
+    source_windows = []
     for index, instance in enumerate(instances):
         check_render_cancelled()
         dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index,
@@ -451,8 +452,12 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
         display_pixels, value_meta, value_scale = loader.to_display_values(
             dataset, modality_pixels, pet_series_start=pet_series_start,
         )
-        if modality == "CT" and not ct_dataset_supports_hu(dataset):
+        if modality == "CT" and ct_volume_domain(dataset) != volume_domain(instance):
             raise VolumeBuildError(_msg("ct.unsupportedUnits"))
+        if modality == "CT" and value_meta.unit != "HU":
+            window, _ = source_voi(dataset)
+            if window is not None:
+                source_windows.append((window, loader.extract_instance_meta(dataset)))
         value_metas.append(value_meta)
         if index == 0:
             if value_meta.source_unit == "BQML":
@@ -580,6 +585,13 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
             from isotome_core.mr import automatic_mr_window
             default_window = automatic_mr_window(volume_pixels)
 
+    if modality == "CT" and value_meta.unit != "HU" and representative_meta is not None:
+        # A peripheral slice is not representative of the reconstructed volume.
+        if not source_windows:
+            from isotome_core.mr import automatic_mr_window
+            default_window = automatic_mr_window(volume_pixels)
+        else:
+            default_window, representative_meta = source_windows[len(source_windows) // 2]
     if default_window is None or representative_meta is None:
         raise VolumeBuildError("Could not determine the volume display metadata")
     return _VolumeFrames(volume_pixels, source_pixels, value_meta, source_meta,

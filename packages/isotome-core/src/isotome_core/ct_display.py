@@ -37,11 +37,14 @@ def palette_lut(dataset):
 
 
 def stored_values(dataset, modality_pixels):
+    raw = getattr(dataset, "_isotome_ct_stored", None)
+    if raw is not None and raw.shape == modality_pixels.shape:
+        return np.where(np.isfinite(modality_pixels), raw.astype(np.float64), np.nan)
     calibration = ct_rescale(dataset)
     if calibration is None:
         return modality_pixels
     slope, intercept = calibration
-    return (modality_pixels.astype(np.float64) - intercept) / slope
+    return np.rint((modality_pixels.astype(np.float64) - intercept) / slope)
 
 
 def supplemental_overlay(dataset, modality_pixels):
@@ -70,7 +73,7 @@ def quantitative_values(dataset, modality_pixels):
     source = str(getattr(dataset, 'RescaleType', '')).strip()
     unit = source if source and source.upper() not in ('US', 'UNSPECIFIED') else 'a.u.'
     if source.upper() == 'HU' and str(getattr(dataset, 'PixelPresentation', 'MONOCHROME')).strip().upper() == 'MONOCHROME':
-        return modality_pixels, PixelValueMeta(unit='HU', source_unit=source)
+        return modality_pixels, PixelValueMeta(unit='HU', source_unit=source, ct_unit_basis='explicit')
     mappings = getattr(dataset, 'RealWorldValueMappingSequence', ())
     if len(mappings) == 1:
         mapping = mappings[0]
@@ -87,9 +90,19 @@ def quantitative_values(dataset, modality_pixels):
             stored = stored_values(dataset, modality_pixels)
             values = np.where((stored >= first) & (stored <= last), stored*slope+intercept, np.nan)
             return np.ascontiguousarray(values, dtype=np.float32), PixelValueMeta(
-                unit=unit, source_unit=source, quantification='real-world')
+                unit=unit, source_unit=source, quantification='real-world', ct_unit_basis='rwvm')
         except (AttributeError, TypeError, ValueError):
             # Never choose an arbitrary mapping or pretend an unhandled LUT is linear.
             unit = source if source and source.upper() not in ('US', 'UNSPECIFIED') else 'a.u.'
-    return modality_pixels, PixelValueMeta(unit=unit, source_unit=source,
-        warning='Real-world mapping is unavailable; values use the source rescale.' if mappings else None)
+    from isotome_core.messages import message
+    warning = None
+    basis = "unspecified" if unit == "a.u." else "explicit"
+    if not source:
+        basis, warning = "missing", message("ct.unitUnknown")
+    elif (tuple(dataset.get("FrameType", ()))[:1] == ("ORIGINAL",)
+          and "LOCALIZER" not in dataset.FrameType and dataset.get("MultienergyCTAcquisition", "NO") == "NO"
+          and source.upper() != "HU"):
+        basis, warning = "conflict", message("ct.unitConflict")
+    if mappings:
+        warning = "Real-world mapping is unavailable; values use the source rescale."
+    return modality_pixels, PixelValueMeta(unit=unit, source_unit=source, ct_unit_basis=basis, warning=warning)

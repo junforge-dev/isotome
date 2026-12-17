@@ -93,6 +93,8 @@ class DicomInstanceMeta:
     ct_support_error: str = ""
     media_storage_sop_instance_uid: str = ""
     ct_hu_supported: bool = False
+    ct_scalar_domain: str = ""
+    ct_reconstruction: tuple = ()
     pet_scan_start_candidate: str = ""
 
     # Set only to distinguish files that share both DICOM UID fields.
@@ -197,8 +199,8 @@ class DicomSeriesRecord:
                 phase.phase_identifier
                 for phase in self.phases
                 if phase.instances
-                and phase.instances[0].series_instance_uid
-                    == self.series_instance_uid
+                and (phase.instances[0].series_instance_uid == self.series_instance_uid
+                     or phase.instances == self.instances)
             ),
             None,
         )
@@ -207,11 +209,13 @@ class DicomSeriesRecord:
     def supports_four_d(self) -> bool:
         if len(self.phases) < 2:
             return False
-        if any(
-            instance.number_of_frames != 1 or (self.modality.upper() == "CT" and not instance.ct_hu_supported)
-            for phase in self.phases
-            for instance in phase.instances
-        ):
+        instances = (i for phase in self.phases for i in phase.instances)
+        if self.modality.upper() == "CT":
+            from isotome_core.ct import volume_domain
+            domains = {volume_domain(i) for i in instances}
+            if "" in domains or len(domains) != 1:
+                return False
+        elif any(i.number_of_frames != 1 for i in instances):
             return False
 
         phase_lengths = {len(phase.instances) for phase in self.phases}

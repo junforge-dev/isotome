@@ -79,6 +79,12 @@ def frame_metadata(dataset, frame_index):
     for element in dataset:
         if element.tag not in excluded:
             result.add(copy(element))
+    if is_enhanced_ct(dataset):
+        shared = getattr(dataset, "SharedFunctionalGroupsSequence", ())
+        frames = getattr(dataset, "PerFrameFunctionalGroupsSequence", ())
+        if shared and frames and set(shared[0].keys()) & set(frames[frame_index].keys()):
+            from isotome_core.messages import message
+            raise ValueError(message("ct.invalidFrames"))
     for group in (*getattr(dataset, "SharedFunctionalGroupsSequence", ()),
                   (dataset.PerFrameFunctionalGroupsSequence[frame_index]
                    if getattr(dataset, "PerFrameFunctionalGroupsSequence", ()) else Dataset())):

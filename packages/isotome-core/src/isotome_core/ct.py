@@ -1,7 +1,7 @@
 """CT display groups and HU/geometry eligibility.
 
-Keep source UIDs and frame indices intact. HU analysis and volume tools require
-HU grayscale frames; derived scalar/color frames may use the 2D pipeline.
+Keep source UIDs and frame indices intact. Volume eligibility is independent of HU analysis.
+A volume must have a single supported grayscale domain.
 """
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def ct_uses_stored_values(dataset) -> bool:
 
 
 def uncalibrated_ct_values() -> PixelValueMeta:
-    return PixelValueMeta(unit="a.u.", quantification="unavailable", warning=_msg("ct.invalidRescale"))
+    return PixelValueMeta(unit="a.u.", ct_unit_basis="invalid", quantification="unavailable", warning=_msg("ct.invalidRescale"))
 
 
 def _image_type(dataset):
@@ -111,24 +111,22 @@ def classic_ct_value_meta(dataset: Dataset) -> PixelValueMeta:
     if ct_rescale(dataset) is None:
         return uncalibrated_ct_values()
     source = str(getattr(dataset, "RescaleType", "") or "").strip()
-    if source:
-        unit = {"HU": "HU", "MGML": "mg/mL", "US": "a.u.", "UNSPECIFIED": "a.u."}.get(
-            source.upper(), source)
-        return PixelValueMeta(unit=unit, source_unit=source)
-
     image_type = _image_type(dataset)
     energy = str(getattr(dataset, "MultienergyCTAcquisition", "NO")).strip().upper()
     classic = str(getattr(dataset, "SOPClassUID", "")) == CTImageStorage
-    original = (len(image_type) >= 3 and image_type[0] == "ORIGINAL"
-                and image_type[2] not in ("", "LOCALIZER", "SCOUT"))
-    # Older classic stacks may omit ImageType entirely. Retain their historical
-    # HU interpretation only with a valid single-frame grayscale calibration.
-    legacy = (not image_type and not any(k in dataset for k in
-              ("DerivationDescription", "DerivationCodeSequence", "SourceImageSequence"))
-              and str(getattr(dataset, "NumberOfFrames", 1)) == "1"
-              and str(getattr(dataset, "SamplesPerPixel", "")) == "1"
-              and getattr(dataset, "PhotometricInterpretation", "") in ("MONOCHROME1", "MONOCHROME2"))
-    return PixelValueMeta(unit="HU" if classic and energy == "NO" and (original or legacy) else "a.u.")
+    original = (classic and energy == "NO" and len(image_type) >= 3
+                and image_type[0] == "ORIGINAL" and image_type[2] not in ("", "LOCALIZER", "SCOUT"))
+    if source:
+        unit = {"HU": "HU", "MGML": "mg/mL", "US": "a.u.", "UNSPECIFIED": "a.u."}.get(
+            source.upper(), source)
+        conflict = original and unit != "HU"
+        return PixelValueMeta(unit=unit, source_unit=source,
+                              ct_unit_basis="conflict" if conflict else "unspecified" if unit == "a.u." else "explicit",
+                              warning=_msg("ct.unitConflict") if conflict else None)
+    if original:
+        return PixelValueMeta(unit="HU", ct_unit_basis="standard")
+    # An absent required ImageType cannot establish HU, even with a valid transform.
+    return PixelValueMeta(unit="a.u.", ct_unit_basis="missing", warning=_msg("ct.unitUnknown"))
 
 
 def ct_dataset_supports_hu(dataset: Dataset) -> bool:
@@ -145,6 +143,43 @@ def ct_dataset_supports_hu(dataset: Dataset) -> bool:
                 and str(getattr(dataset, "PixelPresentation", "MONOCHROME")).strip().upper() == "MONOCHROME")
     return (getattr(dataset, "SOPClassUID", "") == CTImageStorage
             and classic_ct_value_meta(dataset).unit == "HU")
+
+
+def ct_volume_domain(dataset):
+    """Empty for unsupported volumes. US is a source domain, never inferred HU."""
+    from pydicom.uid import CTImageStorage
+    if ct_dataset_supports_hu(dataset):
+        return "HU"
+    enhanced = is_enhanced_ct(dataset)
+    if enhanced:
+        if (getattr(dataset, "_voxplane_frame_index", None) is None
+                or dataset.get("PixelPresentation") != "MONOCHROME"
+                or dataset.get("VolumetricProperties") != "VOLUME"):
+            return ""
+    elif dataset.get("SOPClassUID") != CTImageStorage or str(dataset.get("NumberOfFrames", 1)) != "1":
+        return ""
+    if (dataset.get("Modality") != "CT"
+            or dataset.get("SamplesPerPixel") != 1
+            or dataset.get("PhotometricInterpretation") not in ("MONOCHROME1", "MONOCHROME2")
+            or set(_image_type(dataset)) & {"SCOUT", "LOCALIZER"}
+            or dataset.get("RealWorldValueMappingSequence")
+            or dataset.get("MultienergyCTAcquisition", "NO") != "NO"
+            or ct_rescale(dataset) is None):
+        return ""
+    if enhanced:
+        return "US" if (str(dataset.get("RescaleType", "")).strip().upper() == "US"
+                        and _image_type(dataset)[:1] == ("DERIVED",)) else ""
+    meta = classic_ct_value_meta(dataset)
+    if meta.ct_unit_basis == "unspecified" and not set(_image_type(dataset)) & {"3D", "MIP", "MINIP", "VOLUME_RENDER"}:
+        return "US"
+    if meta.ct_unit_basis == "missing" and not _image_type(dataset) and not any(
+            k in dataset for k in ("DerivationDescription", "DerivationCodeSequence", "SourceImageSequence")):
+        return "legacy"
+    return ""
+
+
+def volume_domain(instance):
+    return "HU" if instance.ct_hu_supported else instance.ct_scalar_domain
 
 
 def ct_hu_tools_supported(series):
@@ -164,8 +199,11 @@ def ct_series_error(series, *, volume=False):
             return _msg("ct.invalidFrames")
     if not volume:
         return ""
-    if not ct_hu_tools_supported(series):
+    domains = {volume_domain(i) for i in series.instances}
+    if not domains or "" in domains or len(domains) != 1:
         return _msg("ct.unsupportedUnits")
+    if domains != {"HU"} and len({i.ct_reconstruction for i in series.instances}) != 1:
+        return _msg("ct.geometry")
     if not enhanced:
         return ""
     first = enhanced[0]
@@ -194,6 +232,8 @@ def ct_series_error(series, *, volume=False):
 def ct_view_error(series, view):
     if series is None or view == "tag":
         return ""
+    if view in ("fusion", "petctfusion") and not ct_hu_tools_supported(series):
+        return _msg("ct.unsupportedUnits")
     return ct_series_error(series, volume=view in ("mpr", "cpr", "3d", "comparempr", "fusion", "petctfusion", "4d"))
 
 

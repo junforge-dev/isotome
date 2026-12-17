@@ -254,7 +254,8 @@ class DicomLoader:
     @property
     def cache_bytes(self) -> int:
         """Decoded pixel storage only; encoded Enhanced headers have a separate budget."""
-        return sum(pixels.nbytes for _, pixels in self._decoded.values())
+        return sum(pixels.nbytes + getattr(getattr(header, "_isotome_ct_stored", None), "nbytes", 0)
+                   for header, pixels in self._decoded.values())
 
     def _trim_decoded_cache(self):
         # Keep the current frame even if it exceeds the budget, so adjusting
@@ -453,6 +454,11 @@ class DicomLoader:
         if is_color(dataset):
             return np.ascontiguousarray(stored)
         padding_mask = stored_padding_mask(stored, dataset)
+        # RWVM and supplemental palettes address stored samples, independently
+        # of rescale. Keep exact signed integers only for frames needing them.
+        if is_enhanced_ct(dataset) and (dataset.get("RealWorldValueMappingSequence")
+                                        or dataset.get("PixelPresentation") == "COLOR"):
+            dataset._isotome_ct_stored = stored.copy()
         if str(dataset.get("Modality", "")).upper() == "PT" and dataset.get("RealWorldValueMappingSequence"):
             # RWVM bounds describe stored samples and exclude declared padding.
             dataset._isotome_pet_stored_range = None

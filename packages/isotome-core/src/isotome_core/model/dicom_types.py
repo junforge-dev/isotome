@@ -44,6 +44,7 @@ class PixelValueMeta:
     unit_options: tuple[PixelUnitOption, ...] = ()
     offset_from_source: float = 0.0
     has_pet_rwvm: bool = False
+    ct_unit_basis: str = ""
 
     @property
     def is_suv(self) -> bool:
