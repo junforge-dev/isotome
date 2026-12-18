@@ -18,6 +18,41 @@ def still(sop, modality):
     return ds
 
 
+@pytest.mark.parametrize("device", ["XA", "RF"])
+def test_ct_storage_from_projection_device_is_view_only(tmp_path, device):
+    ds = still(uid.CTImageStorage, device)
+    ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+    ds.RescaleType, ds.RescaleSlope, ds.RescaleIntercept = "HU", 1, -1024
+    ds.WindowCenter, ds.WindowWidth = -900, 120
+    ds.PixelSpacing = [.4, .2]
+    path = tmp_path / "source.dcm"
+    ds.save_as(path, enforce_file_format=True)
+    frame, = _read_frames(path)
+    assert frame.image_facts and frame.image_facts.kind == "CT"
+    assert not frame.image_facts.reason and not frame.image_facts.calibrated
+    assert frame.modality == device and not frame.ct_hu_pixels and not frame.ct_hu_supported
+    header, pixels = DicomLoader().read_frame(path, expected_instance=frame)
+    assert header.Modality == device and header.RescaleType == "HU" and pixels[0, 0] == -1024
+    values, meta, _ = DicomLoader.to_display_values(header, pixels)
+    assert meta.unit == "a.u." and meta.quantification == "display"
+    np.testing.assert_array_equal(values, pixels)
+
+
+def test_rf_equipment_can_produce_xa_image_with_xa_frame_identity(tmp_path):
+    ds, expected = clip(uid.XRayAngiographicImageStorage, "RF")
+    ds.MaskSubtractionSequence = [Dataset()]
+    ds.MaskSubtractionSequence[0].MaskOperation = "AVG_SUB"
+    path = tmp_path / "source.dcm"
+    ds.save_as(path, enforce_file_format=True)
+    frames = _read_frames(path)
+    assert [i.frame_index for i in frames] == [0, 1, 2]
+    facts = frames[0].image_facts
+    assert not facts.reason and facts.kind == "XA" and facts.modality == "RF"
+    assert facts.has_mask_operation
+    _, pixels = DicomLoader().read_frame(path, 2, expected_instance=frames[2])
+    np.testing.assert_array_equal(pixels, expected[2])
+
+
 def test_us_regions_never_authorize_lengths_over_the_whole_image():
     ds = still(uid.UltrasoundImageStorage, "US")
     ds.PixelSpacing = [1, 2]

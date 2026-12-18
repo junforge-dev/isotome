@@ -97,7 +97,10 @@ def _reason(ds, sop, kind, modality, intent, count):
         return "basic.video"
     if sop in (uid.EnhancedXAImageStorage, uid.EnhancedXRFImageStorage):
         return "basic.enhancedProjection"
-    if kind != "SC" and modality and modality != kind:
+    # PS3.3 C.7.3.1.1.1 explicitly permits XA objects acquired on RF
+    # equipment. The SOP, not the device, defines frame and mask semantics.
+    if (kind != "SC" and modality and modality != kind
+            and (kind, modality) not in (("XA", "RF"), ("CT", "XA"), ("CT", "RF"))):
         return "basic.modalityConflict"
     if kind in ("DX", "CR"):
         processing = sop == uid.DigitalXRayImageStorageForProcessing
@@ -126,7 +129,7 @@ def _reason(ds, sop, kind, modality, intent, count):
         gray = _code(ds, "PhotometricInterpretation") in ("MONOCHROME1", "MONOCHROME2")
         if gray and int(ds.SamplesPerPixel) == 1:
             return ""
-        if kind in ("DX", "CR", "XA", "RF") or gray:
+        if kind in ("DX", "CR", "XA", "RF", "CT") or gray:
             return "viewer.frameLayoutUnsupported"
         if not supported_color_layout(ds):
             return "viewer.colorEncodingUnsupported"
@@ -140,7 +143,12 @@ def image_facts(ds, *, include_positioner=True) -> ImageFacts | None:
     sop = str(ds.get("SOPClassUID", ""))
     kind = _KINDS.get(sop)
     if kind is None:
-        return None
+        # Some angiography systems store a plane using the classic CT IOD.
+        # Preserve the declared transform and VOI, without inferring that the
+        # plane is a calibrated CT section or a frame of a native XA object.
+        if sop != uid.CTImageStorage or _code(ds, "Modality") not in ("XA", "RF"):
+            return None
+        kind = "CT"
     modality, intent = _code(ds, "Modality"), _code(ds, "PresentationIntentType")
     count = ordinary_frame_count(ds)
     reason = _reason(ds, sop, kind, modality, intent, count)
