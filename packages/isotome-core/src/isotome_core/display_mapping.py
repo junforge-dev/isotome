@@ -30,7 +30,7 @@ def map_display(gray, values, value_meta, overlay=None, palette=None,
     """
     if value_meta.quantification == "color":
         return gray
-    if values is not None and intent.applies_to(value_meta.unit):
+    if value_meta.quantification != "display" and values is not None and intent.applies_to(value_meta.unit):
         finite = np.isfinite(values)
         scaled = np.clip((np.where(finite, values, intent.lower).astype(np.float64)-intent.lower)
                          / (intent.upper-intent.lower), 0, 1)

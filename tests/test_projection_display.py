@@ -9,6 +9,19 @@ from isotome_core.dicom_loader import DicomLoader
 from tests.test_image_facts import still
 
 
+def test_projection_does_not_use_quantitative_range_controls():
+    from isotome_core.model.display_mapping import capabilities
+    meta = DicomLoader().load_dataset(projection(), None, False).pixel_value_meta
+    result = capabilities(modality="DX", value_meta=meta, supplemental=False, hu_analysis=False, volume=False)
+    assert (result.kind, result.domain, result.custom_range, result.presets) == ("window", "presentation", False, False)
+    from isotome_core.display_mapping import map_display
+    from isotome_core.model.display_mapping import DisplayMappingIntent
+    values = np.array([[0., 99., 110.]])
+    gray = np.array([[17, 19, 31]], dtype=np.uint8)
+    old_range = DisplayMappingIntent(mode="custom", lower=0., upper=100., unit="a.u.")
+    np.testing.assert_array_equal(map_display(gray, values, meta, intent=old_range), gray)
+
+
 def projection():
     ds = still(uid.DigitalXRayImageStorageForPresentation, "DX")
     ds.Rows, ds.Columns = 2, 4

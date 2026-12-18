@@ -44,6 +44,8 @@ def capabilities(*, modality, value_meta, supplemental=False, hu_analysis=True, 
     unit = value_meta.unit if value_meta else ''
     if value_meta and value_meta.quantification == "color":
         return DisplayMappingCapabilities('color', '', 'presentation')
+    if value_meta and value_meta.quantification == "display":
+        return DisplayMappingCapabilities('window', unit, 'presentation')
     if volume:
         return DisplayMappingCapabilities('transfer', unit, 'quantitative' if modality == 'PT' else 'modality')
     if supplemental:
