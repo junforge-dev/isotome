@@ -323,9 +323,10 @@ def _read_frames(file_path):
     if base is None:
         return ()
     if not is_enhanced_image(dataset):
-        from isotome_core.color_image import is_color
-        if is_color(dataset) and base.number_of_frames > 1:
-            return tuple(replace(base, frame_index=index) for index in range(base.number_of_frames))
+        from isotome_core.ordinary_frames import ordinary_frame_count
+        count = ordinary_frame_count(dataset)
+        if count > 1:
+            return tuple(replace(base, frame_index=index) for index in range(count))
         return (base,)
     try:
         frames = []

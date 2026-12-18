@@ -293,6 +293,10 @@ class DicomLoader:
         from isotome_core.enhanced_frames import frame_metadata, is_enhanced_image
         from isotome_core.pixel_codecs import decode_pixels
         from isotome_core.source_identity import check_frame_identity, check_source_revision, file_revision
+        # bools and floats can alias integer keys in a populated frame cache.
+        if frame_index is not None and (isinstance(frame_index, bool)
+                                        or not isinstance(frame_index, (int, np.integer)) or frame_index < 0):
+            raise ValueError(_msg("viewer.frameLayoutUnsupported"))
         source = file_revision(instance_path)
         if expected_instance is not None:
             if expected_instance.path != instance_path or expected_instance.frame_index != frame_index:
@@ -315,8 +319,13 @@ class DicomLoader:
                                                         header=header,
                                                         index=frame_index), dataset)
             else:
+                from isotome_core.ordinary_frames import check_frame_index
+                check_frame_index(header, frame_index)
                 if is_color(header):
                     pixels = decode_pixels(instance_path, header=header, index=frame_index if frame_index is not None else 0)
+                elif frame_index is not None:
+                    stored = decode_pixels(instance_path, header=header, index=int(frame_index))
+                    pixels = self.rescale_pixels(stored, header)
                 else:
                     full = header if "PixelData" in header else pydicom.dcmread(instance_path)
                     pixels = self.to_modality_pixels(full)
