@@ -28,6 +28,83 @@ def test_us_regions_never_authorize_lengths_over_the_whole_image():
     assert facts.pixel_aspect == .5
 
 
+def acquisition(sop=uid.XRayAngiographicImageStorage, modality="XA"):
+    ds, _ = clip(sop, modality)
+    ds.ImageType = ["ORIGINAL", "PRIMARY", "SINGLE PLANE"]
+    ds.PositionerMotion = "STATIC"
+    ds.PositionerPrimaryAngle, ds.PositionerSecondaryAngle = -20, 5
+    return ds
+
+
+@pytest.mark.parametrize("operations,expected", [
+    ([], False), (["NONE"], False), (["AVG_SUB"], True), (["TID", "NONE"], True),
+    (["REV_TID"], True), (["VENDOR"], True), ([""], True),
+])
+def test_projection_mask_and_derived_are_independent(operations, expected):
+    ds = acquisition()
+    for op in operations:
+        if "MaskSubtractionSequence" not in ds:
+            ds.MaskSubtractionSequence = []
+        item = Dataset()
+        item.MaskOperation = op
+        ds.MaskSubtractionSequence.append(item)
+    facts = image_facts(ds)
+    assert facts.has_mask_operation is expected and not facts.derived
+    ds.ImageType = ["DERIVED", "SECONDARY", "SINGLE PLANE"]
+    facts = image_facts(ds)
+    assert facts.has_mask_operation is expected and facts.derived
+    assert not facts.reason and not facts.calibrated
+    ds.RecommendedViewingMode = "SUB"
+    assert image_facts(ds).subtraction_requested
+
+
+def test_xa_declared_static_and_dynamic_angles():
+    ds = acquisition()
+    assert image_facts(ds).positioner.at(2) == (-20., 5., None)
+    ds.PositionerMotion = "DYNAMIC"
+    ds.PositionerPrimaryAngleIncrement = [0, 3, 10]
+    ds.PositionerSecondaryAngleIncrement = -3
+    positioner = image_facts(ds).positioner
+    assert positioner.at(1) == (-17., 2., None)
+    assert positioner.at(2) == (-10., -1., None)
+    assert positioner.estimated(2)
+    assert positioner.at(-1) == positioner.at(3) == (None, None, None)
+    ds.PositionerPrimaryAngle = ds.PositionerSecondaryAngle = 0
+    ds.PositionerPrimaryAngleIncrement = [45, 50, 52]
+    ds.PositionerSecondaryAngleIncrement = [2, 3, -2]
+    pos = image_facts(ds).positioner
+    assert pos.at(0) == (45., 2., None) and pos.at(2) == (52., -2., None)
+    assert not pos.estimated(2)
+
+
+@pytest.mark.parametrize("motion,increment", [("DYNAMIC", None), ("DYNAMIC", [0, 2]),
+                                               ("", None), ("DYNAMIC", [0, float("nan"), 3])])
+def test_incomplete_motion_does_not_project_first_angle_across_frames(motion, increment):
+    ds = acquisition()
+    ds.PositionerMotion = motion
+    ds.PositionerPrimaryAngleIncrement = increment
+    pos = image_facts(ds).positioner
+    assert pos.at(0) == (-20., 5., None)
+    assert pos.at(1) == (None, None, None)
+    ds.PositionerPrimaryAngle, ds.PositionerSecondaryAngle = 190, -100
+    assert image_facts(ds).positioner.at(0) == (None, None, None)
+
+
+def test_rf_preserves_equipment_angle_without_patient_projection():
+    ds = acquisition(uid.XRayRadiofluoroscopicImageStorage, "RF")
+    ds.ColumnAngulation = -12.5
+    assert image_facts(ds).positioner.at(1) == (None, None, -12.5)
+
+
+@pytest.mark.parametrize("sop,modality", [(uid.EnhancedXAImageStorage, "XA"), (uid.EnhancedXRFImageStorage, "RF")])
+def test_enhanced_and_motion_video_do_not_fall_through_to_classic(sop, modality):
+    ds = acquisition(sop, modality)
+    assert image_facts(ds).reason == "basic.enhancedProjection"
+    ds = acquisition()
+    ds.file_meta.TransferSyntaxUID = uid.MPEGTransferSyntaxes[0]
+    assert image_facts(ds).reason == "basic.video"
+
+
 @pytest.mark.parametrize("sop,modality,kind", [
     (uid.ComputedRadiographyImageStorage, "CR", "CR"),
     (uid.DigitalXRayImageStorageForPresentation, "DX", "DX"),

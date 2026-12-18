@@ -6,6 +6,7 @@ from pydicom import uid
 
 from isotome_core.ordinary_frames import SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count
 from isotome_core.errors import IsotomeValueError
+from isotome_core.projection_position import Positioner, positioner
 
 
 _KINDS = {
@@ -45,6 +46,10 @@ class ImageFacts:
     calibration_description: str
     recognizable: bool
     ultrasound_regions: bool
+    derived: bool
+    has_mask_operation: bool
+    subtraction_requested: bool
+    positioner: Positioner | None
 
     @property
     def calibrated(self):
@@ -130,7 +135,7 @@ def _reason(ds, sop, kind, modality, intent, count):
     return ""
 
 
-def image_facts(ds) -> ImageFacts | None:
+def image_facts(ds, *, include_positioner=True) -> ImageFacts | None:
     """Leave CT, MR, PET and other specialized objects on their existing paths."""
     sop = str(ds.get("SOPClassUID", ""))
     kind = _KINDS.get(sop)
@@ -141,14 +146,22 @@ def image_facts(ds) -> ImageFacts | None:
     reason = _reason(ds, sop, kind, modality, intent, count)
     burned = _code(ds, "BurnedInAnnotation")
     side = _code(ds, "ImageLaterality") or _code(ds, "Laterality")
+    projection = kind in ("XA", "RF")
+    types = ds.get("ImageType")
+    first = types if isinstance(types, str) else types[0] if types else ""
+    masks = ds.get("MaskSubtractionSequence") if projection else None
+    has_mask = bool(masks and any(_code(item, "MaskOperation") != "NONE" for item in masks))
     return ImageFacts(sop, modality, kind, intent, count, reason, burned if burned in ("YES", "NO") else "",
                       _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",
                       *_spacing(ds, kind, modality), recognizable=_code(ds, "RecognizableVisualFeatures") == "YES",
-                      ultrasound_regions=bool(ds.get("SequenceOfUltrasoundRegions")))
+                      ultrasound_regions=bool(ds.get("SequenceOfUltrasoundRegions")),
+                      derived=str(first).strip().upper() == "DERIVED", has_mask_operation=has_mask,
+                      subtraction_requested=projection and _code(ds, "RecommendedViewingMode") == "SUB",
+                      positioner=positioner(ds, kind, count) if include_positioner and projection and not reason else None)
 
 
 def check_presentation(ds):
-    facts = image_facts(ds)
+    facts = image_facts(ds, include_positioner=False)
     if facts and facts.reason:
         raise IsotomeValueError(facts.reason)
     return facts

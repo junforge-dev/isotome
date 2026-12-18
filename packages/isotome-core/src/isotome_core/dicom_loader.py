@@ -61,7 +61,7 @@ def stored_padding_mask(stored_pixels: np.ndarray, dataset) -> np.ndarray | None
 def _presentation_window(dataset, samples):
     """A missing VOI on a display image must not select the CT soft tissue window."""
     from isotome_core.image_facts import image_facts
-    facts = image_facts(dataset)
+    facts = image_facts(dataset, include_positioner=False)
     if not facts or facts.reason:
         return None
     if facts.kind in ("CR", "DX") and samples is not None and samples.size:
