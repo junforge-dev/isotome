@@ -278,6 +278,16 @@ def _read_series_dataset(file_path: Path) -> FileDataset | None:
         return None
 
 
+def display_rows(pixels, limit=131072):
+    """Bound temporary arrays on full-resolution 2D images, including strided views."""
+    if pixels.ndim != 2 or pixels.size <= limit:
+        yield Ellipsis
+        return
+    step = max(1, limit // pixels.shape[1])
+    for first in range(0, pixels.shape[0], step):
+        yield slice(first, first + step)
+
+
 class DicomLoader:
     def __init__(self, *, maximum_cache_bytes: int = 64 * 1024 * 1024,
                  maximum_cache_frames: int = 12):
@@ -934,24 +944,39 @@ class DicomLoader:
         window_center = effective_window.center
         window_width = effective_window.width
 
-        source_pixels = np.asarray(modality_pixels, dtype=np.float64)
-        valid_pixels = np.isfinite(source_pixels)
-        delta = source_pixels - window_center
-        if voi_lut_function == "LINEAR" and window_width <= 1:
-            gray = np.where((delta > -0.5) ^ inverted, 255, 0)
-        elif voi_lut_function == "SIGMOID":
-            exponent = np.clip((4 if inverted else -4) * delta / window_width, -80, 80)
-            gray = 255.0 / (1.0 + np.exp(exponent))
-        else:
-            span = window_width
-            if voi_lut_function == "LINEAR":
-                span -= 1
-                delta += 0.5
-            # Scale the distance from the lower endpoint directly in gray
-            # levels so an 8-bit identity window preserves every integer.
-            distance = span / 2 - delta if inverted else span / 2 + delta
-            gray = np.clip(distance, 0, span) * 255 / span
-        return np.ascontiguousarray(np.where(valid_pixels, gray, 0), dtype=np.uint8)
+        pixels = np.asarray(modality_pixels)
+        output = np.empty(pixels.shape, dtype=np.uint8)
+        for rows in display_rows(pixels):
+            # Always allocate the working copy before any in-place operation.
+            # Preserve double precision and the order of rounding for narrow VOI.
+            block = pixels[rows]
+            values = np.asarray(np.subtract(block, window_center, dtype=np.float64))
+            valid = np.isfinite(block)
+            if voi_lut_function == "LINEAR" and window_width <= 1:
+                output[rows] = (((values > -0.5) ^ inverted) & valid) * np.uint8(255)
+                continue
+            if voi_lut_function == "SIGMOID":
+                values *= 4 if inverted else -4
+                values /= window_width
+                np.clip(values, -80, 80, out=values)
+                np.exp(values, out=values)
+                values += 1.
+                np.divide(255., values, out=values)
+            else:
+                span = window_width
+                if voi_lut_function == "LINEAR":
+                    span -= 1
+                    values += 0.5
+                if inverted:
+                    np.subtract(span / 2, values, out=values)
+                else:
+                    values += span / 2
+                np.clip(values, 0., span, out=values)
+                values *= 255
+                values /= span
+            values[~valid] = 0
+            output[rows] = values
+        return np.ascontiguousarray(output)
 
     @staticmethod
     def extract_instance_meta(

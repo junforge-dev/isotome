@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import numpy as np
 from isotome_core.model import WindowLevel
-from isotome_core.dicom_loader import DicomLoader
+from isotome_core.dicom_loader import DicomLoader, display_rows
 from isotome_core.color_maps import apply_color_map
 
 
@@ -25,15 +25,35 @@ def pack_scalar(pixels):
     never a replacement for measurement samples. Nearest texture filtering is
     required because carrying between packed bytes is not linear.
     """
-    finite = np.isfinite(pixels)
-    lower = float(np.min(pixels[finite])) if np.any(finite) else 0.
-    upper = float(np.max(pixels[finite])) if np.any(finite) else 0.
+    # Get the global range once. Masked selection over a whole 4K frame
+    # would otherwise allocate two extra copies on the GUI thread.
+    lower, upper = float("inf"), -float("inf")
+    for rows in display_rows(pixels):
+        block = pixels[rows]
+        finite = np.isfinite(block)
+        if not finite.all():
+            block = block[finite]
+        if block.size:
+            lower = min(lower, float(block.min()))
+            upper = max(upper, float(block.max()))
+    if lower > upper:
+        lower = upper = 0.
     span = max(upper-lower, 1e-20)
-    scaled = (np.where(finite,pixels,lower).astype(np.float64)-lower)/span
-    codes = np.rint(np.clip(scaled,0,1)*16777215).astype(np.uint32)
-    rgba = np.empty((*pixels.shape,4),dtype=np.uint8)
-    rgba[...,0] = codes >> 16; rgba[...,1] = (codes >> 8) & 255; rgba[...,2] = codes & 255
-    rgba[...,3] = finite.astype(np.uint8)*255
+    rgba = np.empty((*pixels.shape, 4), dtype=np.uint8)
+    for rows in display_rows(pixels):
+        block, out = pixels[rows], rgba[rows]
+        finite = np.isfinite(block)
+        scaled = np.asarray(np.subtract(block, lower, dtype=np.float64))
+        scaled[~finite] = 0.
+        scaled /= span
+        np.clip(scaled, 0., 1., out=scaled)
+        scaled *= 16777215
+        np.rint(scaled, out=scaled)
+        codes = scaled.astype(np.uint32)
+        out[..., 0] = codes >> 16
+        out[..., 1] = codes >> 8
+        out[..., 2] = codes
+        out[..., 3] = finite * np.uint8(255)
     return rgba, lower, span
 
 
