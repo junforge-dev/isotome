@@ -33,6 +33,9 @@ _REMOVE = {
     "OriginalAttributesSequence", "EncryptedAttributesSequence", "DigitalSignaturesSequence",
     "MACParametersSequence", "IconImageSequence", "DataSetTrailingPadding",
     "ReferencedPatientPhotoSequence", "DeidentificationMethodCodeSequence",
+    # PS3.3 10.7 requires a description if the optional calibration type is
+    # retained. Do not substitute a privacy placeholder for the reference.
+    "PixelSpacingCalibrationType", "PixelSpacingCalibrationDescription",
 }
 _FREE_TEXT_VRS = {"LO", "LT", "SH", "ST", "UC", "UR", "UT"}
 _TECHNICAL_TEXT = {"RescaleType", "LUTLabel"}

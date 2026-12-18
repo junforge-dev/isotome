@@ -77,7 +77,10 @@ def _spacing(ds, kind, modality):
         if tag == "PixelSpacing":
             if kind in ("DX", "CR"):
                 calibration = _code(ds, "PixelSpacingCalibrationType")
-                description = str(ds.get("PixelSpacingCalibrationDescription", "") or "").strip()
+                text = ds.get("PixelSpacingCalibrationDescription")
+                description = text.strip() if isinstance(text, str) else ""
+                if description.upper() == "ANONYMIZED":  # earlier metadata-only exports
+                    description = ""
                 if calibration in ("FIDUCIAL", "GEOMETRY") and description:
                     basis = calibration.lower()
             elif (kind == "SC" and modality == "OT" and not ds.get("SequenceOfUltrasoundRegions")

@@ -142,3 +142,33 @@ def test_projections_need_explicit_calibration_basis(kind):
     assert info.calibrated and info.spacing_basis == kind.lower() and info.pixel_aspect == 2
     assert info.calibration_description == "Example plane"
     assert info.laterality == "L" and info.view_position == "PA"
+
+
+@pytest.mark.parametrize("description", [None, "", "  ", "Sensitive free text"])
+def test_deidentified_projection_retains_aspect_without_granting_calibration(tmp_path, description):
+    from pydicom import dcmread
+    from isotome_core.dicom_anonymizer import Anonymizer
+
+    ds = projection()
+    ds.PixelSpacing = [0.4, 0.2]
+    ds.PixelSpacingCalibrationType = "FIDUCIAL"
+    if description is not None:
+        ds.PixelSpacingCalibrationDescription = description
+    path = tmp_path / "export.dcm"
+    Anonymizer().apply(ds).save_as(path, enforce_file_format=True)
+    exported = dcmread(path)
+    assert b"Sensitive" not in path.read_bytes()
+    assert not image_facts(exported).calibrated
+    assert image_facts(exported).pixel_aspect == 2
+    assert "PixelSpacingCalibrationDescription" not in exported
+    assert "PixelSpacingCalibrationType" not in exported
+
+
+@pytest.mark.parametrize("placeholder", ["ANONYMIZED", " Anonymized "])
+def test_legacy_redaction_placeholder_is_not_a_reference_plane(placeholder):
+    ds = projection()
+    ds.PixelSpacing = [0.4, 0.2]
+    ds.PixelSpacingCalibrationType = "GEOMETRY"
+    ds.PixelSpacingCalibrationDescription = placeholder
+    assert not image_facts(ds).calibrated
+    assert not image_facts(ds).calibration_description
