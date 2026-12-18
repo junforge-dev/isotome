@@ -28,6 +28,29 @@ def test_us_regions_never_authorize_lengths_over_the_whole_image():
     assert facts.pixel_aspect == .5
 
 
+@pytest.mark.parametrize("pi,samples,planar", [
+    ("RGB", 1, None), ("YBR_FULL", 1, None), ("HSV", 1, None),
+    ("PALETTE COLOR", 3, 0), ("RGB", 3, None), ("RGB", 3, 2),
+    ("", 1, None), ("MONOCHROME2", 3, 0),
+])
+def test_still_rejects_inconsistent_color_before_treating_data_as_gray(tmp_path, pi, samples, planar):
+    ds = still(uid.UltrasoundImageStorage, "US")
+    ds.PhotometricInterpretation, ds.SamplesPerPixel = pi, samples
+    if planar is not None:
+        ds.PlanarConfiguration = planar
+    ds.PixelData *= samples
+    path = tmp_path / "inconsistent"
+    ds.save_as(path, enforce_file_format=True)
+    frame, = _read_frames(path)
+    assert frame.image_facts.reason in ("viewer.frameLayoutUnsupported", "viewer.colorEncodingUnsupported")
+    with pytest.raises(ValueError):
+        DicomLoader().read_frame(path)
+    with pytest.raises(ValueError):
+        DicomLoader.to_modality_pixels(ds)
+    with pytest.raises(ValueError):
+        DicomLoader().load_dataset(ds, None, False, modality_pixels=np.zeros((64, 128)))
+
+
 def acquisition(sop=uid.XRayAngiographicImageStorage, modality="XA"):
     ds, _ = clip(sop, modality)
     ds.ImageType = ["ORIGINAL", "PRIMARY", "SINGLE PLANE"]

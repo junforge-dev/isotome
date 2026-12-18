@@ -15,6 +15,16 @@ SC_RGB = uid.MultiFrameTrueColorSecondaryCaptureImageStorage
 REQUIRES_COUNT = frozenset((US_MULTI, SC_RGB, *SC_GRAY))
 
 
+def supported_color_layout(ds):
+    """An RGB or YBR header must never be interpreted as scalar luminance."""
+    pi = str(ds.get("PhotometricInterpretation", "")).strip().upper()
+    samples = ds.get("SamplesPerPixel")
+    if pi == "PALETTE COLOR":
+        return samples == 1 and ds.get("SOPClassUID") != SC_RGB
+    return (samples == 3 and pi in ("RGB", "YBR_FULL", "YBR_FULL_422", "YBR_RCT", "YBR_ICT")
+            and ds.get("PlanarConfiguration") in (0, 1))
+
+
 def ordinary_frame_count(ds):
     """Return 1 for stills, the frame count for clips, 0 for unsafe layouts.
 
@@ -43,11 +53,8 @@ def ordinary_frame_count(ds):
             if sop in XA_RF or sop == US_MULTI or SC_GRAY.get(sop) == bits:
                 return count
         # Preserve generic SC files written by legacy color capture devices.
-        elif sop in (US_MULTI, SC_RGB, uid.SecondaryCaptureImageStorage):
-            if (samples == 1 and pi == "PALETTE COLOR" and sop != SC_RGB
-                    or samples == 3 and pi in ("RGB", "YBR_FULL", "YBR_FULL_422", "YBR_RCT", "YBR_ICT")
-                    and ds.get("PlanarConfiguration") in (0, 1)):
-                return count
+        elif sop in (US_MULTI, SC_RGB, uid.SecondaryCaptureImageStorage) and supported_color_layout(ds):
+            return count
     except (ValueError, TypeError, AttributeError, OverflowError):
         pass
     return 0

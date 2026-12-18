@@ -506,8 +506,11 @@ class DicomLoader:
 
     @staticmethod
     def to_modality_pixels(dataset: FileDataset) -> np.ndarray:
-        """Convert stored pixels with the DICOM Modality LUT/rescale."""
-        from isotome_core.image_facts import presentation_header
+        """Convert a single image. Use read_frame(path, index) for ordinary clips."""
+        from isotome_core.image_facts import check_presentation, presentation_header
+        facts = check_presentation(dataset)
+        if facts and facts.frame_count > 1:
+            raise ValueError(_msg("viewer.frameLayoutUnsupported"))
         dataset = presentation_header(dataset)
         validate_ct_dataset(dataset)
         validate_mr_dataset(dataset)

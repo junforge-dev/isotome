@@ -4,7 +4,7 @@ from math import isfinite
 
 from pydicom import uid
 
-from isotome_core.ordinary_frames import SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count
+from isotome_core.ordinary_frames import SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count, supported_color_layout
 from isotome_core.errors import IsotomeValueError
 from isotome_core.projection_position import Positioner, positioner
 
@@ -128,7 +128,7 @@ def _reason(ds, sop, kind, modality, intent, count):
             return ""
         if kind in ("DX", "CR", "XA", "RF") or gray:
             return "viewer.frameLayoutUnsupported"
-        if int(ds.SamplesPerPixel) not in (1, 3):
+        if not supported_color_layout(ds):
             return "viewer.colorEncodingUnsupported"
     except (ValueError, TypeError, AttributeError, OverflowError):
         return "viewer.frameLayoutUnsupported"

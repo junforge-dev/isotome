@@ -82,6 +82,14 @@ def test_rescales_just_requested_frame_and_reuses_cache(tmp_path, monkeypatch):
     assert calls == [(True, 1), (True, 0)]
 
 
+@pytest.mark.parametrize("rgb", [False, True])
+def test_unindexed_modality_conversion_never_decodes_a_whole_clip(monkeypatch, rgb):
+    ds, _ = clip(rgb=rgb)
+    monkeypatch.setattr(pixel_codecs, "decode_pixels", lambda *a, **kw: pytest.fail("decoded before index check"))
+    with pytest.raises(ValueError):
+        DicomLoader.to_modality_pixels(ds)
+
+
 @pytest.mark.parametrize("bad", [None, -1, 3, 9, False, 1.0, "1"])
 def test_invalid_index_never_falls_back_to_cached_frame(tmp_path, bad):
     path = tmp_path / "us"
