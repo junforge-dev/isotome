@@ -52,9 +52,16 @@ def sc_slice_locations(ds, count, index=None):
 
 
 def _rgb_sc_geometry(ds, shared, frames):
-    # Only raw, interleaved RGB planes. Patient geometry is checked for a
-    # complete layout, never used to authorize measurements or reconstruction.
-    if (ds.PhotometricInterpretation != "RGB" or ds.PlanarConfiguration != 0
+    # PS3.3 A.8.5.4 specifies interleaved RGB. dcm4chee can instead return
+    # native color-by-plane after RLE decompression. Honor that declaration
+    # only for the two verified native syntaxes and flag it in ImageFacts.
+    if ds.PlanarConfiguration == 1:
+        syntax = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
+        if syntax not in (uid.ExplicitVRLittleEndian, uid.ImplicitVRLittleEndian):
+            return False
+    elif ds.PlanarConfiguration != 0:
+        return False
+    if (ds.PhotometricInterpretation != "RGB"
             or ds.BitsAllocated != 8 or ds.BitsStored != 8
             or "PixelValueTransformationSequence" in shared
             or any(name in ds for name in ("RescaleSlope", "RescaleIntercept", "RescaleType",

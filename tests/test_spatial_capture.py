@@ -38,6 +38,7 @@ def test_true_color_sc_retains_file_order_and_shared_aspect_without_a_clock(tmp_
     assert [f.frame_index for f in frames] == [0, 1, 2]
     facts = frames[0].image_facts
     assert (facts.kind, facts.modality, facts.pixel_aspect, facts.calibrated) == ("SC", "XC", 2, False)
+    assert not facts.planar_rgb_capture
     assert frames[0].cine_timing.reason == "spatial_frames"
     assert not frames[0].cine_timing.times_ms
     loader = DicomLoader(maximum_cache_frames=2)
@@ -50,9 +51,52 @@ def test_true_color_sc_retains_file_order_and_shared_aspect_without_a_clock(tmp_
         assert rendered.modality_pixel is None and loader.cache_bytes <= 2 * data.nbytes
 
 
+@pytest.mark.parametrize("syntax", [uid.ExplicitVRLittleEndian, uid.ImplicitVRLittleEndian])
+def test_native_planar_rgb_returned_by_archive_keeps_channels_and_position(tmp_path, syntax):
+    ds, expected = color_capture()
+    # Some archives return a separate R, G and B plane per frame after RLE
+    # decompression. Keep the RGB oracle independent of the DICOM reader.
+    expected = expected.copy()
+    expected[:, 4:29, 12:55] = (255, 31, 103)
+    expected[1, 12:51, 26:92] = (0, 201, 254)
+    ds.file_meta.TransferSyntaxUID = syntax
+    ds.PlanarConfiguration = 1
+    ds.PixelData = expected.transpose(0, 3, 1, 2).tobytes()
+    path = tmp_path / "archive.dcm"
+    ds.save_as(path, enforce_file_format=True)
+    frames = _read_frames(path)
+    assert [f.frame_index for f in frames] == [0, 1, 2]
+    loader = DicomLoader(maximum_cache_frames=1)
+    for n in (2, 0, 1, 2):
+        frame = frames[n]
+        facts = frame.image_facts
+        assert facts.planar_rgb_capture and not facts.reason
+        assert facts.pixel_aspect == 2 and not facts.calibrated
+        assert frame.cine_timing.reason == "spatial_frames"
+        header, pixels = loader.read_frame(path, n, expected_instance=frame)
+        np.testing.assert_array_equal(pixels, expected[n])
+        assert header.PlanarConfiguration == 1 and header.file_meta.TransferSyntaxUID == syntax
+        result = loader.load_dataset(header, None, False, modality_pixels=pixels)
+        np.testing.assert_array_equal(result.image, expected[n])
+        assert result.modality_pixel is None and loader.cache_bytes <= pixels.nbytes
+
+
+@pytest.mark.parametrize("syntax", [None, uid.RLELossless, uid.JPEGBaseline8Bit,
+                                    uid.ExplicitVRBigEndian, uid.DeflatedExplicitVRLittleEndian])
+def test_planar_capture_exception_requires_verified_native_syntax(syntax):
+    ds, _ = color_capture()
+    ds.PlanarConfiguration = 1
+    if syntax is None:
+        del ds.file_meta.TransferSyntaxUID
+    else:
+        ds.file_meta.TransferSyntaxUID = syntax
+    facts = image_facts(ds)
+    assert facts.reason and not facts.planar_rgb_capture
+
+
 @pytest.mark.parametrize("problem", [
     "pointer", "locations", "missing", "nonfinite", "positions", "position", "orientation", "spacing",
-    "signed", "planes", "bit-depth", "gray", "frame-lut", "shared-scale", "voi", "window",
+    "signed", "planes", "missing-planes", "bit-depth", "gray", "frame-lut", "shared-scale", "voi", "window",
 ])
 def test_ambiguous_true_color_sc_groups_stay_tag_only(tmp_path, problem):
     ds, _ = color_capture()
@@ -77,7 +121,9 @@ def test_ambiguous_true_color_sc_groups_stay_tag_only(tmp_path, problem):
     elif problem == "signed":
         ds.PixelRepresentation = 1
     elif problem == "planes":
-        ds.PlanarConfiguration = 1
+        ds.PlanarConfiguration = 2
+    elif problem == "missing-planes":
+        del ds.PlanarConfiguration
     elif problem == "bit-depth":
         ds.BitsStored, ds.HighBit = 6, 5
     elif problem == "gray":

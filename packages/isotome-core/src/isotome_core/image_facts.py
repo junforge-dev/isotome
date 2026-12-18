@@ -7,7 +7,7 @@ from pydicom.datadict import tag_for_keyword
 from pydicom.multival import MultiValue
 
 from isotome_core.ordinary_frames import (
-    SC_PLANES, US_MULTI, ordinary_frame_count, sc_plane_aspect, supported_color_layout,
+    SC_PLANES, SC_RGB, US_MULTI, ordinary_frame_count, sc_plane_aspect, supported_color_layout,
 )
 from isotome_core.errors import IsotomeValueError
 from isotome_core.projection_position import Positioner, positioner
@@ -53,6 +53,7 @@ class ImageFacts:
     has_mask_operation: bool
     subtraction_requested: bool
     positioner: Positioner | None
+    planar_rgb_capture: bool = False
 
     @property
     def calibrated(self):
@@ -198,7 +199,9 @@ def image_facts(ds, *, include_positioner=True, frame_index=None) -> ImageFacts 
                       ultrasound_regions=bool(_optional(ds, "SequenceOfUltrasoundRegions")),
                       derived=str(first).strip().upper() == "DERIVED", has_mask_operation=has_mask,
                       subtraction_requested=projection and _code(ds, "RecommendedViewingMode") == "SUB",
-                      positioner=positioner(ds, kind, count) if include_positioner and projection and not reason else None)
+                      positioner=positioner(ds, kind, count) if include_positioner and projection and not reason else None,
+                      planar_rgb_capture=bool(sop == SC_RGB and not reason and ds.get("PlanarConfiguration") == 1
+                                              and ds.get("PhotometricInterpretation") == "RGB"))
 
 
 def check_presentation(ds, *, frame_index=None):
