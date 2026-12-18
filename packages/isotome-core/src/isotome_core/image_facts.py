@@ -43,6 +43,7 @@ class ImageFacts:
     pixel_aspect: float
     spacing_basis: str
     calibration_description: str
+    recognizable: bool
 
     @property
     def calibrated(self):
@@ -141,7 +142,7 @@ def image_facts(ds) -> ImageFacts | None:
     side = _code(ds, "ImageLaterality") or _code(ds, "Laterality")
     return ImageFacts(sop, modality, kind, intent, count, reason, burned if burned in ("YES", "NO") else "",
                       _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",
-                      *_spacing(ds, kind, modality))
+                      *_spacing(ds, kind, modality), recognizable=_code(ds, "RecognizableVisualFeatures") == "YES")
 
 
 def check_presentation(ds):

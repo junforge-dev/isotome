@@ -33,6 +33,9 @@ def test_header_only_classification_preserves_tags(sop, modality, kind):
     assert facts.kind == kind and facts.modality == modality
     assert not facts.reason and facts.sop_class_uid == sop and facts.frame_count == 1
     assert ds.Modality == modality and facts.burned_in == ""
+    assert not facts.recognizable
+    ds.RecognizableVisualFeatures = "YES"
+    assert image_facts(ds).recognizable
     assert image_facts(still(uid.CTImageStorage, "CT")) is None
 
 
