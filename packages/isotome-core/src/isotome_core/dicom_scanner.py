@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator, cast
 
-from isotome_core.ct import ct_energy_kev, ct_has_hu_pixels, ct_series_error, ct_volume_domain, volume_domain
+from isotome_core.ct import ct_energy_kev, ct_frame_domains, ct_series_error, volume_domain
 from isotome_core.mr import read_mr_parameters
 from isotome_core.pet_timing import pet_scan_start_candidate
 from isotome_core.pet import pet_2d_support_error
@@ -236,7 +236,7 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
 
     from isotome_core.image_facts import image_facts
     facts = image_facts(dataset)
-    domain = ct_volume_domain(dataset) if not facts and modality.upper() == "CT" else ""
+    domain, hu_pixels = ct_frame_domains(dataset) if not facts and modality.upper() == "CT" else ("", False)
     return DicomInstanceMeta(
         path=file_path, source_revision=revision,
         patient_name=_as_str(getattr(dataset, "PatientName", "")),
@@ -271,7 +271,7 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         sop_class_uid=sop_class_uid,
         invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
         ct_hu_supported=domain == "HU",
-        ct_hu_pixels=domain == "HU" or (not facts and not domain and modality == "CT" and ct_has_hu_pixels(dataset)),
+        ct_hu_pixels=hu_pixels,
         image_facts=facts,
         ct_scalar_domain=domain if domain != "HU" else "",
         ct_reconstruction=_ct_reconstruction(dataset) if modality.upper() == "CT" else (),

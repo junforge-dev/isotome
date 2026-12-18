@@ -147,60 +147,64 @@ def _is_section(dataset) -> bool:
     return is_enhanced_ct(dataset) or str(dataset.get("NumberOfFrames", 1)) == "1"
 
 
+def ct_frame_domains(dataset: Dataset) -> tuple[str, bool]:
+    """Return the volume domain and plane HU eligibility in a single header pass.
+
+    A localizer may have HU without representing a voxel. A secondary capture
+    can carry both Modality=CT and RescaleType=HU without being a CT image.
+    """
+    from pydicom.uid import CTImageStorage
+    enhanced = is_enhanced_ct(dataset)
+    if (str(dataset.get("Modality", "")).strip().upper() != "CT"
+            or (not enhanced and dataset.get("SOPClassUID") != CTImageStorage)
+            or str(dataset.get("SamplesPerPixel", "")) != "1"
+            or dataset.get("PhotometricInterpretation") not in ("MONOCHROME1", "MONOCHROME2")):
+        return "", False
+    if enhanced:
+        if (getattr(dataset, "_voxplane_frame_index", None) is None
+                or str(dataset.get("PixelPresentation", "MONOCHROME")).strip().upper() != "MONOCHROME"
+                or ct_rescale(dataset) is None):
+            return "", False
+        unit = str(dataset.get("RescaleType", "")).strip().upper()
+        has_hu = unit == "HU"
+    else:
+        if str(dataset.get("NumberOfFrames", 1)) != "1":
+            return "", False
+        meta = classic_ct_value_meta(dataset)
+        has_hu = meta.unit == "HU"
+    if not _is_section(dataset):
+        return "", has_hu
+    if has_hu:
+        return "HU", True
+    if (dataset.get("Modality") != "CT" or dataset.get("SamplesPerPixel") != 1
+            or dataset.get("RealWorldValueMappingSequence")
+            or dataset.get("MultienergyCTAcquisition", "NO") != "NO"):
+        return "", False
+    if enhanced:
+        if (unit == "US" and dataset.get("PixelPresentation") == "MONOCHROME"
+                and dataset.get("VolumetricProperties") == "VOLUME"
+                and _image_type(dataset)[:1] == ("DERIVED",)):
+            return "US", False
+    elif meta.ct_unit_basis == "unspecified":
+        return "US", False
+    elif meta.ct_unit_basis == "missing" and not _image_type(dataset) and not any(
+            k in dataset for k in ("DerivationDescription", "DerivationCodeSequence", "SourceImageSequence")):
+        return "legacy", False
+    return "", False
+
+
 def ct_has_hu_pixels(dataset: Dataset) -> bool:
     """Per-frame CT readout, independent of eligibility for volumetric tools."""
-    if str(dataset.get("Modality", "")).strip().upper() != "CT":
-        return False
-    if is_enhanced_ct(dataset):
-        return (getattr(dataset, "_voxplane_frame_index", None) is not None
-                and ct_rescale(dataset) is not None
-                and str(dataset.get("RescaleType", "")).strip().upper() == "HU"
-                and str(dataset.get("PixelPresentation", "MONOCHROME")).strip().upper() == "MONOCHROME")
-    return classic_ct_value_meta(dataset).unit == "HU"
+    return ct_frame_domains(dataset)[1]
 
 
 def ct_dataset_supports_hu(dataset: Dataset) -> bool:
-    from pydicom.uid import CTImageStorage
-    if (str(getattr(dataset, "Modality", "")).strip().upper() != "CT"
-            or not _is_section(dataset)
-            or str(getattr(dataset, "SamplesPerPixel", "")) != "1"
-            or getattr(dataset, "PhotometricInterpretation", "") not in ("MONOCHROME1", "MONOCHROME2")):
-        return False
-    return ((is_enhanced_ct(dataset) or getattr(dataset, "SOPClassUID", "") == CTImageStorage)
-            and ct_has_hu_pixels(dataset))
+    return ct_volume_domain(dataset) == "HU"
 
 
 def ct_volume_domain(dataset):
     """Empty for unsupported volumes. US is a source domain, never inferred HU."""
-    from pydicom.uid import CTImageStorage
-    if ct_dataset_supports_hu(dataset):
-        return "HU"
-    enhanced = is_enhanced_ct(dataset)
-    if enhanced:
-        if (getattr(dataset, "_voxplane_frame_index", None) is None
-                or dataset.get("PixelPresentation") != "MONOCHROME"
-                or dataset.get("VolumetricProperties") != "VOLUME"):
-            return ""
-    elif dataset.get("SOPClassUID") != CTImageStorage or str(dataset.get("NumberOfFrames", 1)) != "1":
-        return ""
-    if (dataset.get("Modality") != "CT"
-            or dataset.get("SamplesPerPixel") != 1
-            or dataset.get("PhotometricInterpretation") not in ("MONOCHROME1", "MONOCHROME2")
-            or not _is_section(dataset)
-            or dataset.get("RealWorldValueMappingSequence")
-            or dataset.get("MultienergyCTAcquisition", "NO") != "NO"
-            or ct_rescale(dataset) is None):
-        return ""
-    if enhanced:
-        return "US" if (str(dataset.get("RescaleType", "")).strip().upper() == "US"
-                        and _image_type(dataset)[:1] == ("DERIVED",)) else ""
-    meta = classic_ct_value_meta(dataset)
-    if meta.ct_unit_basis == "unspecified":
-        return "US"
-    if meta.ct_unit_basis == "missing" and not _image_type(dataset) and not any(
-            k in dataset for k in ("DerivationDescription", "DerivationCodeSequence", "SourceImageSequence")):
-        return "legacy"
-    return ""
+    return ct_frame_domains(dataset)[0]
 
 
 def volume_domain(instance):

@@ -161,6 +161,8 @@ def test_secondary_capture_cannot_be_promoted_by_modality_or_rescale(tmp_path, m
     first = series.instances[0]
     assert first.modality == modality and first.image_facts.burned_in == "YES"
     assert not first.ct_hu_pixels and not first.ct_hu_supported and not series.supports_four_d
+    from isotome_core.ct import ct_has_hu_pixels
+    assert not ct_has_hu_pixels(ds)  # SR validation also re-reads the original header.
     with pytest.raises(VolumeBuildError):
         VolumeManager().get_or_build(series)
     loader = DicomLoader()

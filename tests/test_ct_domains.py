@@ -27,6 +27,41 @@ def image():
     return d
 
 
+@pytest.mark.parametrize("kind,unit,domain,read_hu", [
+    (None, None, "legacy", False),
+    ("AXIAL", None, "HU", True),
+    ("AXIAL", "HU", "HU", True),
+    ("LOCALIZER", "HU", "", True),
+    ("AXIAL", "US", "", False),
+    (None, "US", "US", False),
+    (None, "MGML", "", False),
+])
+def test_scan_computes_value_domain_once(tmp_path, monkeypatch, kind, unit, domain, read_hu):
+    from isotome_core import ct
+    from isotome_core.dicom_scanner import _read_instance
+
+    d = image()
+    d.SeriesInstanceUID = generate_uid()
+    d.RescaleSlope, d.RescaleIntercept = 1, -1024
+    if unit:
+        d.RescaleType = unit
+    if kind:
+        d.ImageType = ["ORIGINAL", "PRIMARY", kind]
+    calls = 0
+
+    def evaluate(dataset):
+        nonlocal calls
+        calls += 1
+        return classic_ct_value_meta(dataset)
+
+    monkeypatch.setattr(ct, "classic_ct_value_meta", evaluate)
+    instance = _read_instance(tmp_path / "test", d)
+    assert ct.volume_domain(instance) == domain
+    assert instance.ct_hu_pixels is read_hu
+    assert instance.ct_hu_supported is (domain == "HU")
+    assert calls <= 1
+
+
 def test_stored_bounds_padding_and_conflicting_functional_groups(tmp_path):
     d = image()
     d.SOPClassUID = EnhancedCTImageStorage
