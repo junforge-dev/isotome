@@ -322,6 +322,8 @@ class SeriesDisplayMeta:
     # Phase identifiers can be sparse or reordered when restoring a workspace.
     phase_descriptions: tuple[tuple[int, str], ...] = ()
     presentation_only: bool = False
+    presentation_calibrated: bool = False
+    pixel_aspect: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)

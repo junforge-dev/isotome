@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from isotome_core.image_facts import ImageFacts
 
 import numpy as np
 from isotome_core.model.display_mapping import SourcePalette
@@ -153,6 +157,7 @@ class FrameDisplayMeta:
 
     stack_phase: tuple[tuple[str, int | float | str], ...] | None = ()
     frame_of_reference_uid: str = ""
+    image_facts: ImageFacts | None = None
 
 
 @dataclass(frozen=True, slots=True)

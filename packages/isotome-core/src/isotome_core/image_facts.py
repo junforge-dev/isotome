@@ -1,5 +1,6 @@
 """Header-only facts for presentation images. No patient or pixel data here."""
 from dataclasses import dataclass
+from math import isfinite
 
 from pydicom import uid
 
@@ -39,6 +40,43 @@ class ImageFacts:
     burned_in: str
     view_position: str
     laterality: str
+    pixel_aspect: float
+    spacing_basis: str
+    calibration_description: str
+
+    @property
+    def calibrated(self):
+        return self.spacing_basis in ("fiducial", "geometry", "image")
+
+
+def _spacing(ds, kind, modality):
+    """PS3.3 10.7: row then column. Display aspect does not assert a length."""
+    for tag, basis in (("PixelSpacing", "uncalibrated"), ("ImagerPixelSpacing", "imager"),
+                       ("NominalScannedPixelSpacing", "scanner"), ("PixelAspectRatio", "aspect")):
+        pair = ds.get(tag)
+        if pair is None or isinstance(pair, (bytes, str)):
+            continue
+        try:
+            row, column = map(float, pair)
+            aspect = row / column
+            if not all(isfinite(v) and v > 0 for v in (row, column, aspect)):
+                continue
+        except (ZeroDivisionError, TypeError, ValueError, OverflowError):
+            continue
+        description = ""
+        if tag == "PixelSpacing":
+            if kind in ("DX", "CR"):
+                calibration = _code(ds, "PixelSpacingCalibrationType")
+                description = str(ds.get("PixelSpacingCalibrationDescription", "") or "").strip()
+                if calibration in ("FIDUCIAL", "GEOMETRY") and description:
+                    basis = calibration.lower()
+            elif (kind == "SC" and modality == "OT" and not ds.get("SequenceOfUltrasoundRegions")
+                  and (ds.get("SamplesPerPixel") == 3 or ds.get("PhotometricInterpretation") == "PALETTE COLOR")):
+                # Legacy captures with an explicit source-image scale. Never
+                # propagate an originating CT/US modality's calibration to SC.
+                basis = "image"
+        return aspect, basis, description
+    return 1.0, "", ""
 
 
 def _code(ds, key):
@@ -60,6 +98,12 @@ def _reason(ds, sop, kind, modality, intent, count):
             return "basic.intentConflict"
         if processing:
             return "basic.processing"
+        # PS3.3 C.8.11.3: an inverse LUT and MONOCHROME1 describe the
+        # same polarity. Intensity relationship sign is not a display LUT.
+        shape = _code(ds, "PresentationLUTShape")
+        expected = "INVERSE" if _code(ds, "PhotometricInterpretation") == "MONOCHROME1" else "IDENTITY"
+        if (shape and shape != expected) or ds.get("PresentationLUTSequence"):
+            return "basic.polarity"
     if not count or sop == uid.MultiFrameSingleBitSecondaryCaptureImageStorage:
         return "viewer.frameLayoutUnsupported"
     if syntax:
@@ -96,7 +140,8 @@ def image_facts(ds) -> ImageFacts | None:
     burned = _code(ds, "BurnedInAnnotation")
     side = _code(ds, "ImageLaterality") or _code(ds, "Laterality")
     return ImageFacts(sop, modality, kind, intent, count, reason, burned if burned in ("YES", "NO") else "",
-                      _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "")
+                      _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",
+                      *_spacing(ds, kind, modality))
 
 
 def check_presentation(ds):
