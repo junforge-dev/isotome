@@ -407,9 +407,10 @@ def _acquisition_datetime(dataset) -> str:
 
 
 def _build_series_record(
-    instances: list[DicomInstanceMeta]
+    instances: list[DicomInstanceMeta], *, preserve_order: bool = False
 ) -> DicomSeriesRecord:
-    ordered = tuple(sorted(instances, key=_instance_sort_key))
+    """Use a caller-verified display order when rebuilding an existing series."""
+    ordered = tuple(instances) if preserve_order else tuple(sorted(instances, key=_instance_sort_key))
     first = ordered[0]
 
     pet_support_error = next(

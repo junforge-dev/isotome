@@ -7,7 +7,22 @@ from pydicom.dataset import FileDataset, FileMetaDataset
 
 from isotome_core import pixel_codecs
 from isotome_core.dicom_loader import DicomLoader
-from isotome_core.dicom_scanner import DicomFolderScanner, _read_frames
+from isotome_core.dicom_scanner import DicomFolderScanner, _build_series_record, _read_frames
+
+
+def test_explicit_order_preserves_equal_number_clips_and_their_first_header(tmp_path):
+    first, _ = clip()
+    second, _ = clip()
+    second.StudyInstanceUID, second.SeriesInstanceUID = first.StudyInstanceUID, first.SeriesInstanceUID
+    order = []
+    for ds, name in ((first, "Z"), (second, "A")):
+        ds.SeriesDescription = name
+        ds.save_as(tmp_path / name, enforce_file_format=True)
+        order.extend(_read_frames(tmp_path / name))
+    assert _build_series_record(order).series_description == "A"
+    restored = _build_series_record(order, preserve_order=True)
+    assert restored.series_description == "Z"
+    assert restored.instances == tuple(order)
 
 
 def clip(sop=uid.UltrasoundMultiFrameImageStorage, modality="US", bits=8, *, rgb=False):
