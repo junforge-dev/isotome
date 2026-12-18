@@ -4,7 +4,9 @@ from math import isfinite
 
 from pydicom import uid
 
-from isotome_core.ordinary_frames import SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count, supported_color_layout
+from isotome_core.ordinary_frames import (
+    SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count, sc_plane_aspect, supported_color_layout,
+)
 from isotome_core.errors import IsotomeValueError
 from isotome_core.projection_position import Positioner, positioner
 
@@ -138,7 +140,7 @@ def _reason(ds, sop, kind, modality, intent, count):
     return ""
 
 
-def image_facts(ds, *, include_positioner=True) -> ImageFacts | None:
+def image_facts(ds, *, include_positioner=True, frame_index=None) -> ImageFacts | None:
     """Leave CT, MR, PET and other specialized objects on their existing paths."""
     sop = str(ds.get("SOPClassUID", ""))
     kind = _KINDS.get(sop)
@@ -150,7 +152,7 @@ def image_facts(ds, *, include_positioner=True) -> ImageFacts | None:
             return None
         kind = "CT"
     modality, intent = _code(ds, "Modality"), _code(ds, "PresentationIntentType")
-    count = ordinary_frame_count(ds)
+    count = ordinary_frame_count(ds, frame_index=frame_index)
     reason = _reason(ds, sop, kind, modality, intent, count)
     burned = _code(ds, "BurnedInAnnotation")
     side = _code(ds, "ImageLaterality") or _code(ds, "Laterality")
@@ -159,17 +161,19 @@ def image_facts(ds, *, include_positioner=True) -> ImageFacts | None:
     first = types if isinstance(types, str) else types[0] if types else ""
     masks = ds.get("MaskSubtractionSequence") if projection else None
     has_mask = bool(masks and any(_code(item, "MaskOperation") != "NONE" for item in masks))
+    spacing = ((sc_plane_aspect(ds), "aspect", "") if not reason and sop in SC_GRAY
+               and "SharedFunctionalGroupsSequence" in ds else _spacing(ds, kind, modality))
     return ImageFacts(sop, modality, kind, intent, count, reason, burned if burned in ("YES", "NO") else "",
                       _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",
-                      *_spacing(ds, kind, modality), recognizable=_code(ds, "RecognizableVisualFeatures") == "YES",
+                      *spacing, recognizable=_code(ds, "RecognizableVisualFeatures") == "YES",
                       ultrasound_regions=bool(ds.get("SequenceOfUltrasoundRegions")),
                       derived=str(first).strip().upper() == "DERIVED", has_mask_operation=has_mask,
                       subtraction_requested=projection and _code(ds, "RecommendedViewingMode") == "SUB",
                       positioner=positioner(ds, kind, count) if include_positioner and projection and not reason else None)
 
 
-def check_presentation(ds):
-    facts = image_facts(ds, include_positioner=False)
+def check_presentation(ds, *, frame_index=None):
+    facts = image_facts(ds, include_positioner=False, frame_index=frame_index)
     if facts and facts.reason:
         raise IsotomeValueError(facts.reason)
     return facts

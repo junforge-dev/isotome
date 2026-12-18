@@ -364,7 +364,7 @@ class DicomLoader:
             else:
                 from isotome_core.ordinary_frames import check_frame_index
                 from isotome_core.image_facts import check_presentation
-                check_presentation(header)
+                check_presentation(header, frame_index=frame_index)
                 check_frame_index(header, frame_index)
                 if is_color(header):
                     pixels = decode_pixels(instance_path, header=header, index=frame_index if frame_index is not None else 0)

@@ -31,6 +31,18 @@ def _finite(value):
         return None
 
 
+def _slice_stack(ds, count):
+    slices, vector = ds.get("NumberOfSlices"), ds.get("SliceVector")
+    if slices is not None and slices != count:
+        return False
+    if vector is None:
+        return slices == count
+    try:
+        return len(vector) == count and set(vector) == set(range(1, count + 1))
+    except TypeError:
+        return False
+
+
 def cine_timing(ds: Dataset, count: int) -> CineTiming:
     """Only use an unambiguous pointer to a valid sequence of inter-frame times."""
     fps = _finite(ds.get("RecommendedDisplayFrameRate"))
@@ -43,6 +55,11 @@ def cine_timing(ds: Dataset, count: int) -> CineTiming:
     if type(count) is not int or not 2 <= count <= MAX_INDEXED_FRAMES:
         return unavailable("frame_count")
     pointer = ds.get("FrameIncrementPointer")
+    # A slice vector or the positions of converted SC planes describe
+    # storage order, even if a vendor also supplied an unpointed FrameTime.
+    if ((pointer == 0x00540080 and _slice_stack(ds, count))
+            or (pointer == 0x52009230 and ds.get("PerFrameFunctionalGroupsSequence"))):
+        return unavailable("spatial_frames")
     if not isinstance(pointer, int) or pointer not in (0x00181063, 0x00181065):
         return unavailable("frame_increment_pointer")
     times = [0.]
