@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from isotome_core.cine_timing import CineTiming
     from isotome_core.image_facts import ImageFacts
 
 from isotome_core.model.dicom_models import (
@@ -109,6 +110,7 @@ class DicomInstanceMeta:
     invalid_pet_mr_rescale: bool = False
     ct_hu_pixels: bool = False
     image_facts: "ImageFacts | None" = None
+    cine_timing: "CineTiming | None" = field(default=None, repr=False, hash=False)
 
     @property
     def file_identity(self) -> tuple[str, ...]:

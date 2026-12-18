@@ -329,6 +329,8 @@ def _read_frames(file_path):
         facts = base.image_facts
         count = facts.frame_count if facts and not facts.reason else 1
         if count > 1:
+            from isotome_core.cine_timing import cine_timing
+            base = replace(base, cine_timing=cine_timing(dataset, count))
             return tuple(replace(base, frame_index=index) for index in range(count))
         return (base,)
     try:
