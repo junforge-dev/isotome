@@ -78,7 +78,11 @@ def supported_color_layout(ds):
     samples = ds.get("SamplesPerPixel")
     if pi == "PALETTE COLOR":
         return samples == 1 and ds.get("SOPClassUID") != SC_RGB
-    return (samples == 3 and pi in ("RGB", "YBR_FULL", "YBR_FULL_422", "YBR_RCT", "YBR_ICT")
+    # Direct components are unsigned. A signed interpretation turns bright
+    # components into negative values that would be clipped to black. A palette
+    # index may instead be signed and is resolved by its LUT descriptor above.
+    return (samples == 3 and ds.get("PixelRepresentation") == 0
+            and pi in ("RGB", "YBR_FULL", "YBR_FULL_422", "YBR_RCT", "YBR_ICT")
             and ds.get("PlanarConfiguration") in (0, 1))
 
 

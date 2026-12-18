@@ -107,6 +107,46 @@ def test_still_rejects_inconsistent_color_before_treating_data_as_gray(tmp_path,
         DicomLoader().load_dataset(ds, None, False, modality_pixels=np.zeros((64, 128)))
 
 
+@pytest.mark.parametrize("sop,modality,multi", [
+    (uid.VLPhotographicImageStorage, "XC", False),
+    (uid.VLEndoscopicImageStorage, "ES", False),
+    (uid.SecondaryCaptureImageStorage, "OT", False),
+    (uid.UltrasoundImageStorage, "US", False),
+    (uid.UltrasoundMultiFrameImageStorage, "US", True),
+    (uid.MultiFrameTrueColorSecondaryCaptureImageStorage, "OT", True),
+])
+@pytest.mark.parametrize("pi", ["RGB", "YBR_FULL"])
+def test_signed_color_components_must_not_clip_to_black(tmp_path, sop, modality, multi, pi):
+    from isotome_core.color_image import color_pixels
+
+    ds, values = clip(sop, modality, rgb=True)
+    values[0, 0, 0] = (255, 130, 0)
+    if not multi:
+        del ds.NumberOfFrames, ds.FrameIncrementPointer, ds.FrameTime
+    ds.PixelData = (values if multi else values[0]).tobytes()
+    ds.PhotometricInterpretation, ds.PixelRepresentation = pi, 1
+    path = tmp_path / "signed"
+    ds.save_as(path, enforce_file_format=True)
+    frames = _read_frames(path)
+    assert len(frames) == 1 and frames[0].frame_index is None
+    assert frames[0].image_facts.reason in ("viewer.frameLayoutUnsupported", "viewer.colorEncodingUnsupported")
+    with pytest.raises(ValueError):
+        DicomLoader().read_frame(path, 0 if multi else None)
+    with pytest.raises(ValueError):
+        color_pixels(values[0].view(np.int8), ds)
+
+
+def test_signed_palette_indices_still_address_unsigned_colors():
+    ds = still(uid.SecondaryCaptureImageStorage, "OT")
+    ds.PhotometricInterpretation, ds.PixelRepresentation = "PALETTE COLOR", 1
+    ds.PixelData = bytes([255, 0]) * (ds.Rows * ds.Columns // 2)
+    for channel, values in [("Red", [255, 0]), ("Green", [130, 255]), ("Blue", [0, 255])]:
+        setattr(ds, channel + "PaletteColorLookupTableDescriptor", [2, -1, 8])
+        setattr(ds, channel + "PaletteColorLookupTableData", bytes(values))
+    result = DicomLoader().load_dataset(ds, None, False)
+    np.testing.assert_array_equal(result.image[0, :2], [[255, 130, 0], [0, 255, 255]])
+
+
 def acquisition(sop=uid.XRayAngiographicImageStorage, modality="XA"):
     ds, _ = clip(sop, modality)
     ds.ImageType = ["ORIGINAL", "PRIMARY", "SINGLE PLANE"]

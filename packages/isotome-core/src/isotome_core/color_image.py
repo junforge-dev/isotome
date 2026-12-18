@@ -2,19 +2,20 @@
 import numpy as np
 from pydicom.pixels import apply_color_lut
 
+from isotome_core.ordinary_frames import supported_color_layout
+
 
 def is_color(dataset):
     return (int(getattr(dataset, "SamplesPerPixel", 1)) > 1
-            or str(getattr(dataset, "PhotometricInterpretation", "")).upper() == "PALETTE COLOR")
+            or str(getattr(dataset, "PhotometricInterpretation", "")).strip().upper() == "PALETTE COLOR")
 
 
 def color_pixels(pixels, dataset):
     """pydicom decodes YBR to RGB; apply a palette exactly once, before rescale."""
-    photometric = str(getattr(dataset, "PhotometricInterpretation", "")).upper()
-    if photometric not in {"RGB", "YBR_FULL", "YBR_FULL_422", "YBR_RCT", "YBR_ICT", "PALETTE COLOR"}:
+    if not supported_color_layout(dataset):
         from isotome_core.messages import message
         raise ValueError(message("viewer.colorEncodingUnsupported"))
-    palette = photometric == "PALETTE COLOR"
+    palette = str(dataset.PhotometricInterpretation).strip().upper() == "PALETTE COLOR"
     rgb = apply_color_lut(pixels, dataset) if palette else np.asarray(pixels)
     if rgb.ndim != 3 or rgb.shape[-1] not in (3, 4):
         raise ValueError("Invalid color frame layout")
