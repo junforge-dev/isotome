@@ -481,6 +481,10 @@ class DicomLoader:
             pixel_value_meta=pixel_value_meta,
             value_scale=value_scale,
         )
+        source_window = None
+        if facts:
+            source_window = effective_window if effective_target_window is None else self.resolve_window(
+                dataset, None, window_pixels, pixel_value_meta, value_scale)
         instance_meta = self.extract_instance_meta(dataset)
         image = self.apply_window(
             modality_pixels=window_pixels,
@@ -493,6 +497,7 @@ class DicomLoader:
 
         return DicomLoadResult(
             window=effective_window,
+            source_window=source_window,
             inverted=inverted,
             image=composite_palette(image, overlay),
             window_pixels=window_pixels if separate_window else None,

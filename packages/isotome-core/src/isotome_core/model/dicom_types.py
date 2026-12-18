@@ -158,6 +158,7 @@ class FrameDisplayMeta:
     stack_phase: tuple[tuple[str, int | float | str], ...] | None = ()
     frame_of_reference_uid: str = ""
     image_facts: ImageFacts | None = None
+    source_window: WindowLevel | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,3 +181,5 @@ class DicomLoadResult:
     source_palette: SourcePalette | None = field(default=None, compare=False, repr=False)
     # PET units can vary per request. Retain the unconverted plane without a copy.
     source_pixels: np.ndarray | None = field(default=None, compare=False, repr=False)
+    # A presentation file may have been opened at a manually supplied window.
+    source_window: WindowLevel | None = None

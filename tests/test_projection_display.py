@@ -9,6 +9,18 @@ from isotome_core.dicom_loader import DicomLoader
 from tests.test_image_facts import still
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_manual_window_keeps_a_separate_source_reset_value(explicit):
+    from isotome_core.model import WindowLevel
+    ds = projection()
+    if not explicit:
+        del ds.WindowCenter, ds.WindowWidth
+    manual = WindowLevel(64, 128)
+    result = DicomLoader().load_dataset(ds, manual, False)
+    assert result.window == manual
+    assert result.source_window == (WindowLevel(2048, 4096) if explicit else WindowLevel(2047.5, 4095))
+
+
 def test_projection_does_not_use_quantitative_range_controls():
     from isotome_core.model.display_mapping import capabilities
     meta = DicomLoader().load_dataset(projection(), None, False).pixel_value_meta
