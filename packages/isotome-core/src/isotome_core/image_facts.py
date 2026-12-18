@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from math import isfinite
 
 from pydicom import uid
+from pydicom.datadict import tag_for_keyword
 from pydicom.multival import MultiValue
 
 from isotome_core.ordinary_frames import (
@@ -59,11 +60,18 @@ class ImageFacts:
         return self.spacing_basis in ("fiducial", "geometry", "image")
 
 
+def _optional(ds, keyword):
+    # Sparse ES/XC headers omit most projection and US attributes. Test the
+    # tag key first to avoid an AttributeError per absent field and photo.
+    tag = tag_for_keyword(keyword)
+    return ds[tag].value if tag in ds.keys() else None
+
+
 def _spacing(ds, kind, modality):
     """PS3.3 10.7: row then column. Display aspect does not assert a length."""
     for tag, basis in (("PixelSpacing", "uncalibrated"), ("ImagerPixelSpacing", "imager"),
                        ("NominalScannedPixelSpacing", "scanner"), ("PixelAspectRatio", "aspect")):
-        pair = ds.get(tag)
+        pair = _optional(ds, tag)
         if pair is None or isinstance(pair, (bytes, str)):
             continue
         try:
@@ -77,13 +85,13 @@ def _spacing(ds, kind, modality):
         if tag == "PixelSpacing":
             if kind in ("DX", "CR"):
                 calibration = _code(ds, "PixelSpacingCalibrationType")
-                text = ds.get("PixelSpacingCalibrationDescription")
+                text = _optional(ds, "PixelSpacingCalibrationDescription")
                 description = text.strip() if isinstance(text, str) else ""
                 if description.upper() == "ANONYMIZED":  # earlier metadata-only exports
                     description = ""
                 if calibration in ("FIDUCIAL", "GEOMETRY") and description:
                     basis = calibration.lower()
-            elif (kind == "SC" and modality == "OT" and not ds.get("SequenceOfUltrasoundRegions")
+            elif (kind == "SC" and modality == "OT" and not _optional(ds, "SequenceOfUltrasoundRegions")
                   and (ds.get("SamplesPerPixel") == 3 or ds.get("PhotometricInterpretation") == "PALETTE COLOR")):
                 # Legacy captures with an explicit source-image scale. Never
                 # propagate an originating CT/US modality's calibration to SC.
@@ -93,7 +101,7 @@ def _spacing(ds, kind, modality):
 
 
 def _code(ds, key):
-    return str(ds.get(key, "") or "").strip().upper()
+    return str(_optional(ds, key) or "").strip().upper()
 
 
 def pixel_identity_flag(ds, keyword: str) -> str:
@@ -136,7 +144,7 @@ def _reason(ds, sop, kind, modality, intent, count):
         # same polarity. Intensity relationship sign is not a display LUT.
         shape = _code(ds, "PresentationLUTShape")
         expected = "INVERSE" if _code(ds, "PhotometricInterpretation") == "MONOCHROME1" else "IDENTITY"
-        if (shape and shape != expected) or ds.get("PresentationLUTSequence"):
+        if (shape and shape != expected) or _optional(ds, "PresentationLUTSequence"):
             return "basic.polarity"
     if not count or sop == uid.MultiFrameSingleBitSecondaryCaptureImageStorage:
         return "viewer.frameLayoutUnsupported"
@@ -179,16 +187,16 @@ def image_facts(ds, *, include_positioner=True, frame_index=None) -> ImageFacts 
     burned = pixel_identity_flag(ds, "BurnedInAnnotation")
     side = _code(ds, "ImageLaterality") or _code(ds, "Laterality")
     projection = kind in ("XA", "RF")
-    types = ds.get("ImageType")
+    types = _optional(ds, "ImageType")
     first = types if isinstance(types, str) else types[0] if types else ""
-    masks = ds.get("MaskSubtractionSequence") if projection else None
+    masks = _optional(ds, "MaskSubtractionSequence") if projection else None
     has_mask = bool(masks and any(_code(item, "MaskOperation") != "NONE" for item in masks))
     spacing = ((sc_plane_aspect(ds), "aspect", "") if not reason and sop in SC_GRAY
                and "SharedFunctionalGroupsSequence" in ds else _spacing(ds, kind, modality))
     return ImageFacts(sop, modality, kind, intent, count, reason, burned,
                       _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",
                       *spacing, recognizable=pixel_identity_flag(ds, "RecognizableVisualFeatures") == "YES",
-                      ultrasound_regions=bool(ds.get("SequenceOfUltrasoundRegions")),
+                      ultrasound_regions=bool(_optional(ds, "SequenceOfUltrasoundRegions")),
                       derived=str(first).strip().upper() == "DERIVED", has_mask_operation=has_mask,
                       subtraction_requested=projection and _code(ds, "RecommendedViewingMode") == "SUB",
                       positioner=positioner(ds, kind, count) if include_positioner and projection and not reason else None)

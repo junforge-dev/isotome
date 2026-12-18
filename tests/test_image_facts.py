@@ -18,6 +18,28 @@ def still(sop, modality):
     return ds
 
 
+def test_photo_scan_skips_absent_optional_tags_without_losing_risk_or_aspect(monkeypatch):
+    ds = still(uid.VLEndoscopicImageStorage, "ES")
+    ds.SamplesPerPixel, ds.PhotometricInterpretation, ds.PlanarConfiguration = 3, "RGB", 0
+    ds.PixelData *= 3
+    ds.BurnedInAnnotation, ds.PixelAspectRatio = " YES", [2, 1]
+    absent = {"PresentationIntentType", "ImageLaterality", "Laterality", "ImageType", "ViewPosition",
+              "PixelSpacing", "ImagerPixelSpacing", "NominalScannedPixelSpacing", "SequenceOfUltrasoundRegions"}
+    misses = []
+    original = Dataset.__getattr__
+
+    def probe(obj, key):
+        if obj is ds and key in absent:
+            misses.append(key)
+        return original(obj, key)
+
+    monkeypatch.setattr(Dataset, "__getattr__", probe)
+    facts = image_facts(ds)
+    assert facts.burned_in == "YES" and facts.pixel_aspect == 2
+    assert not facts.reason and not facts.calibrated and not facts.recognizable
+    assert not misses
+
+
 @pytest.mark.parametrize("keyword", ["BurnedInAnnotation", "RecognizableVisualFeatures"])
 @pytest.mark.parametrize("value", [" YES", ["NO", " YES"]])
 def test_pixel_risk_blocks_reidentifiable_export_after_dicom_round_trip(tmp_path, keyword, value):
