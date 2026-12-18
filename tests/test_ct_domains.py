@@ -27,6 +27,36 @@ def image():
     return d
 
 
+def test_sparse_scan_does_not_query_missing_time_and_demographic_attributes(tmp_path, monkeypatch):
+    """Most slices carry none of the optional timing keys. Avoid a miss for every key."""
+    from isotome_core.dicom_scanner import _read_instance
+
+    ds = image()
+    ds.SeriesInstanceUID = generate_uid()
+    ds.TemporalPositionIdentifier = 2
+    ds.TriggerTime = "75.25"
+    ds.AcquisitionTime = "091756.025"
+    ds.StudyDate = "20261218"
+    ds.PatientAge = "030Y"
+    ds._voxplane_tube_current_ma = 73.5
+    missing = []
+    original = Dataset.__getattr__
+
+    def probe(self, key):
+        if self is ds and key in ("TemporalPositionIndex", "PhaseDescription", "PatientSex",
+                                   "NominalPercentageOfCardiacPhase", "SeriesDate", "AcquisitionDate"):
+            missing.append(key)
+        return original(self, key)
+
+    monkeypatch.setattr(Dataset, "__getattr__", probe)
+    result = _read_instance(tmp_path / "slice.dcm", ds)
+    assert result.phase_values == (("TemporalPositionIdentifier", 2),
+                                   ("TriggerTime", 75.25), ("AcquisitionTime", "091756.025"))
+    assert result.acquisition_datetime == "2026.12.18 09:17:56"
+    assert (result.patient_age, result.patient_sex, result.tube_current_ma) == ("030Y", "", 73.5)
+    assert not missing
+
+
 @pytest.mark.parametrize("kind,unit,domain,read_hu", [
     (None, None, "legacy", False),
     ("AXIAL", None, "HU", True),

@@ -106,12 +106,34 @@ def _optional_str(value: object) -> str | None:
     return text or None
 
 
+def _header_reader(dataset):
+    """Use the header's tag keys to skip missing optional fields without AttributeError.
+
+    Keep pydicom conversion lazy. Flattened frame attributes and non-dictionary
+    keywords still use normal attribute lookup.
+    """
+    from pydicom.datadict import tag_for_keyword
+
+    keys = dataset.keys()
+
+    def read(keyword):
+        tag = tag_for_keyword(keyword)
+        if tag is None:
+            return getattr(dataset, keyword, None)
+        return dataset[tag].value if tag in keys else None
+
+    return read
+
+
 def _read_phase_values(
     dataset: pydicom.dataset.Dataset,
 ) -> tuple[tuple[str, int | float | str], ...]:
+    read = _header_reader(dataset)
     values: list[tuple[str, int | float | str]] = []
     for keyword in _PHASE_VALUE_KEYWORDS:
-        raw_value = getattr(dataset, keyword, None)
+        raw_value = read(keyword)
+        if raw_value is None:
+            continue
         if keyword in _INTEGER_PHASE_KEYWORDS:
             value = _as_int(raw_value)
         elif keyword in _TEXT_PHASE_KEYWORDS:
@@ -185,23 +207,24 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         except Exception:
             return None
 
-    study_uid = _as_str(getattr(dataset, "StudyInstanceUID", ""))
-    series_uid = _as_str(getattr(dataset, "SeriesInstanceUID", ""))
-    sop_instance_uid = _as_str(getattr(dataset, "SOPInstanceUID", ""))
+    read = _header_reader(dataset)
+    study_uid = _as_str(read("StudyInstanceUID"))
+    series_uid = _as_str(read("SeriesInstanceUID"))
+    sop_instance_uid = _as_str(read("SOPInstanceUID"))
 
     if not series_uid or not sop_instance_uid:
         return None
 
     image_position = _as_float_tuple(
-        getattr(dataset, "ImagePositionPatient", None),
+        read("ImagePositionPatient"),
         expected_length=3,
     )
     image_orientation = _as_float_tuple(
-        getattr(dataset, "ImageOrientationPatient", None),
+        read("ImageOrientationPatient"),
         expected_length=6,
     )
     spacing_values = _as_float_tuple(
-        getattr(dataset, "PixelSpacing", None),
+        read("PixelSpacing"),
         expected_length=2,
     )
 
@@ -214,18 +237,14 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
                 column=column_spacing,
             )
 
-    modality = _as_str(getattr(dataset, "Modality", ""))
-    sop_class_uid = _as_str(getattr(dataset, "SOPClassUID", ""))
+    modality = _as_str(read("Modality"))
+    sop_class_uid = _as_str(read("SOPClassUID"))
     number_of_frames = max(
         1,
-        _as_int(getattr(dataset, "NumberOfFrames", None)) or 1,
+        _as_int(read("NumberOfFrames")) or 1,
     )
-    photometric_interpretation = _as_str(
-        getattr(dataset, "PhotometricInterpretation", "")
-    )
-    pet_series_type = _string_values(
-        getattr(dataset, "SeriesType", None)
-    )
+    photometric_interpretation = _as_str(read("PhotometricInterpretation"))
+    pet_series_type = _string_values(read("SeriesType"))
     pet_support_error = pet_2d_support_error(
         modality=modality,
         sop_class_uid=sop_class_uid,
@@ -239,17 +258,17 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
     domain, hu_pixels = ct_frame_domains(dataset) if not facts and modality.upper() == "CT" else ("", False)
     return DicomInstanceMeta(
         path=file_path, source_revision=revision,
-        patient_name=_as_str(getattr(dataset, "PatientName", "")),
-        patient_id=_as_str(getattr(dataset, "PatientID", "")),
-        study_description=_as_str(getattr(dataset, "StudyDescription", "")),
+        patient_name=_as_str(read("PatientName")),
+        patient_id=_as_str(read("PatientID")),
+        study_description=_as_str(read("StudyDescription")),
         study_instance_uid=study_uid,
-        series_description=_as_str(getattr(dataset, "SeriesDescription", "")),
+        series_description=_as_str(read("SeriesDescription")),
         series_instance_uid=series_uid,
-        series_number=_as_int(getattr(dataset, "SeriesNumber", None)),
-        instance_number=_as_int(getattr(dataset, "InstanceNumber", None)),
+        series_number=_as_int(read("SeriesNumber")),
+        instance_number=_as_int(read("InstanceNumber")),
         modality=modality,
-        rows=_as_int(getattr(dataset, "Rows", None)),
-        columns=_as_int(getattr(dataset, "Columns", None)),
+        rows=_as_int(read("Rows")),
+        columns=_as_int(read("Columns")),
         transfer_syntax=_transfer_syntax_name(dataset),
         sop_instance_uid=sop_instance_uid,
         media_storage_sop_instance_uid=_as_str(
@@ -264,10 +283,10 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
             image_position,
         ),
         pixel_spacing=pixel_spacing,
-        slice_thickness=_as_float(getattr(dataset, "SliceThickness", None)),
-        study_date=_as_str(getattr(dataset, "StudyDate", "")),
-        study_time=_as_str(getattr(dataset, "StudyTime", "")),
-        patient_id_issuer=_as_str(getattr(dataset, "IssuerOfPatientID", "")),
+        slice_thickness=_as_float(read("SliceThickness")),
+        study_date=_as_str(read("StudyDate")),
+        study_time=_as_str(read("StudyTime")),
+        patient_id_issuer=_as_str(read("IssuerOfPatientID")),
         sop_class_uid=sop_class_uid,
         invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
         ct_hu_supported=domain == "HU",
@@ -276,37 +295,29 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         ct_scalar_domain=domain if domain != "HU" else "",
         ct_reconstruction=_ct_reconstruction(dataset) if modality.upper() == "CT" else (),
         number_of_frames=number_of_frames,
-        samples_per_pixel=_as_int(getattr(dataset, "SamplesPerPixel", None)) or 1,
+        samples_per_pixel=_as_int(read("SamplesPerPixel")) or 1,
         mr_parameters=read_mr_parameters(dataset),
         frame_index=getattr(dataset, "_voxplane_frame_index", None),
         photometric_interpretation=photometric_interpretation,
         pet_series_type=pet_series_type,
-        pet_units=_as_str(getattr(dataset, "Units", "")),
-        pet_suv_type=_as_str(getattr(dataset, "SUVType", "")),
-        pet_corrected_image=_string_values(
-            getattr(dataset, "CorrectedImage", None)
-        ),
+        pet_units=_as_str(read("Units")),
+        pet_suv_type=_as_str(read("SUVType")),
+        pet_corrected_image=_string_values(read("CorrectedImage")),
         pet_scan_start_candidate=(pet_scan_start_candidate(dataset)
                                   if modality.upper() == "PT" and dataset.get("DecayCorrection") == "START" else ""),
-        pet_decay_correction=_as_str(
-            getattr(dataset, "DecayCorrection", "")
-        ),
+        pet_decay_correction=_as_str(read("DecayCorrection")),
         pet_2d_supported=modality.upper() == "PT" and not pet_support_error,
         pet_2d_support_error=pet_support_error,
-        frame_of_reference_uid=_as_str(
-            getattr(dataset, "FrameOfReferenceUID", "")
-        ),
+        frame_of_reference_uid=_as_str(read("FrameOfReferenceUID")),
         phase_values=_read_phase_values(dataset),
-        number_of_temporal_positions=_as_int(
-            getattr(dataset, "NumberOfTemporalPositions", None)
-        ),
-        number_of_phases=_as_int(getattr(dataset, "NumberOfPhases", None)),
-        patient_sex=_as_str(getattr(dataset, "PatientSex", "")),
-        patient_age=_as_str(getattr(dataset, "PatientAge", "")),
+        number_of_temporal_positions=_as_int(read("NumberOfTemporalPositions")),
+        number_of_phases=_as_int(read("NumberOfPhases")),
+        patient_sex=_as_str(read("PatientSex")),
+        patient_age=_as_str(read("PatientAge")),
         acquisition_datetime=_acquisition_datetime(dataset),
-        kvp=_as_float(getattr(dataset, "KVP", None)),
+        kvp=_as_float(read("KVP")),
         tube_current_ma=_as_float(
-            getattr(dataset, "_voxplane_tube_current_ma", getattr(dataset, "XRayTubeCurrent", None))
+            getattr(dataset, "_voxplane_tube_current_ma", read("XRayTubeCurrent"))
         ),
     )
 
@@ -357,20 +368,21 @@ def _read_frames(file_path):
 
 def _acquisition_datetime(dataset) -> str:
     """Return a compact, human-readable acquisition timestamp."""
-    combined = _as_str(getattr(dataset, "AcquisitionDateTime", ""))
+    read = _header_reader(dataset)
+    combined = _as_str(read("AcquisitionDateTime"))
     if combined:
         date_value = combined[:8]
         time_value = combined[8:]
     else:
         date_value = (
-            _as_str(getattr(dataset, "AcquisitionDate", ""))
-            or _as_str(getattr(dataset, "SeriesDate", ""))
-            or _as_str(getattr(dataset, "StudyDate", ""))
+            _as_str(read("AcquisitionDate"))
+            or _as_str(read("SeriesDate"))
+            or _as_str(read("StudyDate"))
         )
         time_value = (
-            _as_str(getattr(dataset, "AcquisitionTime", ""))
-            or _as_str(getattr(dataset, "SeriesTime", ""))
-            or _as_str(getattr(dataset, "StudyTime", ""))
+            _as_str(read("AcquisitionTime"))
+            or _as_str(read("SeriesTime"))
+            or _as_str(read("StudyTime"))
         )
 
     date_text = date_value
