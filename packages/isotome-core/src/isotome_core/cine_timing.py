@@ -4,7 +4,7 @@ from math import isfinite
 
 from pydicom.dataset import Dataset
 
-from isotome_core.ordinary_frames import MAX_INDEXED_FRAMES
+from isotome_core.ordinary_frames import MAX_INDEXED_FRAMES, sc_slice_locations
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +58,7 @@ def cine_timing(ds: Dataset, count: int) -> CineTiming:
     # A slice vector or the positions of converted SC planes describe
     # storage order, even if a vendor also supplied an unpointed FrameTime.
     if ((pointer == 0x00540080 and _slice_stack(ds, count))
+            or (pointer == 0x00182005 and sc_slice_locations(ds, count))
             or (pointer == 0x52009230 and ds.get("PerFrameFunctionalGroupsSequence"))):
         return unavailable("spatial_frames")
     if not isinstance(pointer, int) or pointer not in (0x00181063, 0x00181065):

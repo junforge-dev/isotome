@@ -7,7 +7,7 @@ from pydicom.datadict import tag_for_keyword
 from pydicom.multival import MultiValue
 
 from isotome_core.ordinary_frames import (
-    SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count, sc_plane_aspect, supported_color_layout,
+    SC_PLANES, US_MULTI, ordinary_frame_count, sc_plane_aspect, supported_color_layout,
 )
 from isotome_core.errors import IsotomeValueError
 from isotome_core.projection_position import Positioner, positioner
@@ -22,8 +22,7 @@ _KINDS = {
     uid.VideoEndoscopicImageStorage: "ES",
     uid.VideoPhotographicImageStorage: "XC",
     uid.SecondaryCaptureImageStorage: "SC",
-    SC_RGB: "SC",
-    **dict.fromkeys(SC_GRAY, "SC"),
+    **dict.fromkeys(SC_PLANES, "SC"),
     uid.MultiFrameSingleBitSecondaryCaptureImageStorage: "SC",
     uid.UltrasoundImageStorage: "US",
     US_MULTI: "US",
@@ -191,7 +190,7 @@ def image_facts(ds, *, include_positioner=True, frame_index=None) -> ImageFacts 
     first = types if isinstance(types, str) else types[0] if types else ""
     masks = _optional(ds, "MaskSubtractionSequence") if projection else None
     has_mask = bool(masks and any(_code(item, "MaskOperation") != "NONE" for item in masks))
-    spacing = ((sc_plane_aspect(ds), "aspect", "") if not reason and sop in SC_GRAY
+    spacing = ((sc_plane_aspect(ds), "aspect", "") if not reason and sop in SC_PLANES
                and "SharedFunctionalGroupsSequence" in ds else _spacing(ds, kind, modality))
     return ImageFacts(sop, modality, kind, intent, count, reason, burned,
                       _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",

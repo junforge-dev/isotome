@@ -15,7 +15,8 @@ XA_RF = frozenset((uid.XRayAngiographicImageStorage, uid.XRayRadiofluoroscopicIm
 SC_GRAY = {uid.MultiFrameGrayscaleByteSecondaryCaptureImageStorage: 8,
            uid.MultiFrameGrayscaleWordSecondaryCaptureImageStorage: 16}
 SC_RGB = uid.MultiFrameTrueColorSecondaryCaptureImageStorage
-REQUIRES_COUNT = frozenset((US_MULTI, SC_RGB, *SC_GRAY))
+SC_PLANES = frozenset((SC_RGB, *SC_GRAY))
+REQUIRES_COUNT = SC_PLANES | {US_MULTI}
 
 _SC_SHARED = frozenset(map(tag_for_keyword, (
     "PixelMeasuresSequence", "PlaneOrientationSequence", "PixelValueTransformationSequence",
@@ -33,14 +34,57 @@ def sc_plane_aspect(ds):
     return row / column
 
 
+def sc_slice_locations(ds, count, index=None):
+    """PS3.3 C.8.6.4. These are relative positions, not a clock or a sort key."""
+    if ds.get("SOPClassUID") not in SC_PLANES or ds.get("FrameIncrementPointer") != 0x00182005:
+        return False
+    values = ds.get("SliceLocationVector")
+    if count == 1:
+        values = (values,)
+    try:
+        if isinstance(values, (str, bytes)) or len(values) != count:
+            return False
+        if index is not None:
+            return 0 <= index < count and isfinite(float(values[index]))
+        return all(isfinite(float(v)) for v in values)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _rgb_sc_geometry(ds, shared, frames):
+    # Only raw, interleaved RGB planes. Patient geometry is checked for a
+    # complete layout, never used to authorize measurements or reconstruction.
+    if (ds.PhotometricInterpretation != "RGB" or ds.PlanarConfiguration != 0
+            or ds.BitsAllocated != 8 or ds.BitsStored != 8
+            or "PixelValueTransformationSequence" in shared
+            or any(name in ds for name in ("RescaleSlope", "RescaleIntercept", "RescaleType",
+                                           "WindowCenter", "WindowWidth", "VOILUTSequence", "ICCProfile"))):
+        return False
+    orientation, = shared.PlaneOrientationSequence
+    axes = orientation.ImageOrientationPatient
+    if len(axes) != 6 or not all(isfinite(float(v)) for v in axes):
+        return False
+    for group in frames:
+        plane, = group.PlanePositionSequence
+        point = plane.ImagePositionPatient
+        if len(point) != 3 or not all(isfinite(float(v)) for v in point):
+            return False
+    return True
+
+
 def _simple_sc_planes(ds, count, index):
     """Accept only spatial SC groups with one common 2D display transform.
 
     At scan/export preflight check the complete object. An indexed read only
     needs the addressed group, avoiding a quadratic walk during playback.
     """
-    if (ds.get("FrameIncrementPointer") != 0x52009230 or ds.PhotometricInterpretation != "MONOCHROME2"
-            or ds.PixelRepresentation != 0 or ds.get("PresentationLUTShape", "IDENTITY") != "IDENTITY"
+    color = ds.SOPClassUID == SC_RGB
+    if color:
+        if not sc_slice_locations(ds, count, index):
+            return False
+    elif ds.get("FrameIncrementPointer") != 0x52009230 or ds.PhotometricInterpretation != "MONOCHROME2":
+        return False
+    if (ds.PixelRepresentation != 0 or ds.get("PresentationLUTShape", "IDENTITY") != "IDENTITY"
             or ds.get("ModalityLUTSequence") or ds.get("PresentationLUTSequence")):
         return False
     shared, = ds.SharedFunctionalGroupsSequence
@@ -66,8 +110,10 @@ def _simple_sc_planes(ds, count, index):
         if not 0 <= index < count:
             return False
         frames = (frames[index],)
-    return all(group.keys() <= _SC_PLANE
-               and len(group.PlanePositionSequence) == 1 and len(group.FrameContentSequence) == 1
+    if color and not _rgb_sc_geometry(ds, shared, frames):
+        return False
+    return all(group.keys() <= _SC_PLANE and len(group.PlanePositionSequence) == 1
+               and ((color and "FrameContentSequence" not in group) or len(group.FrameContentSequence) == 1)
                and not any(group.get("UnassignedPerFrameConvertedAttributesSequence", ()))
                for group in frames)
 
@@ -104,7 +150,7 @@ def ordinary_frame_count(ds, *, frame_index=None):
         if "PerFrameFunctionalGroupsSequence" in ds or "SharedFunctionalGroupsSequence" in ds:
             if frame_index is None:
                 frame_index = getattr(ds, "_voxplane_frame_index", None)
-            if sop not in SC_GRAY or not _simple_sc_planes(ds, count, frame_index):
+            if sop not in SC_PLANES or not _simple_sc_planes(ds, count, frame_index):
                 return 0
         pi = str(ds.PhotometricInterpretation).strip().upper()
         bits, stored = int(ds.BitsAllocated), int(ds.BitsStored)

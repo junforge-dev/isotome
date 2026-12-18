@@ -1,4 +1,4 @@
-"""Position-indexed grayscale SC planes are presentation images, never time points."""
+"""Position-indexed SC planes are presentation images, never time points."""
 import numpy as np
 import pytest
 from pydicom import uid
@@ -15,6 +15,87 @@ def item(**attrs):
     for key, value in attrs.items():
         setattr(ds, key, value)
     return ds
+
+
+def color_capture():
+    ds, pixels = clip(uid.MultiFrameTrueColorSecondaryCaptureImageStorage, "XC", rgb=True)
+    # Position vectors can run opposite to z. Neither is a sort or time key.
+    ds.FrameIncrementPointer = 0x00182005
+    ds.SliceLocationVector = [-1, 0, 1]
+    ds.SharedFunctionalGroupsSequence = [item(
+        PlaneOrientationSequence=[item(ImageOrientationPatient=[1, 0, 0, 0, 1, 0])],
+        PixelMeasuresSequence=[item(PixelSpacing=[.4, .2], SliceThickness=1)])]
+    ds.PerFrameFunctionalGroupsSequence = [item(
+        PlanePositionSequence=[item(ImagePositionPatient=[0, 0, 2 - i])]) for i in range(3)]
+    return ds, pixels
+
+
+def test_true_color_sc_retains_file_order_and_shared_aspect_without_a_clock(tmp_path):
+    ds, expected = color_capture()
+    path = tmp_path / "colors"
+    ds.save_as(path, enforce_file_format=True)
+    frames = _read_frames(path)
+    assert [f.frame_index for f in frames] == [0, 1, 2]
+    facts = frames[0].image_facts
+    assert (facts.kind, facts.modality, facts.pixel_aspect, facts.calibrated) == ("SC", "XC", 2, False)
+    assert frames[0].cine_timing.reason == "spatial_frames"
+    assert not frames[0].cine_timing.times_ms
+    loader = DicomLoader(maximum_cache_frames=2)
+    for index in (2, 0, 1, 2):
+        header, data = loader.read_frame(path, index, expected_instance=frames[index])
+        assert header._voxplane_frame_index == index and "PixelData" not in header
+        np.testing.assert_array_equal(data, expected[index])
+        rendered = loader.load_dataset(header, None, False, modality_pixels=data)
+        np.testing.assert_array_equal(rendered.image, expected[index])
+        assert rendered.modality_pixel is None and loader.cache_bytes <= 2 * data.nbytes
+
+
+@pytest.mark.parametrize("problem", [
+    "pointer", "locations", "missing", "nonfinite", "positions", "position", "orientation", "spacing",
+    "signed", "planes", "bit-depth", "gray", "frame-lut", "shared-scale", "voi", "window",
+])
+def test_ambiguous_true_color_sc_groups_stay_tag_only(tmp_path, problem):
+    ds, _ = color_capture()
+    shared = ds.SharedFunctionalGroupsSequence[0]
+    last = ds.PerFrameFunctionalGroupsSequence[-1]
+    if problem == "pointer":
+        ds.FrameIncrementPointer = 0x00181063
+    elif problem == "locations":
+        ds.SliceLocationVector = [0, 1]
+    elif problem == "missing":
+        del ds.SliceLocationVector
+    elif problem == "nonfinite":
+        ds.SliceLocationVector = [0, 1, float("nan")]
+    elif problem == "positions":
+        del ds.PerFrameFunctionalGroupsSequence[-1]
+    elif problem == "position":
+        del last.PlanePositionSequence[0].ImagePositionPatient
+    elif problem == "orientation":
+        del shared.PlaneOrientationSequence
+    elif problem == "spacing":
+        ds.PixelSpacing = [1, 1]
+    elif problem == "signed":
+        ds.PixelRepresentation = 1
+    elif problem == "planes":
+        ds.PlanarConfiguration = 1
+    elif problem == "bit-depth":
+        ds.BitsStored, ds.HighBit = 6, 5
+    elif problem == "gray":
+        ds.PhotometricInterpretation = "MONOCHROME2"
+    elif problem == "frame-lut":
+        last.FrameVOILUTSequence = [item(WindowCenter=20, WindowWidth=100)]
+    elif problem == "shared-scale":
+        shared.PixelValueTransformationSequence = [item(RescaleSlope=1, RescaleIntercept=0, RescaleType="US")]
+    elif problem == "voi":
+        ds.VOILUTSequence = [item()]
+    elif problem == "window":
+        ds.WindowCenter, ds.WindowWidth = 50, 150
+    path = tmp_path / "conflict"
+    ds.save_as(path, enforce_file_format=True)
+    frame, = _read_frames(path)
+    assert frame.image_facts.reason and frame.frame_index is None
+    with pytest.raises(ValueError):
+        DicomLoader().read_frame(path, 2)
 
 
 def capture(bits=8):
