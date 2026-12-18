@@ -320,6 +320,8 @@ class DicomLoader:
                                                         index=frame_index), dataset)
             else:
                 from isotome_core.ordinary_frames import check_frame_index
+                from isotome_core.image_facts import check_presentation
+                check_presentation(header)
                 check_frame_index(header, frame_index)
                 if is_color(header):
                     pixels = decode_pixels(instance_path, header=header, index=frame_index if frame_index is not None else 0)
@@ -343,7 +345,8 @@ class DicomLoader:
                     dataset = header.copy()
                     dataset._voxplane_frame_index = frame_index
             validate_ct_dataset(dataset)
-            validate_mr_dataset(dataset)
+            from isotome_core.image_facts import presentation_header
+            validate_mr_dataset(presentation_header(dataset))
             if file_revision(instance_path) != source:
                 raise ValueError(_msg("results.changedSource"))
             if is_enhanced_image(header) or frame_index is not None:
@@ -370,6 +373,11 @@ class DicomLoader:
         prefer_voi_lut: bool = False,
     ) -> DicomLoadResult:
         """Load one source DICOM frame and prepare its display result."""
+        from isotome_core.image_facts import check_presentation, presentation_header
+        facts = check_presentation(dataset)
+        if facts and facts.frame_count > 1 and modality_pixels is None:
+            raise ValueError(_msg("viewer.frameLayoutUnsupported"))
+        dataset = presentation_header(dataset)
         from isotome_core.color_image import is_color, color_pixels
         if is_color(dataset):
             if modality_pixels is None:
@@ -456,6 +464,8 @@ class DicomLoader:
     @staticmethod
     def to_modality_pixels(dataset: FileDataset) -> np.ndarray:
         """Convert stored pixels with the DICOM Modality LUT/rescale."""
+        from isotome_core.image_facts import presentation_header
+        dataset = presentation_header(dataset)
         validate_ct_dataset(dataset)
         validate_mr_dataset(dataset)
         from isotome_core.pixel_codecs import decode_pixels
@@ -464,6 +474,8 @@ class DicomLoader:
 
     @staticmethod
     def rescale_pixels(stored: np.ndarray, dataset: FileDataset) -> np.ndarray:
+        from isotome_core.image_facts import presentation_header
+        dataset = presentation_header(dataset)
         from pydicom.pixels import apply_modality_lut
         from isotome_core.color_image import is_color
         if is_color(dataset):
@@ -509,6 +521,9 @@ class DicomLoader:
         preferred_unit: str | None = None,
         pet_series_start: str | None = None,
     ) -> tuple[np.ndarray, PixelValueMeta, float]:
+        from isotome_core.image_facts import image_facts
+        if image_facts(dataset) is not None:
+            return modality_pixels, PixelValueMeta(unit="a.u.", unit_id="display", quantification="display"), 1.0
         modality = (_optional_str(getattr(dataset, "Modality", None)) or "").upper()
         if modality == "CT":
             if is_enhanced_ct(dataset) or dataset.get("RealWorldValueMappingSequence"):

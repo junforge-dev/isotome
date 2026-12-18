@@ -234,7 +234,9 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         series_type=pet_series_type,
     )
 
-    domain = ct_volume_domain(dataset) if modality.upper() == "CT" else ""
+    from isotome_core.image_facts import image_facts
+    facts = image_facts(dataset)
+    domain = ct_volume_domain(dataset) if not facts and modality.upper() == "CT" else ""
     return DicomInstanceMeta(
         path=file_path, source_revision=revision,
         patient_name=_as_str(getattr(dataset, "PatientName", "")),
@@ -269,7 +271,8 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         sop_class_uid=sop_class_uid,
         invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
         ct_hu_supported=domain == "HU",
-        ct_hu_pixels=domain == "HU" or (not domain and modality == "CT" and ct_has_hu_pixels(dataset)),
+        ct_hu_pixels=domain == "HU" or (not facts and not domain and modality == "CT" and ct_has_hu_pixels(dataset)),
+        image_facts=facts,
         ct_scalar_domain=domain if domain != "HU" else "",
         ct_reconstruction=_ct_reconstruction(dataset) if modality.upper() == "CT" else (),
         number_of_frames=number_of_frames,
@@ -323,8 +326,8 @@ def _read_frames(file_path):
     if base is None:
         return ()
     if not is_enhanced_image(dataset):
-        from isotome_core.ordinary_frames import ordinary_frame_count
-        count = ordinary_frame_count(dataset)
+        facts = base.image_facts
+        count = facts.frame_count if facts and not facts.reason else 1
         if count > 1:
             return tuple(replace(base, frame_index=index) for index in range(count))
         return (base,)
@@ -900,7 +903,9 @@ def _build_series_from_map(
         require_consistent_series(instances)
     series = []
     for instances in series_map.values():
-        if instances[0].modality.upper() == "CT":
+        if any(i.image_facts for i in instances):
+            series.append(_build_series_record(instances))
+        elif instances[0].modality.upper() == "CT":
             records = split_ct_series(instances, _build_series_record)
             series.extend(_link_internal_ct(records) if link_cross_series else records)
         else:

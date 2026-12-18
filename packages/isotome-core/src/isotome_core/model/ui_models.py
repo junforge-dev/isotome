@@ -2,6 +2,10 @@ from isotome_core.model.display_mapping import DisplayMappingIntent
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from isotome_core.image_facts import ImageFacts
 
 from isotome_core.model.dicom_models import (
     MprPlane,
@@ -104,6 +108,7 @@ class DicomInstanceMeta:
     source_revision: tuple | None = field(default=None, repr=False)
     invalid_pet_mr_rescale: bool = False
     ct_hu_pixels: bool = False
+    image_facts: "ImageFacts | None" = None
 
     @property
     def file_identity(self) -> tuple[str, ...]:
@@ -209,7 +214,7 @@ class DicomSeriesRecord:
 
     @property
     def supports_four_d(self) -> bool:
-        if len(self.phases) < 2:
+        if len(self.phases) < 2 or any(i.image_facts for i in self.instances):
             return False
         instances = (i for phase in self.phases for i in phase.instances)
         if self.modality.upper() == "CT":
@@ -316,6 +321,7 @@ class SeriesDisplayMeta:
     scalar_ct: bool = False
     # Phase identifiers can be sparse or reordered when restoring a workspace.
     phase_descriptions: tuple[tuple[int, str], ...] = ()
+    presentation_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

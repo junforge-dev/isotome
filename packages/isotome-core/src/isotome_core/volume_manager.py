@@ -195,6 +195,8 @@ class VolumeManager:
         """Validate native source geometry by default, or plan a derived PET grid."""
         from isotome_core.volume_view import validate_volume_series
         cls._validate_instances(series.instances)
+        if any(i.image_facts for i in series.instances):
+            raise VolumeBuildError(_msg("basic.twoDOnly"))
         if any(i.invalid_pet_mr_rescale for i in series.instances):
             raise VolumeBuildError(_msg("pixel.invalidRescale"))
         if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR"
@@ -229,6 +231,8 @@ class VolumeManager:
     def plan_reconstruction(cls, series: DicomSeriesRecord) -> ReconstructionPlan:
         """Validate and describe one source grid without allocating or decoding pixels."""
         instances = series.instances
+        if any(i.image_facts for i in instances):
+            raise VolumeBuildError(_msg("basic.twoDOnly"))
         from isotome_core.mr import validate_mr_series
         validate_mr_series(series, volume=True)
         from isotome_core.ct import ct_series_error

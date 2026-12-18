@@ -21,7 +21,7 @@ def ordinary_frame_count(ds):
     Enhanced images use their own functional group handling. Never interpret
     e.g. NM dimensions, video streams or an invalid count as a cine stack.
     """
-    sop = ds.get("SOPClassUID")
+    sop = str(ds.get("SOPClassUID", ""))
     if "NumberOfFrames" not in ds:
         return 0 if sop in REQUIRES_COUNT else 1
     try:
