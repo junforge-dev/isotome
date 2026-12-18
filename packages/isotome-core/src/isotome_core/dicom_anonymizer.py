@@ -13,12 +13,13 @@ from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import UID, PYDICOM_IMPLEMENTATION_UID, generate_uid
 
 from isotome_core.confidentiality_profile import BASIC_PROFILE_ACTIONS
+from isotome_core.image_facts import pixel_identity_flag
 
 
 def check_pixel_identity(dataset):
-    if str(getattr(dataset, "BurnedInAnnotation", "")).upper() == "YES":
+    if pixel_identity_flag(dataset, "BurnedInAnnotation") == "YES":
         raise ValueError(_msg('text.0155'))
-    if str(getattr(dataset, "RecognizableVisualFeatures", "")).upper() == "YES":
+    if pixel_identity_flag(dataset, "RecognizableVisualFeatures") == "YES":
         raise ValueError(_msg('text.0156'))
     for group in range(0x6000, 0x6020, 2):
         if (group, 0x0100) in dataset and int(dataset[group, 0x0100].value) != 1:

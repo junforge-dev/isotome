@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from math import isfinite
 
 from pydicom import uid
+from pydicom.multival import MultiValue
 
 from isotome_core.ordinary_frames import (
     SC_GRAY, SC_RGB, US_MULTI, ordinary_frame_count, sc_plane_aspect, supported_color_layout,
@@ -92,6 +93,24 @@ def _code(ds, key):
     return str(ds.get(key, "") or "").strip().upper()
 
 
+def pixel_identity_flag(ds, keyword: str) -> str:
+    """Read a CS flag consistently at scan, preview and export (PS3.5 6.2).
+
+    A malformed multi-value flag cannot cancel an affirmative warning.
+    A missing or ambiguous declaration must never become an explicit NO.
+    """
+    value = getattr(ds, keyword, None)
+    items = value if isinstance(value, (MultiValue, tuple, list)) else (value,)
+    flags = []
+    for item in items:
+        if isinstance(item, bytes):
+            item = item.decode("ascii", errors="replace")
+        flags.extend(v.strip().upper() for v in str(item or "").split("\\"))
+    if "YES" in flags:
+        return "YES"
+    return "NO" if flags == ["NO"] else ""
+
+
 def _reason(ds, sop, kind, modality, intent, count):
     syntax = str(getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", ""))
     if (sop in (uid.VideoEndoscopicImageStorage, uid.VideoPhotographicImageStorage)
@@ -154,7 +173,7 @@ def image_facts(ds, *, include_positioner=True, frame_index=None) -> ImageFacts 
     modality, intent = _code(ds, "Modality"), _code(ds, "PresentationIntentType")
     count = ordinary_frame_count(ds, frame_index=frame_index)
     reason = _reason(ds, sop, kind, modality, intent, count)
-    burned = _code(ds, "BurnedInAnnotation")
+    burned = pixel_identity_flag(ds, "BurnedInAnnotation")
     side = _code(ds, "ImageLaterality") or _code(ds, "Laterality")
     projection = kind in ("XA", "RF")
     types = ds.get("ImageType")
@@ -163,9 +182,9 @@ def image_facts(ds, *, include_positioner=True, frame_index=None) -> ImageFacts 
     has_mask = bool(masks and any(_code(item, "MaskOperation") != "NONE" for item in masks))
     spacing = ((sc_plane_aspect(ds), "aspect", "") if not reason and sop in SC_GRAY
                and "SharedFunctionalGroupsSequence" in ds else _spacing(ds, kind, modality))
-    return ImageFacts(sop, modality, kind, intent, count, reason, burned if burned in ("YES", "NO") else "",
+    return ImageFacts(sop, modality, kind, intent, count, reason, burned,
                       _code(ds, "ViewPosition"), side if side in ("L", "R", "B", "U") else "",
-                      *spacing, recognizable=_code(ds, "RecognizableVisualFeatures") == "YES",
+                      *spacing, recognizable=pixel_identity_flag(ds, "RecognizableVisualFeatures") == "YES",
                       ultrasound_regions=bool(ds.get("SequenceOfUltrasoundRegions")),
                       derived=str(first).strip().upper() == "DERIVED", has_mask_operation=has_mask,
                       subtraction_requested=projection and _code(ds, "RecommendedViewingMode") == "SUB",

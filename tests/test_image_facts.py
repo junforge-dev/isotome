@@ -18,6 +18,27 @@ def still(sop, modality):
     return ds
 
 
+@pytest.mark.parametrize("keyword", ["BurnedInAnnotation", "RecognizableVisualFeatures"])
+@pytest.mark.parametrize("value", [" YES", ["NO", " YES"]])
+def test_pixel_risk_blocks_reidentifiable_export_after_dicom_round_trip(tmp_path, keyword, value):
+    from pydicom import dcmread
+    from isotome_core.dicom_anonymizer import Anonymizer, check_pixel_identity
+
+    ds = still(uid.SecondaryCaptureImageStorage, "OT")
+    setattr(ds, keyword, value)
+    path = tmp_path / "source"
+    ds.save_as(path, enforce_file_format=True)
+    header = dcmread(path, stop_before_pixels=True)
+    facts = image_facts(header)
+    assert (facts.burned_in == "YES" if keyword == "BurnedInAnnotation" else facts.recognizable)
+    with pytest.raises(ValueError):
+        check_pixel_identity(header)
+    full = dcmread(path)
+    with pytest.raises(ValueError):
+        Anonymizer().apply(full)
+    assert "PatientIdentityRemoved" not in full
+
+
 @pytest.mark.parametrize("device", ["XA", "RF"])
 def test_ct_storage_from_projection_device_is_view_only(tmp_path, device):
     ds = still(uid.CTImageStorage, device)
