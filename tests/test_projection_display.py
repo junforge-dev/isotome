@@ -20,6 +20,48 @@ def projection():
     return ds
 
 
+@pytest.mark.parametrize("sop,modality", [
+    (uid.ComputedRadiographyImageStorage, "CR"),
+    (uid.DigitalXRayImageStorageForPresentation, "DX"),
+    (uid.UltrasoundImageStorage, "US"),
+    (uid.SecondaryCaptureImageStorage, "CT"),
+    (uid.XRayAngiographicImageStorage, "XA"),
+    (uid.XRayRadiofluoroscopicImageStorage, "RF"),
+])
+def test_no_voi_preserves_native_gray_range_instead_of_ct_window(sop, modality):
+    ds = still(sop, modality)
+    pixels = np.arange(ds.Columns * ds.Rows, dtype="u1").reshape(ds.Rows, ds.Columns)
+    ds.PixelData = pixels.tobytes()
+    result = DicomLoader().load_dataset(ds, None, False)
+    np.testing.assert_array_equal(result.image, pixels)
+    assert (result.window.center, result.window.width) == (127.5, 255)
+
+
+def test_no_voi_signed_rescale_and_padding():
+    ds = projection()
+    del ds.WindowCenter, ds.WindowWidth
+    ds.PixelRepresentation = 1
+    ds.PixelPaddingValue = -2048
+    ds.RescaleSlope, ds.RescaleIntercept = 2, 50
+    ds.PixelData = np.tile([-2048, -250, 0, 250], (2, 1)).astype("<i2").tobytes()
+    result = DicomLoader().load_dataset(ds, None, False)
+    assert (result.window.center, result.window.width) == (50, 1000)
+    np.testing.assert_array_equal(result.image[0], [0, 0, 127, 255])
+
+
+def test_no_voi_preserves_brightness_across_12_bit_cine_frames():
+    ds = projection()
+    del ds.WindowCenter, ds.WindowWidth
+    ds.SOPClassUID, ds.Modality = uid.XRayAngiographicImageStorage, "XA"
+    ds.NumberOfFrames = 2
+    ds.RescaleSlope, ds.RescaleIntercept = 2, 50
+    for raw, gray in [(0, 0), (1365, 85), (4095, 255)]:
+        frame = np.full((2, 4), 2 * raw + 50, dtype="f4")
+        result = DicomLoader().load_dataset(ds, None, False, modality_pixels=frame)
+        assert (result.window.center, result.window.width) == (4145, 8190)
+        assert int(result.image[0, 0]) == gray
+
+
 @pytest.mark.parametrize("pi,shape", [("MONOCHROME1", "INVERSE"), ("MONOCHROME2", "IDENTITY"),
                                       ("MONOCHROME1", ""), ("MONOCHROME2", "")])
 @pytest.mark.parametrize("manual", [True, False])

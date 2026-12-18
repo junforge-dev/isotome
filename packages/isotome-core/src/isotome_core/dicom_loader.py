@@ -58,6 +58,39 @@ def stored_padding_mask(stored_pixels: np.ndarray, dataset) -> np.ndarray | None
     return (stored_pixels >= lower) & (stored_pixels <= upper)
 
 
+def _presentation_window(dataset, samples):
+    """A missing VOI on a display image must not select the CT soft tissue window."""
+    from isotome_core.image_facts import image_facts
+    facts = image_facts(dataset)
+    if not facts or facts.reason:
+        return None
+    if facts.kind in ("CR", "DX") and samples is not None and samples.size:
+        # Single projection, after rescale and removal of padding. Avoid an
+        # extra full-size copy on large detector images.
+        values = np.asarray(samples, dtype=np.float32)
+        low = float(np.nanmin(values, initial=np.inf))
+        high = float(np.nanmax(values, initial=-np.inf))
+        if isfinite(low) and isfinite(high) and high > low:
+            return WindowLevel((low + high) / 2, max(1., high - low))
+    # Preserve 8-bit captures and the relative brightness of different cine
+    # frames. An auto range per frame would change the apparent signal.
+    bits = int(dataset.BitsStored)
+    if dataset.get("ModalityLUTSequence"):
+        bits = int(dataset.ModalityLUTSequence[0].LUTDescriptor[2])
+        if bits not in (8, 16):
+            raise ValueError(_msg("viewer.frameLayoutUnsupported"))
+        low, high = 0., float((1 << bits) - 1)
+    else:
+        low = -float(1 << (bits - 1)) if int(dataset.PixelRepresentation) else 0.
+        high = low + (1 << bits) - 1
+        if "RescaleSlope" in dataset and "RescaleIntercept" in dataset:
+            slope, intercept = float(dataset.RescaleSlope), float(dataset.RescaleIntercept)
+            low, high = sorted((low * slope + intercept, high * slope + intercept))
+    if not isfinite(high - low) or not isfinite(high + low) or high <= low:
+        raise ValueError(_msg("pixel.invalidSamples"))
+    return WindowLevel((low + high) / 2, max(1., high - low))
+
+
 def source_voi(dataset, *, numeric_range=False) -> tuple[WindowLevel | None, str]:
     """Return a valid source WC/WW pair and its DICOM window function."""
     if ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset):
@@ -862,6 +895,9 @@ class DicomLoader:
         if modality == "MR" or _ct_needs_numeric_window(dataset):
             return automatic_mr_window(modality_pixels if modality_pixels is not None else np.array([]))
 
+        presentation = _presentation_window(dataset, modality_pixels)
+        if presentation is not None:
+            return presentation
         return DicomLoader.normalize_window(
             WindowLevel(center=40.0, width=400.0),
             minimum_width=minimum_width,

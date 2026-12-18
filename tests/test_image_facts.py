@@ -18,6 +18,16 @@ def still(sop, modality):
     return ds
 
 
+def test_us_regions_never_authorize_lengths_over_the_whole_image():
+    ds = still(uid.UltrasoundImageStorage, "US")
+    ds.PixelSpacing = [1, 2]
+    assert not image_facts(ds).ultrasound_regions
+    ds.SequenceOfUltrasoundRegions = [Dataset()]
+    facts = image_facts(ds)
+    assert facts.ultrasound_regions and not facts.calibrated
+    assert facts.pixel_aspect == .5
+
+
 @pytest.mark.parametrize("sop,modality,kind", [
     (uid.ComputedRadiographyImageStorage, "CR", "CR"),
     (uid.DigitalXRayImageStorageForPresentation, "DX", "DX"),
