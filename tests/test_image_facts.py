@@ -61,6 +61,73 @@ def test_pixel_risk_blocks_reidentifiable_export_after_dicom_round_trip(tmp_path
     assert "PatientIdentityRemoved" not in full
 
 
+@pytest.mark.parametrize("group,bits,position,overlay", [
+    (0x6000, 16, 15, None), (0x6002, None, 14, None), (0x601E, 1, 15, b"ab"),
+    (0x6000, 1, None, b"ab"), (0x6000, 1, [0, 15], b"ab"),
+    (0x6002, 1, 0, None), (0x601E, 1, 0, b""),
+])
+def test_pixel_overlay_markers_block_incomplete_or_conflicting_headers(tmp_path, group, bits, position, overlay):
+    from pydicom import dcmread
+    from isotome_core.dicom_anonymizer import Anonymizer, check_pixel_identity
+    from isotome_core.errors import error_code
+
+    ds = still(uid.SecondaryCaptureImageStorage, "OT")
+    ds.Rows, ds.Columns = 8, 8
+    ds.BitsAllocated, ds.BitsStored, ds.HighBit = 16, 12, 11
+    flags = np.unpackbits(np.frombuffer(b"TESTONLY", dtype=np.uint8))
+    ds.PixelData = (flags.astype("<u2") << (position if type(position) is int else 15)).tobytes()
+    if bits is not None:
+        ds.add_new((group, 0x0100), "US", bits)
+    ds.add_new((group, 0x0102), "US", position)
+    if overlay is not None:
+        ds.add_new((group, 0x3000), "OW", overlay)
+    path = tmp_path / "source"
+    ds.save_as(path, enforce_file_format=True)
+    for header_only in (True, False):
+        actual = dcmread(path, stop_before_pixels=header_only)
+        with pytest.raises(ValueError) as error:
+            if header_only:
+                check_pixel_identity(actual)
+            else:
+                Anonymizer().apply(actual)
+        assert error_code(error.value) == "text.0157"
+        assert "PatientIdentityRemoved" not in actual
+
+
+@pytest.mark.parametrize("element,vr,value", [
+    (0x0010, "US", 64), (0x0011, "US", 128), (0x0040, "CS", "G"),
+    (0x0050, "SS", [1, 1]), (0x0051, "US", 1), (0x0015, "IS", 1),
+    (0x0012, "US", 1), (0x0052, "US", 1), (0x0200, "US", 0x7FE0),
+])
+def test_overlay_plane_needs_data_in_its_own_group_even_without_bit_tags(element, vr, value):
+    from isotome_core.dicom_anonymizer import check_pixel_identity
+    from isotome_core.errors import error_code
+
+    ds = still(uid.SecondaryCaptureImageStorage, "OT")
+    ds.add_new((0x6000, 0x3000), "OW", b"ab")
+    ds.add_new((0x6002, element), vr, value)
+    with pytest.raises(ValueError) as error:
+        check_pixel_identity(ds)
+    assert error_code(error.value) == "text.0157"
+
+
+def test_separate_overlay_is_removed_without_altering_the_image():
+    from isotome_core.dicom_anonymizer import Anonymizer
+
+    ds = still(uid.SecondaryCaptureImageStorage, "OT")
+    raw = ds.PixelData
+    ds.add_new((0x601E, 0x0010), "US", 8)
+    ds.add_new((0x601E, 0x0011), "US", 8)
+    ds.add_new((0x601E, 0x0040), "CS", "G")
+    ds.add_new((0x601E, 0x0050), "SS", [1, 1])
+    ds.add_new((0x601E, 0x0100), "US", 1)
+    ds.add_new((0x601E, 0x0102), "US", 0)
+    ds.add_new((0x601E, 0x3000), "OW", b"TESTONLY")
+    clean = Anonymizer().apply(ds)
+    assert all(tag.group != 0x601E for tag in clean.keys())
+    assert clean.PatientIdentityRemoved == "YES" and clean.PixelData == raw
+
+
 @pytest.mark.parametrize("device", ["XA", "RF"])
 def test_ct_storage_from_projection_device_is_view_only(tmp_path, device):
     ds = still(uid.CTImageStorage, device)
