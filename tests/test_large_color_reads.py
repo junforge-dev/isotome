@@ -1,6 +1,8 @@
 """Large native RGB reads keep a bounded cache and use one verified open file per request."""
 from io import BufferedReader
+import os
 from pathlib import Path
+import sys
 from threading import Event
 from types import SimpleNamespace
 
@@ -28,6 +30,103 @@ def capture(path, *, syntax=uid.ExplicitVRLittleEndian, planar=0):
     ds.save_as(path, enforce_file_format=True)
     assert path.stat().st_size > 4 * 1024 * 1024
     return data
+
+
+def test_large_rgb_checks_the_open_file_twice_and_releases_it_between_frames(tmp_path, monkeypatch):
+    path, moved = tmp_path / "capture", tmp_path / "moved"
+    expected = capture(path)
+    frames = _read_frames(path)
+    loader = DicomLoader()
+    stat_fd, same = source_identity.fstat, source_identity._same_open_file
+    file_id = source_identity._windows_file_id
+    native_ids, fallback, checks = [], [], []
+
+    def record_id(stream):
+        identity = file_id(stream)
+        native_ids.append(identity)
+        return identity
+
+    def record_stat(fd):
+        fallback.append(fd)
+        return stat_fd(fd)
+
+    def record_check(info, stream):
+        checks.append(stream)
+        return same(info, stream)
+
+    monkeypatch.setattr(source_identity, "fstat", record_stat)
+    monkeypatch.setattr(source_identity, "_windows_file_id", record_id)
+    monkeypatch.setattr(source_identity, "_same_open_file", record_check)
+    _, pixels = loader.read_frame(path, 1, expected_instance=frames[1])
+    np.testing.assert_array_equal(pixels, expected[1])
+    assert len(checks) == 2 and checks[0] is checks[1] and checks[0].closed
+    info = path.stat()
+    if os.name == "nt" and sys.version_info >= (3, 13):
+        assert native_ids == [(info.st_dev, info.st_ino)] * 2
+        assert not fallback
+    elif os.name != "nt":
+        assert not native_ids and len(fallback) == 2
+
+    path.rename(moved)
+    path.write_bytes(moved.read_bytes())
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    for index in (1, 2):  # Both cached and uncached reads must reject the new file.
+        with pytest.raises(ValueError):
+            loader.read_frame(path, index, expected_instance=frames[index])
+    assert all(stream.closed for stream in checks)
+    moved.replace(path)
+    path.unlink()
+
+
+def test_failed_identity_fallback_closes_the_frame_reader(tmp_path, monkeypatch):
+    path = tmp_path / "capture"
+    capture(path)
+    readers = []
+
+    def no_id(stream):
+        readers.append(stream)
+        return None
+
+    def denied(fd):
+        raise PermissionError
+
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(source_identity, "_windows_file_id", no_id)
+    monkeypatch.setattr(source_identity, "fstat", denied)
+    loader = DicomLoader()
+    with pytest.raises(PermissionError):
+        loader.read_frame(path, 0)
+    assert len(readers) == 1 and readers[0].closed
+    assert not loader.cache_bytes and not loader._headers
+    path.unlink()
+
+
+def test_concurrent_same_size_write_with_restored_time_invalidates_a_large_frame(tmp_path, monkeypatch):
+    path = tmp_path / "capture"
+    capture(path)
+    frames, info = _read_frames(path), path.stat()
+    loader = DicomLoader()
+    decode = pixel_codecs.decode_pixels
+    readers = []
+
+    def decode_then_rewrite(stream, **kwargs):
+        readers.append(stream)
+        pixels = decode(stream, **kwargs)
+        with path.open("r+b") as writer:
+            writer.seek(-2, 2)
+            value = writer.read(1)[0]
+            writer.seek(-2, 2)
+            writer.write(bytes([value ^ 1]))
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        return pixels
+
+    monkeypatch.setattr(pixel_codecs, "decode_pixels", decode_then_rewrite)
+    with pytest.raises(ValueError):
+        loader.read_frame(path, 2, expected_instance=frames[2])
+    assert path.stat().st_size == info.st_size and path.stat().st_mtime_ns == info.st_mtime_ns
+    assert len(readers) == 1 and readers[0].closed
+    assert not loader.cache_bytes and not loader._headers
+    path.unlink()
 
 
 @pytest.mark.parametrize("syntax", [uid.ExplicitVRLittleEndian, uid.ImplicitVRLittleEndian])

@@ -79,10 +79,39 @@ def _windows_change(stream) -> tuple[int, int] | str:
         stream.seek(position)
 
 
+def _windows_file_id(stream) -> tuple[int, int] | None:
+    import ctypes
+    from ctypes import wintypes
+    try:
+        import msvcrt
+    except ImportError:
+        return None
+
+    # FILE_ID_INFO contains a 64-bit volume serial followed by the full
+    # 128-bit file ID. Keep both halves for filesystems such as ReFS.
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    identity = (ctypes.c_uint64 * 3)()
+    if ctypes.windll.kernel32.GetFileInformationByHandleEx(
+            handle, 18, ctypes.byref(identity), ctypes.sizeof(identity)):  # FileIdInfo
+        return identity[0], identity[1] | (identity[2] << 64)
+    return None
+
+
+def _same_open_file(info, stream) -> bool:
+    if os.name == "nt" and info.st_dev and info.st_ino:
+        # Windows fstat also queries type, timestamps and attributes. Only
+        # the file ID is needed here; change time and USN are checked below.
+        if _windows_file_id(stream) == (info.st_dev, info.st_ino):
+            return True
+    # Keep Python's comparison for unsupported volumes and older runtimes
+    # whose stat fields do not expose the full native identifiers.
+    return samestat(info, fstat(stream.fileno()))
+
+
 def file_revision(path: Path, *, stream=None) -> FileRevision:
     """Changes to contents must invalidate caches even if size and mtime are restored."""
     info = path.stat()
-    if stream is not None and not samestat(info, fstat(stream.fileno())):
+    if stream is not None and not _same_open_file(info, stream):
         raise IsotomeValueError("results.changedSource")
     change = info.st_ctime_ns
     if os.name == "nt":

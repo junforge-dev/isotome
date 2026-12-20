@@ -15,10 +15,20 @@ class FileApi:
     """Return Win32 FILE_BASIC_INFO and synthetic USN responses with a fixed clock."""
     sequence = 32768
 
-    def __init__(self, version):
+    def __init__(self, version, identity=None):
         self.version = version
+        self.identity = identity
+        self.identity_checks = 0
 
     def GetFileInformationByHandleEx(self, handle, kind, buffer, size):
+        if kind == 18:  # FileIdInfo
+            self.identity_checks += 1
+            assert size == 24
+            if self.identity is None:
+                return 0
+            device, inode = self.identity
+            ctypes.memmove(buffer, struct.pack("<Q", device) + inode.to_bytes(16, "little"), size)
+            return 1
         assert kind == 0
         buffer._obj[3] = 123456789
         return 1
@@ -78,6 +88,39 @@ def test_open_source_must_still_match_the_path(tmp_path):
         assert source_identity.file_revision(first, stream=stream) == source_identity.file_revision(first)
         with pytest.raises(ValueError):
             source_identity.file_revision(other, stream=stream)
+
+
+@pytest.mark.parametrize("case", ["exact", "unsupported", "zero", "volume", "high-bits", "replaced"])
+def test_windows_handle_identity_uses_the_full_file_id_or_falls_back(monkeypatch, case):
+    device, inode = (1 << 63) + 19, (1 << 127) + 43
+    info = SimpleNamespace(st_dev=device, st_ino=inode, st_size=8, st_ctime_ns=9, st_mtime_ns=10)
+    identity = {
+        "exact": (device, inode), "unsupported": None, "zero": (device, 0),
+        "volume": (19, inode), "high-bits": (device, 43), "replaced": (device, inode + 1),
+    }[case]
+    api = FileApi(3, identity)
+    fallback = []
+
+    def stat_fd(fd):
+        fallback.append(fd)
+        if case == "replaced":
+            return SimpleNamespace(st_dev=device, st_ino=inode + 1)
+        return info
+
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(source_identity, "fstat", stat_fd)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+    path = SimpleNamespace(stat=lambda: info)
+    stream = SimpleNamespace(fileno=lambda: 12)
+    if case == "replaced":
+        with pytest.raises(ValueError, match="results.changedSource"):
+            source_identity.file_revision(path, stream=stream)
+    else:
+        revision = source_identity.file_revision(path, stream=stream)
+        assert (revision.device, revision.inode, revision.change) == (device, inode, (123456789, 32768))
+    assert api.identity_checks == 1
+    assert fallback == ([] if case == "exact" else [12])
 
 
 def test_no_journal_rehashes_from_start_and_can_cancel_mid_read(tmp_path, monkeypatch):
