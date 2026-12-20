@@ -171,7 +171,9 @@ class PetReconstructor:
     def _meta(volume, sampled, window, inverted=False):
         g = sampled.geometry
         spacing = PixelSpacing(g.row_spacing, g.column_spacing)
+        # A reformatted plane or MIP has no single source instance or frame.
         instance = replace(volume.representative_instance_meta, sop_instance_uid=None,
+                           instance_number=None, frame_index=None, slice_location=None,
                            rows=g.rows, columns=g.columns, pixel_spacing=(g.row_spacing, g.column_spacing),
                            image_position=g.image_origin_patient)
         return FrameDisplayMeta(slice_index=sampled.slice_index, slice_count=sampled.slice_count,
