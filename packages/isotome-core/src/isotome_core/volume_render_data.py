@@ -42,35 +42,49 @@ def _finite_mask(pixels: np.ndarray) -> np.ndarray | None:
     return None
 
 
-def prepare_volume_data(volume, padding="mr"):
-    """Validate/copy arrays before handing them to GUI-owned VTK objects.
-
-    All-finite float32 volumes share their original buffer. MR padding keeps
-    its existing binary mask; fusion layers use their existing padding values.
-    """
-    geometry = volume.geometry
-    pixels = np.ascontiguousarray(volume.modality_pixels, dtype=np.float32)
-    if pixels.shape != (geometry.slice_count, geometry.rows, geometry.columns):
+def validate_render_grid(geometry, shape):
+    """Check texture dimensions and physical spacing even when pixels are borrowed."""
+    if shape != (geometry.slice_count, geometry.rows, geometry.columns) or min(shape) <= 0:
         raise ValueError(_msg('text.0015'))
     spacing = (geometry.column_spacing, geometry.row_spacing, geometry.slice_spacing)
     if not all(np.isfinite(v) and v > 0 for v in spacing):
         raise ValueError(_msg('text.0016'))
+
+
+def prepare_volume_data(volume, padding="mr", *, masked=False):
+    """Validate/copy arrays before handing them to GUI-owned VTK objects.
+
+    All-finite float32 volumes share their original buffer. MR and standalone
+    masked layers preserve the validity grid. Fusion uses fill values only.
+    """
+    pixels = np.ascontiguousarray(volume.modality_pixels, dtype=np.float32)
+    validate_render_grid(volume.geometry, pixels.shape)
     finite = _finite_mask(pixels)
     if finite is None:
         return PreparedVolumeData(pixels)
-    if not finite.any():
-        raise ValueError(_msg('text.0017'))
-    if padding in ("ct", "pet"):
+    if padding in ("ct", "pet") and not masked:
+        if not finite.any():
+            raise ValueError(_msg('text.0017'))
         fill = 0 if padding == "pet" else min(-4096., float(np.min(pixels, where=finite, initial=np.inf))-1)
         return PreparedVolumeData(np.where(finite, pixels, fill).astype(np.float32, copy=False))
-    mr = volume.representative_instance_meta.mr_parameters is not None
-    if not mr or np.isinf(pixels).any():
+    # Ignore NaN padding but reject either infinity and all-padding volumes.
+    # Reductions avoid allocating a volume-sized isinf temporary.
+    low = float(np.fmin.reduce(pixels, axis=None, initial=np.inf))
+    high = float(np.fmax.reduce(pixels, axis=None, initial=-np.inf))
+    if not (np.isfinite(low) and np.isfinite(high)):
         raise ValueError(_msg('text.0017'))
-    negative = volume.representative_instance_meta.photometric_interpretation == "MONOCHROME1"
-    fill = float(np.max(pixels, where=finite, initial=-np.inf) if negative
-                 else np.min(pixels, where=finite, initial=np.inf))
+    if padding == "ct":
+        fill = min(-4096., low - 1)
+    elif padding == "pet":
+        fill = 0.
+    elif volume.representative_instance_meta.mr_parameters is not None:
+        fill = high if volume.representative_instance_meta.photometric_interpretation == "MONOCHROME1" else low
+    else:
+        raise ValueError(_msg('text.0017'))
     pixels = np.where(finite, pixels, fill).astype(np.float32, copy=False)
-    return PreparedVolumeData(pixels, finite, finite.astype(np.uint8)*255)
+    mask = empty_voxel_grid(finite.shape, dtype=np.uint8)
+    np.multiply(finite, np.uint8(255), out=mask)
+    return PreparedVolumeData(pixels, finite, mask)
 
 
 def prepare_fusion_data(ct, pet):
