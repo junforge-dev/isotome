@@ -77,8 +77,15 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     # an existing series. Never advertise those files as successfully imported.
     unreadable = {}
     for study, uid, sop, media in result.unreadable_sources:
-        incoming_studies.add(study)
+        if study:
+            incoming_studies.add(study)
         unreadable.setdefault((study, uid), set()).add((sop, media))
+    unknown_study = {uid for study, uid in unreadable if not study}
+    if unknown_study:
+        incoming_studies.update(
+            s.study_instance_uid for s in base_series.values()
+            if any(group.instances and group.instances[0].series_instance_uid in unknown_study
+                   for group in (s, *s.phases)))
     # Check before filtering to affected studies. Enhanced CT/MR can have
     # derived display UIDs, so compare the original series UIDs as well.
     if base_series:

@@ -426,7 +426,7 @@ def _expand_frames(file_path, dataset, revision):
         # Part 10 file meta alone can survive truncation. Non-image objects
         # such as reports do not need a pixel matrix and remain inspectable.
         sop = dataset.get("SOPClassUID") or getattr(dataset.file_meta, "MediaStorageSOPClassUID", None)
-        if getattr(sop, "name", "").endswith("Image Storage"):
+        if "Image Storage" in getattr(sop, "name", ""):
             raise ValueError("Missing image identity or matrix")
     if base is None:
         return ()
@@ -1014,6 +1014,10 @@ def _build_series_from_map(
     series = []
     for group, instances in series_map.items():
         missing = unreadable.get(group) if unreadable else None
+        # A damaged Study UID cannot contribute a frame. A readable Series UID
+        # still restricts the matching source, unique across the studies above.
+        if unreadable and group[0] and (unknown := unreadable.get(("", group[1]))):
+            missing = unknown.union(missing or ())
         if any(i.image_facts for i in instances):
             records = [_build_series_record(instances)]
         elif instances[0].modality.upper() == "CT":

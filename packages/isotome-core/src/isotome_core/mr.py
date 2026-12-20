@@ -3,6 +3,7 @@
 MR intensities have no universal tissue scale. Echoes, diffusion encodings and
 time points must not be silently treated as additional spatial slices.
 """
+from collections.abc import Sequence
 from math import isfinite
 import numpy as np
 
@@ -31,11 +32,29 @@ def _strings(value):
     return tuple(str(item).upper() for item in (value or ()))
 
 
+def _first_item(dataset, keyword):
+    items = getattr(dataset, keyword, None)
+    if items is None:
+        return dataset
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+        raise ValueError("Invalid MR sequence")
+    if not items:
+        return dataset
+    if not hasattr(items[0], "get"):
+        raise ValueError("Invalid MR sequence item")
+    return items[0]
+
+
 def read_mr_parameters(dataset):
     if str(getattr(dataset, "Modality", "")).upper() != "MR":
         return None
-    diffusion = next(iter(getattr(dataset, "MRDiffusionSequence", ())), dataset)
-    direction = next(iter(getattr(diffusion, "DiffusionGradientDirectionSequence", ())), diffusion)
+    diffusion = _first_item(dataset, "MRDiffusionSequence")
+    direction = _first_item(diffusion, "DiffusionGradientDirectionSequence")
+    orientation = getattr(direction, "DiffusionGradientOrientation", None)
+    if orientation is not None and (isinstance(orientation, (str, bytes))
+                                    or not isinstance(orientation, Sequence)
+                                    or len(orientation) != 3):
+        raise ValueError("Invalid MR gradient orientation")
     return MrParameters(
         repetition_time=_number(dataset, "RepetitionTime"),
         echo_time=_number(dataset, "EchoTime"),
@@ -44,7 +63,7 @@ def read_mr_parameters(dataset):
         field_strength=_number(dataset, "MagneticFieldStrength"),
         echo_number=_number(dataset, "EchoNumbers"),
         b_value=_number(diffusion, "DiffusionBValue"),
-        diffusion_direction=_strings(getattr(direction, "DiffusionGradientOrientation", ())),
+        diffusion_direction=_strings(orientation),
         temporal_position=_number(dataset, "TemporalPositionIdentifier"),
         image_type=_strings(getattr(dataset, "ImageType", ())),
         component=str(getattr(dataset, "ComplexImageComponent", "")).upper(),

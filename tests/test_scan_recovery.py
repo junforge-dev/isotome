@@ -1,4 +1,5 @@
 """An unreadable header is not an ordinary duplicate or a series merge conflict."""
+import errno
 import shutil
 
 import pydicom
@@ -156,7 +157,8 @@ def test_partial_part10_or_malformed_field_is_not_an_imported_image(tmp_path, ca
     assert bool(result.series[0].unreadable_instances) == (case != 'only_meta')
 
 
-@pytest.mark.parametrize('problem', [InterruptedError(), OSError(12, 'out of memory'), OSError(24, 'file limit')])
+@pytest.mark.parametrize('problem', [InterruptedError(), OSError(errno.ENOMEM, 'out of memory'),
+                                     OSError(errno.EMFILE, 'file limit')])
 def test_system_failure_or_cancellation_stops_the_scan(tmp_path, problem, monkeypatch):
     path = write_ct(tmp_path / 'source', 0)
 
@@ -250,3 +252,59 @@ def test_two_damaged_sources_with_identical_uids_are_not_repaired_by_one_file(tm
     paths[1].write_bytes(good)
     fixed, = merge_import_snapshot(scan([paths[1]]), {base.series_instance_uid: base}).series
     assert fixed.unreadable_instances
+
+
+@pytest.mark.parametrize('append', [False, True])
+def test_damaged_study_uid_still_limits_only_the_matching_source_series(tmp_path, append):
+    paths = [write_ct(tmp_path / f'slice-{z}', z) for z in range(5)]
+    unrelated = write_ct(tmp_path / 'other', 0, series='2.25.88')
+    for path in paths[1::2]:
+        path.write_bytes(path.read_bytes().replace(b'\x20\x00\x0d\x00UI', b'\x20\x00\x0d\x00XX'))
+    if append:
+        base = {s.series_instance_uid: s for s in scan([*paths[::2], unrelated]).series}
+        result = merge_import_snapshot(scan(paths[1::2]), base)
+        assert all(s.series_instance_uid != '2.25.88' for s in result.series)
+    else:
+        result = scan([*paths, unrelated])
+        assert not next(s for s in result.series if s.series_instance_uid == '2.25.88').unreadable_instances
+    damaged, = [s for s in result.series if s.series_instance_uid == '2.25.15']
+    assert len(damaged.unreadable_instances) == 2
+
+
+@pytest.mark.parametrize('case', ['orientation', 'sequence', 'nested'])
+def test_malformed_mr_diffusion_metadata_is_local_to_the_failing_file(tmp_path, case):
+    good = write_ct(tmp_path / 'first', 0)
+    broken = write_ct(tmp_path / 'broken', 0, series='2.25.81')
+    ds = pydicom.dcmread(broken)
+    ds.Modality = 'MR'
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = pydicom.uid.MRImageStorage
+    if case == 'orientation':
+        ds.DiffusionGradientOrientation = 1.0
+    elif case == 'sequence':
+        ds.add_new(0x00189117, 'US', 1)
+    else:
+        diffusion = pydicom.Dataset()
+        diffusion.add_new(0x00189076, 'LO', 'bad')
+        ds.MRDiffusionSequence = [diffusion]
+    ds.save_as(broken, enforce_file_format=True)
+    result = scan([good, broken])
+    assert result.unreadable_file_count == 1
+    assert [s.first_file for s in result.series] == [good]
+
+
+@pytest.mark.parametrize("sop", [pydicom.uid.DigitalXRayImageStorageForPresentation,
+                                  pydicom.uid.DigitalMammographyXRayImageStorageForProcessing,
+                                  pydicom.uid.BasicTextSRStorage])
+def test_matrix_required_for_image_classes_but_not_reports(tmp_path, sop):
+    path = write_ct(tmp_path / 'object', 0)
+    ds = pydicom.dcmread(path)
+    ds.Modality = "SR" if sop == pydicom.uid.BasicTextSRStorage else "DX"
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = sop
+    del ds.Rows
+    del ds.PixelData
+    ds.save_as(path, enforce_file_format=True)
+    result = scan([path])
+    if ds.Modality == "SR":
+        assert result.dicom_file_count == 1 and not result.unreadable_file_count
+    else:
+        assert result.unreadable_file_count == 1 and not result.series
