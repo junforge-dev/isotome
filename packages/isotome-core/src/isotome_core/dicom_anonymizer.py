@@ -16,13 +16,31 @@ from isotome_core.confidentiality_profile import BASIC_PROFILE_ACTIONS
 from isotome_core.image_facts import pixel_identity_flag
 
 
+# Plane layout attributes in repeating groups, including retired plane
+# counts, origins and storage locations. Labels alone are metadata.
+_OVERLAY_LAYOUT = frozenset({
+    0x0010, 0x0011, 0x0012, 0x0015, 0x0040, 0x0050, 0x0051, 0x0052,
+    0x0069, 0x0100, 0x0102, 0x0110, 0x0200,
+})
+
+
 def check_pixel_identity(dataset):
     if pixel_identity_flag(dataset, "BurnedInAnnotation") == "YES":
         raise ValueError(_msg('text.0155'))
     if pixel_identity_flag(dataset, "RecognizableVisualFeatures") == "YES":
         raise ValueError(_msg('text.0156'))
-    for group in range(0x6000, 0x6020, 2):
-        if (group, 0x0100) in dataset and int(dataset[group, 0x0100].value) != 1:
+    # PS3.3 C.9.2 stores an overlay separately with one allocated bit at
+    # position zero. Damaged legacy images may lack either or both markers.
+    # Stripping the overlay tags would leave its text in untouched Pixel Data.
+    groups = {tag.group for tag in dataset.keys()
+              if 0x6000 <= tag.group <= 0x60FE and not tag.is_private and tag.element in _OVERLAY_LAYOUT}
+    for group in groups:
+        data = dataset.get((group, 0x3000))
+        bits = dataset.get((group, 0x0100))
+        position = dataset.get((group, 0x0102))
+        if (data is None or data.is_empty
+                or (bits is not None and bits.value != 1)
+                or (position is not None and position.value != 0)):
             raise ValueError(_msg('text.0157'))
     sop_class = UID(str(getattr(dataset, "SOPClassUID", "")))
     if "Image Storage" not in sop_class.name:
