@@ -26,7 +26,32 @@ def _vtk_components_2d(mask: np.ndarray) -> np.ndarray:
     return vtk_to_numpy(regions.GetOutput().GetPointData().GetScalars()).reshape(data.shape).copy()
 
 
-def _pure_python_components_2d(mask: np.ndarray) -> np.ndarray:
+def _bounded_runs_2d(mask: np.ndarray) -> list[list[tuple[int, int]]] | None:
+    """Extract short lists of horizontal runs without loading a volume backend."""
+    if mask.ndim != 2 or mask.dtype != np.bool_ or max(mask.shape) > 1024:
+        return None
+    height, width = mask.shape
+    # Padding both sides pairs each inclusive start with an exclusive end,
+    # even for objects touching the image edges. Cap temporary arrays at
+    # about 2 MiB and bound the Python work on noisy masks before nonzero.
+    padded = np.zeros((height, width + 2), dtype=bool)
+    padded[:, 1:-1] = mask
+    edges = padded[:, 1:] != padded[:, :-1]
+    # Keep the accelerated path for fragmented objects even on small images.
+    # Each run costs two edges and a Python union or label assignment.
+    max_runs = min(4096, max(256, mask.size // 64))
+    if np.count_nonzero(edges) > 2 * max_runs:
+        return None
+    y, x = np.nonzero(edges)
+    rows: list[list[tuple[int, int]]] = [[] for _ in range(height)]
+    for row, start, end in zip(y[::2].tolist(), x[::2].tolist(), x[1::2].tolist()):
+        rows[row].append((start, end))
+    return rows
+
+
+def _pure_python_components_2d(
+    mask: np.ndarray, runs: list[list[tuple[int, int]]] | None = None
+) -> np.ndarray:
     """Scanline 4-connected component labeling using only NumPy + Python stdlib."""
     binary = np.asarray(mask, dtype=bool)
     height, width = binary.shape
@@ -55,23 +80,13 @@ def _pure_python_components_2d(mask: np.ndarray) -> np.ndarray:
         return rb
 
     for y in range(height):
-        row = binary[y]
-        if not np.any(row):
-            row_runs.append([])
-            continue
-        padded = np.empty(width + 2, dtype=np.uint8)
-        padded[0] = 0
-        padded[-1] = 0
-        padded[1:-1] = row
-        diffs = np.diff(padded.astype(np.int8))
-        starts = np.flatnonzero(diffs == 1)
-        ends = np.flatnonzero(diffs == -1)
         prev_runs = row_runs[-1] if row_runs else []
         prev_idx = 0
         prev_count = len(prev_runs)
         current_runs: list[tuple[int, int, int]] = []
 
-        for s, e in zip(starts.tolist(), ends.tolist()):
+        spans = runs[y] if runs is not None else _row_runs(binary[y])
+        for s, e in spans:
             while prev_idx < prev_count and prev_runs[prev_idx][1] <= s:
                 prev_idx += 1
             lbl = 0
@@ -99,14 +114,18 @@ def _pure_python_components_2d(mask: np.ndarray) -> np.ndarray:
             remap[root] = seq
         remap[idx] = remap[root]
 
-    for y, runs in enumerate(row_runs):
-        for s, e, lbl in runs:
+    for y, labeled in enumerate(row_runs):
+        for s, e, lbl in labeled:
             labels[y, s:e] = remap[lbl]
     return labels
 
 
 def label_components_2d(mask: np.ndarray) -> np.ndarray:
     """Return an int32 array of 4-connected foreground components (0=background, 1..N)."""
+    mask = np.asarray(mask)
+    runs = _bounded_runs_2d(mask)
+    if runs is not None:
+        return _pure_python_components_2d(mask, runs)
     binary = np.ascontiguousarray(mask, dtype=np.uint8)
     try:
         return _vtk_components_2d(binary)
