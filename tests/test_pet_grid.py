@@ -35,6 +35,31 @@ def test_uniform_grid_reuses_the_original_float_buffer():
     assert resample_pet_planes(values, plan) is values
 
 
+def test_reformatted_pet_metadata_uses_output_grid_without_source_instance_identity():
+    from types import SimpleNamespace
+    from isotome_core.model import InstanceDisplayMeta, MprFrame, PixelValueMeta, WindowLevel
+    from isotome_core.model.dicom_core import MprImageGeometry, MprSlice
+    from isotome_core.pet_reconstruction import PetReconstructor
+
+    source = InstanceDisplayMeta(
+        instance_number=37, sop_instance_uid="1.2.3", manufacturer=None, kvp=None,
+        tube_current_ma=None, slice_thickness=3.5, rows=32, columns=48,
+        pixel_spacing=(2., 3.), image_position=(20., 30., 50.), slice_location=-300.,
+        frame_index=17, radiopharmaceutical="FDG")
+    volume = SimpleNamespace(representative_instance_meta=source, pixel_value_meta=PixelValueMeta())
+    grid = MprImageGeometry(4, 6, .625, .875, 1., MprFrame.standard_lps((10., 50., 20.)),
+                            (0., 0., 0.), (0., 0., -1.), (1., 0., 0.), (0., 1., 0.))
+    plane = MprSlice(np.ones((4, 6), dtype=np.float32), grid, 3, 9)
+    frame = PetReconstructor._meta(volume, plane, WindowLevel(3., 6.))
+    meta = frame.instance_meta
+    assert meta.sop_instance_uid is meta.instance_number is meta.frame_index is meta.slice_location is None
+    assert meta.image_position == grid.image_origin_patient
+    assert (meta.rows, meta.columns, meta.pixel_spacing) == (4, 6, (.625, .875))
+    assert (frame.slice_index, frame.slice_count) == (3, 9)
+    assert (meta.slice_thickness, meta.radiopharmaceutical) == (3.5, "FDG")
+    assert (source.instance_number, source.frame_index, source.slice_location) == (37, 17, -300.)
+
+
 @pytest.mark.parametrize('z,drift', [([0, 1, 1, 2], 0), ([0, 1, 2, 4], 0),
     ([0, 1.04, 2.08, 3.04, 4], 0), ([0, 1, 2], .02), ([0, np.nan, 2], 0)])
 def test_unsafe_geometry_remains_rejected(z, drift):
