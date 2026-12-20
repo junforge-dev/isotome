@@ -138,6 +138,25 @@ def test_exact_padded_slice_is_not_filled_by_machine_roundoff_in_its_offset():
     assert (sample_matrix(array, matrix, (4, 5)) == 1).all()
 
 
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_roundoff_cannot_outweigh_real_subvoxel_support_at_a_padding_boundary(axis):
+    # Both genuine offsets contribute 1e-8, giving the value 10 a weight
+    # of only 1e-16. A one-ULP error along the third axis must not let
+    # the opposite corner dominate the finite-weight normalization.
+    data = np.full((2, 2, 2), np.nan, np.float32)
+    data[0, 0, 0], data[1, 1, 1] = 1000., 10.
+    for array in (data, data.transpose(2, 0, 1)):
+        coords = np.full((3, 4), 1e-8)
+        coords[axis] = [1., np.nextafter(1., 0.), 1. - 1e-13, 1. - 1e-7]
+        sampled = sample_volume(array, *coords)
+        np.testing.assert_array_equal(sampled[:3], [10.] * 3)
+        assert sampled[3] > 999  # A resolvable third-axis offset must still contribute.
+        assert np.isnan(sample_volume(array, *coords, renormalize_missing=False)).all()
+        transform = np.eye(4)
+        transform[:3, 3] = coords[:, 1]
+        assert sample_matrix(array, transform, (1, 1)).item() == 10.
+
+
 def test_finite_coordinate_does_not_change_when_another_ray_contains_padding():
     from isotome_core.volume_sampling import sample_volume
 

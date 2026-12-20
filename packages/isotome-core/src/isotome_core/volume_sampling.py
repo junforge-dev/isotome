@@ -125,12 +125,19 @@ def sample_volume(
         sampled[~valid] = np.nan
         return np.ascontiguousarray(sampled)
 
-    # Missing/non-finite neighbours retain the original finite-weight
-    # renormalization; they must not turn valid tissue into black holes.
-    # A strict sample must also ignore a missing corner with zero weight.
-    # Test support per axis, without rounding the interpolation weights.
-    # A small product of three genuine subvoxel offsets still counts.
-    support = np.zeros_like(slices, dtype=bool)
+    # Decide which neighbours contribute per axis. Two genuine subvoxel
+    # offsets can have a product smaller than a single coordinate's roundoff.
+    axes = (slice_weight, row_weight, column_weight)
+    support = tuple((1 - w > INDEX_ROUNDOFF, w > INDEX_ROUNDOFF) for w in axes)
+
+    def contributes(i):
+        return support[0][i >> 2] & support[1][(i >> 1) & 1] & support[2][i & 1]
+
+    complete = np.ones_like(slices, dtype=bool)
+    for index, value in enumerate(values):
+        complete &= np.isfinite(value) | ~contributes(index)
+    if not renormalize_missing:
+        valid &= complete
     numerator = np.zeros_like(slices, dtype=np.float64)
     denominator = np.zeros_like(slices, dtype=np.float64)
     for index, value in enumerate(values):
@@ -138,17 +145,17 @@ def sample_volume(
         wr = row_weight if index & 2 else 1 - row_weight
         wc = column_weight if index & 1 else 1 - column_weight
         weight = ws * wr * wc
-        contributes = (ws > INDEX_ROUNDOFF) & (wr > INDEX_ROUNDOFF) & (wc > INDEX_ROUNDOFF)
-        finite_value = np.isfinite(value)
+        supported = np.isfinite(value)
         if renormalize_missing:
-            support |= finite_value & contributes
-        else:
-            valid &= finite_value | ~contributes
-        supported = finite_value & (weight > 0)
+            # Preserve the unrounded interpolation on complete neighbourhoods,
+            # even within a batch containing padding. At missing samples, use
+            # identical support for the numerator and denominator, so dividing
+            # by a tiny total cannot amplify a spurious corner.
+            supported &= complete | contributes(index)
         numerator += np.where(supported, value, 0) * weight
         denominator += np.where(supported, weight, 0)
     sampled = np.full(slices.shape, np.nan, dtype=np.float32)
-    np.divide(numerator, denominator, out=sampled, where=support if renormalize_missing else valid)
+    np.divide(numerator, denominator, out=sampled, where=denominator > 0)
 
     # Volume 之外的位置保留为缺失模态值；apply_window 会将其显示为背景。
     sampled[~valid] = np.nan
