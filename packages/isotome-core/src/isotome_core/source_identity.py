@@ -108,9 +108,37 @@ def _same_open_file(info, stream) -> bool:
     return samestat(info, fstat(stream.fileno()))
 
 
+def _windows_path_stat(path: Path):
+    """Query the live path independently of the handle used to read pixels."""
+    from _winapi import CloseHandle, CreateFile, NULL, OPEN_EXISTING
+    from msvcrt import open_osfhandle
+
+    # The Windows path-stat call can stall on large captures. Ask only for
+    # attributes, sharing read, write and delete. Use Python's own conversion
+    # for file IDs and nanosecond timestamps, as in the original scan.
+    stat_fd, close_fd, flags = os.fstat, os.close, os.O_RDONLY
+    handle = CreateFile(str(path), 0, 0x7, NULL, OPEN_EXISTING, 0, NULL)
+    try:
+        fd = open_osfhandle(handle, flags)
+    except BaseException:
+        CloseHandle(handle)
+        raise
+    try:
+        return stat_fd(fd)
+    finally:
+        close_fd(fd)  # The descriptor owns the native handle after adoption.
+
+
 def file_revision(path: Path, *, stream=None) -> FileRevision:
     """Changes to contents must invalidate caches even if size and mtime are restored."""
-    info = path.stat()
+    if stream is not None and os.name == "nt":
+        try:
+            info = _windows_path_stat(path)
+        except (AttributeError, ImportError, OSError):
+            # Alternative runtimes and volumes may lack an attribute-only query.
+            info = path.stat()
+    else:
+        info = path.stat()
     if stream is not None and not _same_open_file(info, stream):
         raise IsotomeValueError("results.changedSource")
     change = info.st_ctime_ns

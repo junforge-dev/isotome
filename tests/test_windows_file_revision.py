@@ -151,3 +151,81 @@ def test_no_journal_rehashes_from_start_and_can_cancel_mid_read(tmp_path, monkey
         with render_cancellation(StopAfterOneBlock()), pytest.raises(InterruptedError):
             source_identity.file_revision(path, stream=stream)
         assert stream.tell() == 6
+
+
+@pytest.mark.parametrize("case", ["same", "different", "open-failed", "descriptor-failed", "stat-failed"])
+def test_same_frame_can_check_path_metadata_without_another_data_reader(monkeypatch, case):
+    """The current path is queried afresh, independently of the frame reader."""
+    from pathlib import Path
+
+    path = Path("position.dcm")
+    device, inode = (1 << 63) + 2, (1 << 111) + 123
+    info = SimpleNamespace(st_dev=device, st_ino=inode, st_size=72, st_ctime_ns=9, st_mtime_ns=10)
+    opened, closed, ordinary = [], [], []
+    reader = SimpleNamespace(fileno=lambda: 19)
+
+    def open_file(name, access, share, security, disposition, flags, template):
+        assert (name, access, share, security, disposition, flags, template) == (str(path), 0, 7, 0, 3, 0, 0)
+        if case == "open-failed":
+            raise OSError()
+        opened.append(71)
+        return 71
+
+    def adopt(handle, flags):
+        assert (handle, flags) == (71, 0)
+        if case == "descriptor-failed":
+            raise OSError()
+        return 13
+
+    def attribute_stat(fd):
+        assert fd == 13
+        if case == "stat-failed":
+            raise OSError()
+        return info
+
+    def path_stat(current):
+        ordinary.append(current)
+        return info
+
+    def reader_stat(fd):
+        assert fd == 19 and case == "different"
+        return SimpleNamespace(st_dev=device, st_ino=123)
+
+    fake = SimpleNamespace(CreateFile=open_file, CloseHandle=closed.append, NULL=0, OPEN_EXISTING=3)
+    monkeypatch.setitem(sys.modules, "_winapi", fake)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(open_osfhandle=adopt))
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(
+        name="nt", O_RDONLY=0, fstat=attribute_stat, close=closed.append))
+    monkeypatch.setattr(source_identity, "fstat", reader_stat)
+    monkeypatch.setattr(source_identity, "_windows_file_id", lambda _: (device, 123 if case == "different" else inode))
+    monkeypatch.setattr(source_identity, "_windows_change", lambda _: (999, 123))
+    with monkeypatch.context() as m:
+        m.setattr(Path, "stat", path_stat)
+        for _ in range(2):
+            if case == "different":
+                with pytest.raises(ValueError, match="results.changedSource"):
+                    source_identity.file_revision(path, stream=reader)
+            else:
+                assert source_identity.file_revision(path, stream=reader) == (
+                    str(path), device, inode, 72, 10, (999, 123))
+    assert ordinary == ([path, path] if case.endswith("failed") else [])
+    assert opened == ([] if case == "open-failed" else [71, 71])
+    assert closed == ([] if case == "open-failed" else [71, 71] if case == "descriptor-failed" else [13, 13])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires a real Win32 filesystem")
+def test_windows_metadata_handle_matches_the_scan_and_releases_renamed_files(tmp_path):
+    path = tmp_path / "color 照片.dcm"
+    path.write_bytes(b"native frame")
+    for index in range(3):
+        expected = path.stat()
+        actual = source_identity._windows_path_stat(path)
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns"):
+            assert getattr(actual, field) == getattr(expected, field)
+        moved = path.with_name(f"changed-{index}.dcm")
+        path.rename(moved)
+        path.write_bytes(moved.read_bytes())
+        with moved.open("rb") as reader, pytest.raises(ValueError):
+            source_identity.file_revision(path, stream=reader)
+        moved.unlink()
+    path.unlink()
