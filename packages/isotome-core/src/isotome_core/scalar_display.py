@@ -68,9 +68,15 @@ def resample_display(frame, width, height):
     rows, columns = pixels.shape
     x = np.clip((np.arange(width)+.5)*columns/width-.5,0,columns-1)
     y = np.clip((np.arange(height)+.5)*rows/height-.5,0,rows-1)
-    x0, y0 = x.astype(int), y.astype(int)
+    x0, y0 = x.astype(np.intp), y.astype(np.intp)
     x1, y1 = np.minimum(x0+1,columns-1), np.minimum(y0+1,rows-1)
     wx, wy = (x-x0).astype(np.float32), (y-y0).astype(np.float32)
+    wx_left = 1 - wx
+    # One linear gather is substantially cheaper than a pair of broadcast
+    # indices on a native plane. Never flatten a strided view by copying it.
+    flat = None
+    if type(pixels) is np.ndarray and pixels.dtype == np.float32 and pixels.flags.c_contiguous:
+        flat = pixels.reshape(-1)
     out = np.empty((height,width),dtype=np.uint8)
     binary = frame.voi_lut_function == "LINEAR" and frame.window.width <= 1
     # Interpolate signed distance to the threshold so a flat patch exactly
@@ -82,14 +88,22 @@ def resample_display(frame, width, height):
         wy_chunk = wy[start:end,None]
         values = np.zeros((end-start,width),dtype=np.float64 if binary else np.float32)
         coverage = np.zeros_like(values)
-        for sample, weight in ((pixels[a,x0],(1-wy_chunk)*(1-wx)),
-                               (pixels[a,x1],(1-wy_chunk)*wx),
-                               (pixels[b,x0],wy_chunk*(1-wx)),(pixels[b,x1],wy_chunk*wx)):
+        # Materialize one neighbour at a time. Keep the original products
+        # and addition order, including for narrow windows near a threshold.
+        wy_top = 1 - wy_chunk
+        for iy, ix, dy, dx in ((a, x0, wy_top, wx_left), (a, x1, wy_top, wx),
+                               (b, x0, wy_chunk, wx_left), (b, x1, wy_chunk, wx)):
+            sample = flat[iy * columns + ix] if flat is not None else pixels[iy, ix]
+            weight = dy * dx
             valid = np.isfinite(sample)
             if binary:
                 sample = sample.astype(np.float64) - (frame.window.center - 0.5)
-            values += np.where(valid,sample,0)*weight
-            coverage += valid*weight
+            if flat is not None and valid.all():
+                values += sample * weight
+                coverage += weight
+            else:
+                values += np.where(valid, sample, 0) * weight
+                coverage += valid * weight
         values[coverage < .99999] = np.nan
         out[start:end] = DicomLoader.apply_window(
             values, window, frame.inverted, minimum_width=1e-9,
