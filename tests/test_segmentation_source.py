@@ -37,6 +37,83 @@ def source_files(tmp_path):
     return paths[::-1], series
 
 
+def test_opposite_errors_cannot_cancel_at_diagonal_corners():
+    from isotome_core.segmentation_masks import native_mask_mapping
+
+    axes = np.array([[0., 0.], [0., -1.], [1., 0.]])
+    start = np.array([0., 512., 0.])
+    shape = (513, 513)
+    mapped = native_mask_mapping(start, axes, shape, step_tolerance=1e-5)
+    assert np.array_equal(mapped[0], start) and np.array_equal(mapped[1], axes)
+    axes[0] = [4e-6, -4e-6]
+    assert native_mask_mapping(start, axes, shape, step_tolerance=1e-5) is None
+
+
+@pytest.fixture
+def wide_source(source_files):
+    paths, uid = source_files
+    for path in paths:
+        ds = pydicom.dcmread(path)
+        ds.Columns = 8192
+        ds.PixelData = np.zeros((ds.Rows, ds.Columns), dtype="<i2").tobytes()
+        ds.save_as(path, enforce_file_format=True)
+    return load_segmentation_source(paths, series_uid=uid)
+
+
+@pytest.mark.parametrize("kind,drift_per_column", [("nrrd", .00009), ("dicom", .000009)])
+def test_native_mask_alignment_checks_far_edge_not_just_origin_and_step(
+    tmp_path, wide_source, kind, drift_per_column
+):
+    from isotome_core.nrrd_exchange import read_segmentation as read_nrrd_mask, write_nrrd
+
+    src = wide_source
+    mask = np.zeros(src.volume.modality_pixels.shape, dtype=np.uint8)
+    mask[1, 2, -1] = 1
+    if kind == "dicom":
+        record, evaluation = mask_record(src.volume, mask.astype(bool), [0, 0, 0], name="Edge")
+        item = dicom_results.SegmentResult(record, evaluation, src.instances)
+        seg, _ = dicom_results.build_segmentation(item, {})
+
+    def load(delta):
+        if kind == "nrrd":
+            affine = src.volume.geometry.voxel_to_patient.copy()
+            affine[:3, 2] *= 1 + delta
+            write_nrrd(tmp_path / "edge.nrrd", mask, affine)
+            return read_nrrd_mask(tmp_path / "edge.nrrd", src.volume)
+        measures = seg.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence[0]
+        measures.PixelSpacing = [1, 1 + delta]
+        seg.save_as(tmp_path / "edge.dcm", enforce_file_format=True)
+        return read_segmentation(tmp_path / "edge.dcm", src.volume, src.instances)
+
+    # Allow harmless decimal roundoff, but don't snap a shifted far edge to a voxel.
+    records, _ = load(.00000005)
+    assert np.array_equal(records[0]["mask_offset"], [1, 2, 8191])
+    with pytest.raises(ValueError):
+        load(drift_per_column)
+
+
+@pytest.mark.parametrize("route", ["evaluate", "dicom", "nrrd"])
+def test_mismatched_mask_grid_cannot_be_reused_or_exported(tmp_path, wide_source, route):
+    from isotome_core.nrrd_exchange import write_segmentation
+    from isotome_core.segmentation_masks import evaluate_mask
+
+    volume = wide_source.volume
+    record, evaluation = mask_record(volume, np.ones((1, 1, 1), bool), [1, 2, 8191], name="Edge")
+    shifted = replace(volume.geometry, column_spacing=1.000009)
+    record["mask_affine"] = shifted.voxel_to_patient
+    evaluation = replace(evaluation, geometry=shifted)
+    with pytest.raises(ValueError):
+        if route == "evaluate":
+            evaluate_mask(volume, record)
+        elif route == "nrrd":
+            write_segmentation(tmp_path / "bad.nrrd", volume, [record], {record["id"]: evaluation})
+        else:
+            item = dicom_results.SegmentResult(record, evaluation, wide_source.instances)
+            dicom_results.write_results(tmp_path, segments=[item], report=False)
+    assert not list(tmp_path.glob("*voxplane-results-*"))
+    assert not (tmp_path / "bad.nrrd").exists()
+
+
 def test_registered_source_and_sparse_refs_select_complete_native_grid(source_files):
     paths, uid = source_files
     ref = pydicom.dcmread(paths[1], stop_before_pixels=True).SOPInstanceUID

@@ -1,5 +1,6 @@
 """Persistent binary masks on the original DICOM grid, independent of thresholds."""
 
+from itertools import product
 from math import prod
 from numbers import Integral
 from uuid import uuid4
@@ -10,6 +11,45 @@ from isotome_core.mpr_voi import VoiEvaluation, VoiRegion
 from isotome_core.freehand_roi import simple_polygon, polygon_mask, roi_outline
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.messages import message as _msg
+
+
+def mask_extent_aligned(origin_delta, step_delta, shape):
+    """Bound index error over the whole labelmap, in source voxel units."""
+    # Each component of affine drift attains its extrema at the corners.
+    corners = np.array(list(product(*((0, length - 1) for length in shape)))).T
+    error = origin_delta[:, None] + step_delta @ corners
+    return bool(np.all(np.abs(error) <= 1e-3))
+
+
+def mask_grid_matches(geometry, affine):
+    """Stored mask offsets refer to the full, unpermuted source lattice."""
+    reference = geometry.voxel_to_patient
+    if not np.isfinite(affine).all():
+        return False
+    if np.array_equal(affine, reference):
+        return True
+    if not np.allclose(affine, reference, atol=1e-5, rtol=0):
+        return False
+    delta = geometry.patient_to_voxel @ (affine - reference)
+    return mask_extent_aligned(
+        delta[:3, 3], delta[:3, :3], (geometry.slice_count, geometry.rows, geometry.columns)
+    )
+
+
+def native_mask_mapping(origin, steps, shape, *, step_tolerance):
+    """Return a lossless index mapping for a SEG plane or NRRD labelmap, if aligned."""
+    axes = np.rint(steps)
+    start = np.rint(origin)
+    if (
+        not np.isfinite(origin).all()
+        or not np.isfinite(steps).all()
+        or not np.array_equal(axes.T @ axes, np.eye(len(shape)))
+        or not np.allclose(steps, axes, atol=step_tolerance, rtol=0)
+    ):
+        return None
+    if not mask_extent_aligned(origin - start, steps - axes, shape):
+        return None
+    return start.astype(int), axes.astype(int)
 
 
 def evaluate_mask(volume, record):
@@ -25,7 +65,7 @@ def evaluate_mask(volume, record):
         or np.any(offset < 0)
         or np.any(offset + mask.shape > volume.modality_pixels.shape)
         or affine.shape != (4, 4)
-        or not np.allclose(affine, volume.geometry.voxel_to_patient, atol=1e-5, rtol=0)
+        or not mask_grid_matches(volume.geometry, affine)
     ):
         raise ValueError(_msg("results.geometryMismatch"))
     pixels = volume.modality_pixels[

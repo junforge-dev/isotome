@@ -23,6 +23,7 @@ from pydicom.sr.codedict import codes
 from pydicom.uid import UID, generate_uid
 
 from isotome_core.messages import message as _msg
+from isotome_core.segmentation_masks import mask_extent_aligned
 from isotome_core.source_identity import check_frame_identity, file_revision
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.model.measure import (
@@ -284,6 +285,9 @@ def build_segmentation(result, cache, number=1, *, additional=(), product_name="
         *geometry.column_index_direction_patient,
         *geometry.row_index_direction_patient,
     )
+    inverse = geometry.patient_to_voxel
+    # DICOM direction cosines follow column then row. Volume indices are z, y, x.
+    expected_steps = np.eye(3)[:, [2, 1]]
     for instance in result.instances:
         frame = _frame_header(instance, cache)
         if (
@@ -301,10 +305,13 @@ def build_segmentation(result, cache, number=1, *, additional=(), product_name="
             or (frame.Rows, frame.Columns) != (geometry.rows, geometry.columns)
         ):
             raise ValueError(_msg("results.geometryMismatch"))
-        index = geometry.patient_to_voxel @ [*map(float, frame.ImagePositionPatient), 1]
+        index = inverse @ [*map(float, frame.ImagePositionPatient), 1]
         k = round(float(index[0]))
+        axes = np.asarray(frame.ImageOrientationPatient, float).reshape(2, 3).T
+        steps = inverse[:3, :3] @ (axes * np.asarray(frame.PixelSpacing, float)[::-1])
         if (
-            not np.allclose(index[:3], [k, 0, 0], atol=1e-3)
+            not mask_extent_aligned(index[:3] - (k, 0, 0), steps - expected_steps,
+                                    (geometry.columns, geometry.rows))
             or k in frames
             or not 0 <= k < geometry.slice_count
         ):
