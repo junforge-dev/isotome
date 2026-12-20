@@ -173,6 +173,9 @@ class DicomSeriesRecord:
 
     # Empty when START frames lack a single comparable decay reference.
     pet_series_start: str = ""
+    # Body and file-meta SOP identities of damaged siblings in this source series.
+    # Gaps cannot be inferred reliably from slice spacing alone.
+    unreadable_instances: tuple[tuple[str, str], ...] = ()
 
     @property
     def dicom_file_count(self) -> int:
@@ -216,7 +219,7 @@ class DicomSeriesRecord:
 
     @property
     def supports_four_d(self) -> bool:
-        if len(self.phases) < 2 or any(i.image_facts for i in self.instances):
+        if self.unreadable_instances or len(self.phases) < 2 or any(i.image_facts for i in self.instances):
             return False
         instances = (i for phase in self.phases for i in phase.instances)
         if self.modality.upper() == "CT":
@@ -287,6 +290,11 @@ class DicomFolderScanSnapshot:
     incoming_series_uids: frozenset[str] | None = None
     # Subset of skipped files that are readable copies within the same batch.
     duplicate_file_count: int = 0
+    # Disjoint subset of skipped files with unreadable DICOM headers.
+    unreadable_file_count: int = 0
+    # Study, series, SOP and file-meta SOP for incremental imports where no
+    # readable sibling from this series was included in the incoming batch.
+    unreadable_sources: frozenset[tuple[str, str, str, str]] = frozenset()
 
 @dataclass(frozen=True, slots=True)
 class SeriesDisplayMeta:

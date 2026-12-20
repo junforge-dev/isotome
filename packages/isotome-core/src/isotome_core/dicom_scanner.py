@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from isotome_core.messages import message as _msg
+import errno
 from math import dist
 import os
 import re
@@ -322,18 +323,111 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
     )
 
 
-def _read_frames(file_path):
+class _UnreadableHeader(Exception):
+    """The source could not be read. No part of it can enter the frame index."""
+
+    def __init__(self, group=None, identity=None):
+        super().__init__()
+        self.group = group
+        self.identity = identity
+
+
+def _header_failure(dataset, errors):
+    # Only re-read individual identity fields from the in-memory header. A
+    # broken tag must not leak its payload, name or path into an error message.
+    def uid(source, name):
+        try:
+            value = source.get(name) if source is not None else None
+        except errors as exc:
+            if isinstance(exc, OSError) and _system_failure(exc):
+                raise
+            return ""
+        if not isinstance(value, str) or len(value) > 128:
+            return ""
+        value = value.strip()
+        return value if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value) else ""
+
+    series = uid(dataset, "SeriesInstanceUID")
+    if not series:
+        return _UnreadableHeader()
+    group = uid(dataset, "StudyInstanceUID"), series
+    sop = uid(dataset, "SOPInstanceUID")
+    media = uid(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID")
+    return _UnreadableHeader(group, (sop or media, media or sop))
+
+
+def _system_failure(exc):
+    return isinstance(exc, InterruptedError) or exc.errno in (errno.ENOMEM, errno.EMFILE, errno.ENFILE)
+
+
+def _verify_scan_revision(file_path, revision):
+    try:
+        current = file_revision(file_path)
+    except OSError as exc:
+        if _system_failure(exc):
+            raise
+        raise IsotomeValueError("results.changedSource") from exc
+    if current != revision:
+        raise IsotomeValueError("results.changedSource")
+
+
+def _read_frames(file_path, *, validate_payload=None):
     import pydicom
-    from isotome_core.enhanced_frames import is_enhanced_image, is_enhanced_ct, frame_metadata, dimension_indices
-    from isotome_core.ct import ct_frame_group
+    from struct import error as StructError
+    from zlib import error as DeflateError
+
     try:
         revision = file_revision(file_path)
-        dataset = pydicom.dcmread(file_path, stop_before_pixels=True)
-    except Exception:
+    except OSError as exc:
+        if _system_failure(exc):
+            raise
+        raise _UnreadableHeader from exc
+    # pydicom decodes VRs and nested sequences on first access, after dcmread.
+    # Keep this boundary inside one source, never around identity/series merging.
+    dataset = None
+    errors = (OSError, EOFError, StructError, DeflateError, pydicom.errors.BytesLengthException,
+              NotImplementedError, ValueError, OverflowError)
+    try:
+        if validate_payload is None:
+            dataset = pydicom.dcmread(file_path, stop_before_pixels=True)
+        else:
+            # Completed network transfers can verify the pixel element framing
+            # on the same stream. Local browsing still reads only metadata.
+            with file_path.open("rb") as stream:
+                dataset = pydicom.dcmread(stream, stop_before_pixels=True)
+                validate_payload(stream, dataset)
+        _verify_scan_revision(file_path, revision)
+        return _expand_frames(file_path, dataset, revision)
+    except pydicom.errors.InvalidDicomError:
+        _verify_scan_revision(file_path, revision)
         return ()
-    if revision != file_revision(file_path):
-        raise IsotomeValueError("results.changedSource")
+    except IsotomeValueError:
+        raise
+    except errors as exc:
+        if isinstance(exc, OSError) and _system_failure(exc):
+            raise
+        # A concurrent rewrite can also present as a malformed header.
+        _verify_scan_revision(file_path, revision)
+        raise _header_failure(dataset, errors) from exc
+
+
+def _expand_frames(file_path, dataset, revision):
+    from isotome_core.enhanced_frames import is_enhanced_image, is_enhanced_ct, frame_metadata, dimension_indices
+    from isotome_core.ct import ct_frame_group
+
+    # Explicit VR files can claim a number in place of a multi-valued string
+    # or sequence. Do not let malformed structure turn into a Python type error.
+    keys = dataset.keys()
+    for tag, vr in ((0x00080008, "CS"), (0x00189364, "SQ"), (0x00286100, "SQ")):
+        if tag in keys and dataset[tag].VR != vr:
+            raise ValueError("Invalid image type or sequence VR")
     base = _read_instance(file_path, dataset, revision=revision)
+    if base is None or not base.rows or not base.columns:
+        # Part 10 file meta alone can survive truncation. Non-image objects
+        # such as reports do not need a pixel matrix and remain inspectable.
+        sop = dataset.get("SOPClassUID") or getattr(dataset.file_meta, "MediaStorageSOPClassUID", None)
+        if getattr(sop, "name", "").endswith("Image Storage"):
+            raise ValueError("Missing image identity or matrix")
     if base is None:
         return ()
     if not is_enhanced_image(dataset):
@@ -689,7 +783,8 @@ def _link_cross_series_phases(
 
         for original_series in series_records:
             series_uid = original_series.series_instance_uid
-            if original_series.modality.upper() == "MR" or series_uid in linked_uids:
+            if (original_series.unreadable_instances or original_series.modality.upper() == "MR"
+                    or series_uid in linked_uids):
                 continue
 
             if original_series.modality.upper() == "CT":
@@ -909,7 +1004,7 @@ def _matches_expected_phase_count(
 def _build_series_from_map(
     series_map: dict[tuple[str, str], list[DicomInstanceMeta]],
     *,
-    link_cross_series: bool = True, saved_ct_phases=(),
+    link_cross_series: bool = True, saved_ct_phases=(), unreadable=None,
 ) -> list[DicomSeriesRecord]:
     from isotome_core.mr import split_mr_series
     from isotome_core.ct import split_ct_series
@@ -917,23 +1012,33 @@ def _build_series_from_map(
     for instances in series_map.values():
         require_consistent_series(instances)
     series = []
-    for instances in series_map.values():
+    for group, instances in series_map.items():
+        missing = unreadable.get(group) if unreadable else None
         if any(i.image_facts for i in instances):
-            series.append(_build_series_record(instances))
+            records = [_build_series_record(instances)]
         elif instances[0].modality.upper() == "CT":
             records = split_ct_series(instances, _build_series_record)
-            series.extend(_link_internal_ct(records) if link_cross_series else records)
+            if link_cross_series and not missing:
+                records = _link_internal_ct(records)
         else:
-            series.extend(split_mr_series(instances, _build_series_record))
+            records = split_mr_series(instances, _build_series_record)
+        if missing:
+            # Never infer a temporal peer or reconstruct through a known gap.
+            identities = tuple(sorted(missing))
+            series.extend(replace(s, unreadable_instances=identities, phases=(), phase_source_keyword=None)
+                          for s in records)
+        else:
+            series.extend(records)
     return (
         _link_cross_series_phases(series, saved_ct_phases=saved_ct_phases)
         if link_cross_series
         else series
     )
 
+
 class DicomFolderScanner:
     def scan(self, folder_path, *, cancelled=lambda: False,
-             can_publish=lambda: True) -> Iterator[DicomFolderScanSnapshot]:
+             can_publish=lambda: True, validate_payload=None) -> Iterator[DicomFolderScanSnapshot]:
         folder = Path(folder_path).expanduser()
         if not folder.exists():
             raise FileNotFoundError(f"Folder does not exist: {folder}")
@@ -942,20 +1047,38 @@ class DicomFolderScanner:
             raise NotADirectoryError(f"Path is not a folder: {folder}")
 
         yield from self.scan_files(_iter_visible_files(folder), folder=folder,
-                                   cancelled=cancelled, can_publish=can_publish)
+                                   cancelled=cancelled, can_publish=can_publish,
+                                   validate_payload=validate_payload)
 
     def scan_files(self, files, *, folder, cancelled=lambda: False,
                    snapshot_interval=0.0, can_publish=lambda: True,
                    progress=lambda processed, dicom, skipped: None,
-                   image_found=lambda path: None):
+                   image_found=lambda path: None, validate_payload=None):
         """Group a mixed file selection with the same spatial/4D rules as folders."""
         folder = Path(folder)
         total_file_count = 0
         skipped_file_count = 0
         duplicate_file_count = 0
+        unreadable_file_count = 0
+        unreadable = defaultdict(set)
         source_index = SourceFrameIndex()
         file_count = 0
         seen = set()
+
+        def snapshot(*, final):
+            return DicomFolderScanSnapshot(
+                folder=folder,
+                total_file_count=total_file_count,
+                dicom_file_count=file_count,
+                skipped_file_count=skipped_file_count,
+                duplicate_file_count=duplicate_file_count,
+                unreadable_file_count=unreadable_file_count,
+                unreadable_sources=frozenset((*group, *pair) for group, pairs in unreadable.items()
+                                             for pair in pairs),
+                series=_build_series_from_map(source_index.series_map(), link_cross_series=final,
+                                              unreadable=unreadable),
+            )
+
         last_snapshot = time.monotonic()
         for file_path in files:
             if cancelled():
@@ -966,7 +1089,19 @@ class DicomFolderScanner:
                 continue
             seen.add(resolved)
             total_file_count += 1
-            frames = _read_frames(file_path)
+            try:
+                frames = (_read_frames(file_path) if validate_payload is None
+                          else _read_frames(file_path, validate_payload=validate_payload))
+            except _UnreadableHeader as failure:
+                unreadable_file_count += 1
+                if failure.group:
+                    identities = unreadable[failure.group]
+                    if failure.identity in identities:
+                        # Two damaged sources can reuse both UIDs. No subsequent
+                        # single file can prove both gaps were repaired.
+                        identities.add(("", ""))
+                    identities.add(failure.identity)
+                frames = ()
             instance = frames[0] if frames else None
             if instance is not None:
                 image_found(file_path)
@@ -985,29 +1120,13 @@ class DicomFolderScanner:
             progress(total_file_count, file_count, skipped_file_count)
             if time.monotonic() - last_snapshot < snapshot_interval or not can_publish():
                 continue
-            yield DicomFolderScanSnapshot(
-                folder=folder,
-                total_file_count=total_file_count,
-                dicom_file_count=file_count,
-                skipped_file_count=total_file_count - file_count,
-                duplicate_file_count=duplicate_file_count,
-                series=_build_series_from_map(
-                    source_index.series_map(),
-                    link_cross_series=False,
-                ),
-            )
+            yield snapshot(final=False)
             # Start the interval after aggregation/consumer work, not before it.
             last_snapshot = time.monotonic()
 
         progress(total_file_count, file_count, skipped_file_count)
-        yield DicomFolderScanSnapshot(
-            folder=folder,
-            total_file_count=total_file_count,
-            dicom_file_count=file_count,
-            skipped_file_count=total_file_count - file_count,
-            duplicate_file_count=duplicate_file_count,
-            series=_build_series_from_map(source_index.series_map()),
-        )
+        yield snapshot(final=True)
+
 
 def _instance_sort_key(
     instance: DicomInstanceMeta,

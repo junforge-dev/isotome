@@ -115,6 +115,8 @@ class VolumeManager:
         phase_identifier: int | None = None,
     ) -> DicomVolume:
         check_render_cancelled()
+        if series.unreadable_instances:
+            raise VolumeBuildError(_msg("import.incompleteSeries"))
         instances = series.instances
         if phase_identifier is not None:
             phase = series.phase_by_identifier(phase_identifier)
@@ -194,6 +196,8 @@ class VolumeManager:
     ) -> PetGridPlan | None:
         """Validate native source geometry by default, or plan a derived PET grid."""
         from isotome_core.volume_view import validate_volume_series
+        if series.unreadable_instances:
+            raise VolumeBuildError(_msg("import.incompleteSeries"))
         cls._validate_instances(series.instances)
         if any(i.image_facts for i in series.instances):
             raise VolumeBuildError(_msg("basic.twoDOnly"))

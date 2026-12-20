@@ -1,0 +1,252 @@
+"""An unreadable header is not an ordinary duplicate or a series merge conflict."""
+import shutil
+
+import pydicom
+import pytest
+
+from isotome_core import dicom_scanner
+from isotome_core.errors import IsotomeValueError
+from isotome_core.series_import import merge_import_snapshot
+from isotome_pacs.client import PacsError
+from tests.test_pacs_completed_scan import LocalClient, receive
+from tests.test_source_integrity import scan, write_ct
+
+
+def damage(path, field):
+    if field == 'deflate':
+        ds = pydicom.dcmread(path)
+        ds.file_meta.TransferSyntaxUID = pydicom.uid.DeflatedExplicitVRLittleEndian
+        ds.save_as(path, enforce_file_format=True)
+        data = path.read_bytes()
+        # Preserve the Part 10 header and its explicit file meta group.
+        offset = 144 + int.from_bytes(data[140:144], 'little')
+        path.write_bytes(data[:offset] + b'\xff' * 12)
+        return path
+    data = path.read_bytes()
+    # DICOM tags are converted lazily, after dcmread(stop_before_pixels=True).
+    row = b'\x28\x00\x10\x00US\x02\x00\x04\x00'
+    assert data.count(row) == 1
+    replacements = {
+        'vr': row.replace(b'US', b'XX'),
+        'length': row[:6] + b'\x01\x00\x04',
+        'numeric': b'\x28\x00\x08\x00IS\x04\x00inf ' + row,
+        'sequence': row[:4] + b'SQ\x00\x00\x02\x00\x00\x00aa',
+    }
+    path.write_bytes(data.replace(row, replacements[field]))
+    return path
+
+
+@pytest.mark.parametrize('field', ['vr', 'length', 'numeric', 'sequence', 'deflate'])
+def test_mixed_scan_preserves_good_files_and_counts_unreadable_headers(tmp_path, field):
+    first = write_ct(tmp_path / 'first', 0)
+    broken = damage(write_ct(tmp_path / 'broken', 1), field)
+    second = write_ct(tmp_path / 'second', 0, series='2.25.17')
+    copy = tmp_path / 'copy'
+    shutil.copyfile(first, copy)
+    other = tmp_path / 'other'
+    other.write_bytes(b'ordinary non-DICOM file')
+    progress, found = [], []
+    snapshots = list(dicom_scanner.DicomFolderScanner().scan_files(
+        [first, broken, other, copy, second], folder=tmp_path,
+        progress=lambda *counts: progress.append(counts), image_found=found.append))
+    assert found == [first, copy, second]
+    assert progress[-1] == (5, 2, 3)
+    assert [s.unreadable_file_count for s in snapshots] == [0, 1, 1, 1, 1, 1]
+    result = merge_import_snapshot(snapshots[-1], {})
+    assert (result.dicom_file_count, result.skipped_file_count) == (2, 3)
+    assert (result.unreadable_file_count, result.duplicate_file_count) == (1, 1)
+    assert {i.path for s in result.series for i in s.instances} == {first, second}
+    assert scan([broken]).unreadable_file_count == 1
+
+
+def test_conflicts_after_bad_header_still_reject_batch(tmp_path):
+    paths = [write_ct(tmp_path / 'first', 0),
+             damage(write_ct(tmp_path / 'broken', 1), 'length'),
+             write_ct(tmp_path / 'other', 2, patient='different')]
+    with pytest.raises(IsotomeValueError, match='import.conflictingSeries'):
+        scan(paths)
+
+
+@pytest.mark.parametrize('field', ['vr', 'deflate'])
+def test_changed_source_is_not_a_header_error(tmp_path, monkeypatch, field):
+    path = damage(write_ct(tmp_path / 'file', 0), field)
+    revisions = iter(('before', 'after'))
+    monkeypatch.setattr(dicom_scanner, 'file_revision', lambda _: next(revisions))
+    with pytest.raises(IsotomeValueError, match='results.changedSource'):
+        scan([path])
+
+
+@pytest.mark.parametrize('problem', [MemoryError(), RuntimeError('internal'), IsotomeValueError('bad.source')])
+@pytest.mark.parametrize('reader', [pydicom, dicom_scanner])
+def test_non_parse_errors_are_not_silenced(tmp_path, monkeypatch, problem, reader):
+    path = write_ct(tmp_path / 'file', 0)
+
+    def fail(*args, **kwargs):
+        raise problem
+
+    monkeypatch.setattr(reader, 'dcmread' if reader is pydicom else '_read_instance', fail)
+    with pytest.raises(type(problem)) as caught:
+        scan([path])
+    assert caught.value is problem
+
+
+def test_incomplete_pacs_transfer_is_still_atomic(tmp_path):
+    class BrokenClient(LocalClient):
+        def download_instance(self, study, series, sop, path):
+            super().download_instance(study, series, sop, path)
+            if sop == 5:
+                damage(path, 'vr')
+
+    with pytest.raises(PacsError):
+        receive(BrokenClient(), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_evenly_spaced_survivors_never_become_a_complete_volume(tmp_path):
+    from dataclasses import replace
+    from isotome_core.volume_manager import VolumeBuildError, VolumeManager
+
+    paths = [write_ct(tmp_path / f'slice-{z}', z) for z in range(5)]
+    values = [path.read_bytes() for path in paths]
+    other = [write_ct(tmp_path / f'other-{z}', z, series='2.25.19') for z in range(3)]
+    damage(paths[1], "vr")
+    damage(paths[3], "length")
+    # The three survivors are perfectly regular at twice the actual spacing.
+    result = merge_import_snapshot(scan([*paths, *other]), {})
+    assert result.unreadable_file_count == 2
+    base = {s.series_instance_uid: s for s in result.series}
+    series = base['2.25.15']
+    assert [i.instance_number for i in series.instances] == [1, 3, 5]
+    assert len(series.unreadable_instances) == 2
+    assert not base['2.25.19'].unreadable_instances
+    manager = VolumeManager()
+    manager.get_or_build(base['2.25.19'])
+    # Warming a previous partial grid must not bypass the new guard.
+    manager.get_or_build(replace(series, unreadable_instances=()))
+    for validate in (manager.plan_reconstruction, manager.validate_reconstruction_grid, manager.get_or_build):
+        with pytest.raises(VolumeBuildError) as caught:
+            validate(series)
+        assert caught.value.args[0].key == 'import.incompleteSeries'
+
+    for z, remaining in ((1, 1), (3, 0)):
+        paths[z].write_bytes(values[z])
+        merged = merge_import_snapshot(scan([paths[z]]), base)
+        updated, = merged.series
+        assert len(updated.unreadable_instances) == remaining
+        base[updated.series_instance_uid] = updated
+    assert len(updated.instances) == 5
+    manager.get_or_build(updated)
+
+
+@pytest.mark.parametrize('case', ['only_meta', 'before_rows', 'invalid_sequence_vr', 'invalid_image_type'])
+def test_partial_part10_or_malformed_field_is_not_an_imported_image(tmp_path, case):
+    good = write_ct(tmp_path / 'good', 0)
+    partial = write_ct(tmp_path / 'incomplete', 1)
+    raw = partial.read_bytes()
+    if case == 'only_meta':
+        partial.write_bytes(raw[:144 + int.from_bytes(raw[140:144], 'little')])
+    elif case == 'before_rows':
+        partial.write_bytes(raw[:raw.index(b'\x28\x00\x10\x00US')])
+    else:
+        ds = pydicom.dcmread(partial)
+        ds.add_new(0x00189364 if case == 'invalid_sequence_vr' else 0x00080008, 'US', 1)
+        ds.save_as(partial, enforce_file_format=True)
+    result = scan([good, partial])
+    assert result.dicom_file_count == result.skipped_file_count == result.unreadable_file_count == 1
+    assert bool(result.series[0].unreadable_instances) == (case != 'only_meta')
+
+
+@pytest.mark.parametrize('problem', [InterruptedError(), OSError(12, 'out of memory'), OSError(24, 'file limit')])
+def test_system_failure_or_cancellation_stops_the_scan(tmp_path, problem, monkeypatch):
+    path = write_ct(tmp_path / 'source', 0)
+
+    def fail(*args, **kwargs):
+        raise problem
+
+    monkeypatch.setattr(pydicom, 'dcmread', fail)
+    with pytest.raises(type(problem)) as caught:
+        scan([path])
+    assert caught.value is problem
+
+
+@pytest.mark.parametrize('with_other', [False, True])
+def test_bad_only_append_invalidates_matching_series_and_keeps_other_studies(tmp_path, with_other):
+    paths = [write_ct(tmp_path / f'slice-{z}', z) for z in range(5)]
+    current, = scan(paths[::2]).series
+    damaged = [damage(path, 'vr') for path in paths[1::2]]
+    other = write_ct(tmp_path / 'other', 0, series='2.25.101', study='2.25.102')
+    inputs = [*damaged, other] if with_other else damaged
+    result = merge_import_snapshot(scan(inputs), {current.series_instance_uid: current})
+    by_uid = {s.series_instance_uid: s for s in result.series}
+    assert result.unreadable_file_count == 2
+    assert len(by_uid[current.series_instance_uid].unreadable_instances) == 2
+    assert by_uid[current.series_instance_uid].instances == current.instances
+    assert current.series_instance_uid not in result.incoming_series_uids
+    if with_other:
+        assert not by_uid['2.25.101'].unreadable_instances
+        assert result.incoming_series_uids == frozenset({'2.25.101'})
+    else:
+        assert result.dicom_file_count == 0
+        assert not result.incoming_series_uids
+
+
+def test_incremental_repair_does_not_relink_only_two_of_three_phases(tmp_path):
+    from tests.test_ct_domains import make_cycle
+    records = make_cycle(tmp_path, count=3, unit="HU")
+    assert all(len(s.phases) == 3 for s in records)
+    damaged = tmp_path / '2-1'
+    raw = damaged.read_bytes()
+    damaged.write_bytes(raw.replace(b'\x28\x00\x10\x00US', b'\x28\x00\x10\x00XX'))
+    snapshot = scan(sorted(tmp_path.iterdir()))
+    assert snapshot.unreadable_file_count == 1
+    assert len(snapshot.series) == 3 and not any(s.phases for s in snapshot.series)
+    damaged.write_bytes(raw)
+    fixed = merge_import_snapshot(scan([damaged]), {s.series_instance_uid: s for s in snapshot.series})
+    assert len(fixed.series) == 3
+    assert all(len(s.phases) == 3 and not s.unreadable_instances for s in fixed.series)
+
+
+def test_replaced_non_dicom_during_read_is_not_an_ordinary_skip(tmp_path, monkeypatch):
+    path = tmp_path / "file"
+    path.write_bytes(b'not dicom')
+    revisions = iter(('before', 'after'))
+    monkeypatch.setattr(dicom_scanner, 'file_revision', lambda _: next(revisions))
+    with pytest.raises(IsotomeValueError, match='results.changedSource'):
+        scan([path])
+
+
+@pytest.mark.parametrize('same_batch', [True, False])
+def test_matching_sop_is_not_proof_of_repair_when_different_files_reuse_it(tmp_path, same_batch):
+    paths = []
+    for z in range(5):
+        path = write_ct(tmp_path / f'slice-{z}', z)
+        ds = pydicom.dcmread(path)
+        ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = "2.25.501"
+        ds.save_as(path, enforce_file_format=True)
+        paths.append(path)
+    for path in paths[1::2]:
+        damage(path, 'vr')
+    if same_batch:
+        record, = scan(paths).series
+    else:
+        base, = scan(paths[::2]).series
+        record, = merge_import_snapshot(scan(paths[1::2]), {base.series_instance_uid: base}).series
+    assert record.unreadable_instances
+    # Reimporting a readable copy cannot account for the missing positions.
+    updated = merge_import_snapshot(scan([paths[0]]), {record.series_instance_uid: record})
+    assert all(s.unreadable_instances for s in updated.series)
+
+
+def test_two_damaged_sources_with_identical_uids_are_not_repaired_by_one_file(tmp_path):
+    paths = [write_ct(tmp_path / f'slice-{z}', z) for z in range(5)]
+    for path in paths[1::2]:
+        ds = pydicom.dcmread(path)
+        ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = "2.25.506"
+        ds.save_as(path, enforce_file_format=True)
+    good = paths[1].read_bytes()
+    for path in paths[1::2]:
+        damage(path, 'vr')
+    base, = scan(paths).series
+    paths[1].write_bytes(good)
+    fixed, = merge_import_snapshot(scan([paths[1]]), {base.series_instance_uid: base}).series
+    assert fixed.unreadable_instances
