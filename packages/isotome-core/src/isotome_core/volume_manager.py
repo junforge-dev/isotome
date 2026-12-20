@@ -193,7 +193,14 @@ class VolumeManager:
         cls, series: DicomSeriesRecord, *, allow_resampled_pet: bool = False,
     ) -> PetGridPlan | None:
         """Validate native source geometry by default, or plan a derived PET grid."""
-        from isotome_core.volume_view import validate_volume_series
+        _, _, pet_grid = cls._slice_grid(series, allow_resampled_pet=allow_resampled_pet)
+        return pet_grid
+
+    @classmethod
+    def _slice_grid(
+        cls, series: DicomSeriesRecord, *, allow_resampled_pet: bool,
+    ) -> tuple[np.ndarray, float, PetGridPlan | None]:
+        from isotome_core.volume_view import regular_slice_grid
         cls._validate_instances(series.instances)
         if any(i.image_facts for i in series.instances):
             raise VolumeBuildError(_msg("basic.twoDOnly"))
@@ -223,9 +230,10 @@ class VolumeManager:
         if allow_resampled_pet and series.modality.upper() == "PT":
             from isotome_core.pet import validate_pet_2d_series
             validate_pet_2d_series(series)
-            return plan_pet_grid(orientation, [item.image_position_patient for item in series.instances])
-        validate_volume_series(series)
-        return None
+            grid = plan_pet_grid(orientation, [item.image_position_patient for item in series.instances])
+            return grid.order, grid.slice_spacing, grid
+        order, spacing = regular_slice_grid(series)
+        return order, spacing, None
 
     @classmethod
     def plan_reconstruction(cls, series: DicomSeriesRecord) -> ReconstructionPlan:
@@ -238,7 +246,7 @@ class VolumeManager:
         from isotome_core.ct import ct_series_error
         if error := ct_series_error(series, volume=True):
             raise VolumeBuildError(error)
-        pet_grid = cls.validate_reconstruction_grid(series, allow_resampled_pet=True)
+        order, slice_spacing, pet_grid = cls._slice_grid(series, allow_resampled_pet=True)
         first = instances[0]
 
         orientation = np.asarray(
@@ -254,14 +262,6 @@ class VolumeManager:
             np.cross(column_index_direction, row_index_direction)
         )
 
-        if pet_grid is None:
-            positions = np.asarray([item.image_position_patient for item in instances])
-            distances = positions @ slice_index_direction
-            order = np.argsort(distances, kind="stable")
-            slice_spacing = float(np.median(np.diff(distances[order])))
-        else:
-            order = pet_grid.order
-            slice_spacing = pet_grid.slice_spacing
         ordered = tuple(instances[index] for index in order)
         geometry = VolumeGeometry(
             slice_count=len(ordered),
@@ -435,9 +435,9 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     # Sequential loading revisits no frames; retain only the current decode.
     loader = DicomLoader(maximum_cache_frames=1)
     default_window: WindowLevel | None = None
-    mr_source_window: WindowLevel | None = None
-    mr_window_distance = len(instances)
-    mr_window_function = "LINEAR_EXACT"
+    source_window: WindowLevel | None = None
+    source_header = None
+    window_distance = len(instances)
     pet_windows: list[WindowLevel] = []
     pet_source_windows: list[WindowLevel] = []
     pet_rwvm_windows: dict[str, list[WindowLevel]] = {}
@@ -445,7 +445,6 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     unit_windows = None
     representative_meta: InstanceDisplayMeta | None = None
 
-    source_windows = []
     for index, instance in enumerate(instances):
         check_render_cancelled()
         dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index,
@@ -470,10 +469,6 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
         )
         if modality == "CT" and ct_volume_domain(dataset) != volume_domain(instance):
             raise VolumeBuildError(_msg("ct.unsupportedUnits"))
-        if modality == "CT" and value_meta.unit != "HU":
-            window, _ = source_voi(dataset)
-            if window is not None:
-                source_windows.append((window, loader.extract_instance_meta(dataset)))
         value_metas.append(value_meta)
         if index == 0:
             if value_meta.source_unit == "BQML":
@@ -494,17 +489,17 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
                 dataset
             )
 
-        if modality == "MR":
+        if modality in ("CT", "MR"):
             # An edge slice may contain mostly background and have a very
             # narrow, valid VOI. Use one actual source pair nearest the physical
             # midpoint of this regular grid. On a tie, prefer the upper index
             # (the default 2D slice for an even-sized stack).
             distance = abs(2 * index - (len(instances) - 1))
-            if distance <= mr_window_distance:
-                window, function = source_voi(dataset)
+            if distance <= window_distance:
+                window, _ = source_voi(dataset)
                 if window is not None:
-                    mr_source_window, mr_window_function = window, function
-                    mr_window_distance = distance
+                    source_window, source_header = window, dataset
+                    window_distance = distance
 
         if modality == "PT":
             pet_windows.append(loader.resolve_window(dataset, None, display_pixels,
@@ -592,22 +587,14 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     # 体数据轴顺序：(slice, row, column)
     check_render_cancelled()
 
-    if modality == "MR":
-        if mr_source_window is not None:
-            default_window = mr_source_window
-            representative_meta = replace(representative_meta, voi_lut=None,
-                voi_lut_function=mr_window_function, continuous_width_limit=mr_source_window.width)
-        else:
-            from isotome_core.mr import automatic_mr_window
-            default_window = automatic_mr_window(volume_pixels)
-
-    if modality == "CT" and value_meta.unit != "HU" and representative_meta is not None:
-        # A peripheral slice is not representative of the reconstructed volume.
-        if not source_windows:
-            from isotome_core.mr import automatic_mr_window
-            default_window = automatic_mr_window(volume_pixels)
-        else:
-            default_window, representative_meta = source_windows[len(source_windows) // 2]
+    if source_window is not None:
+        # Keep the window, its function and its precision together. Extract
+        # display metadata only for the selected header, not for each candidate.
+        default_window = source_window
+        representative_meta = loader.extract_instance_meta(source_header)
+    elif modality == "MR" or (modality == "CT" and value_meta.unit != "HU"):
+        from isotome_core.mr import automatic_mr_window
+        default_window = automatic_mr_window(volume_pixels)
     if default_window is None or representative_meta is None:
         raise VolumeBuildError("Could not determine the volume display metadata")
     return _VolumeFrames(volume_pixels, source_pixels, value_meta, source_meta,

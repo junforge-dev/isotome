@@ -150,7 +150,12 @@ def camera_parameters(geometry: VolumeGeometry, state: VolumeViewState, size):
 
 
 def validate_volume_series(series: DicomSeriesRecord) -> None:
-    """A 3D texture needs a regular orthogonal grid, not a median-spacing guess."""
+    """Validate the regular orthogonal grid required for a 3D texture."""
+    regular_slice_grid(series)
+
+
+def regular_slice_grid(series: DicomSeriesRecord) -> tuple[np.ndarray, float]:
+    """Return the exact slice order and normal spacing used for validation."""
     instances = series.instances
     if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR" for i in instances):
         raise ValueError(_msg("viewer.colorVolumeUnsupported"))
@@ -171,10 +176,14 @@ def validate_volume_series(series: DicomSeriesRecord) -> None:
         raise ValueError(_msg('text.0230'))
     normal = np.cross(*orientation)
     normal /= np.linalg.norm(normal)
-    positions = positions[np.argsort(positions @ normal)]
+    order = np.argsort(positions @ normal, kind="stable")
+    positions = positions[order]
     steps = np.diff(positions, axis=0)
-    spacing = float(np.median(steps @ normal))
-    if spacing <= 1e-6 or not np.allclose(steps, normal*spacing, rtol=1e-3, atol=1e-3):
+    # DS rounding can alternate between .333 and .334 mm. The median gap
+    # drifts over a long stack. Fit the span, retaining local and global checks.
+    spacing = float((positions[-1] - positions[0]) @ normal / (len(positions) - 1))
+    if (not np.isfinite(spacing) or np.any(steps @ normal <= 1e-6)
+            or not np.allclose(steps, normal*spacing, rtol=1e-3, atol=1e-3)):
         raise ValueError(_msg('text.0231'))
     # The texture represents one affine grid anchored at the first slice.
     # Small neighbour errors must not accumulate along a long series. Keep
@@ -182,3 +191,4 @@ def validate_volume_series(series: DicomSeriesRecord) -> None:
     expected = positions[0] + np.arange(len(positions))[:, None] * normal * spacing
     if np.any(np.linalg.norm(positions - expected, axis=1) > 1e-3 + spacing * 1e-3):
         raise ValueError(_msg('text.0231'))
+    return order, spacing

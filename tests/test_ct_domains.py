@@ -27,6 +27,23 @@ def image():
     return d
 
 
+@pytest.mark.parametrize("declaration,burned,identifiable", [
+    (None, "", False), ("NO", "NO", False), (" YES", "YES", True),
+    (["NO", "YES"], "YES", True), (["NO", "NO"], "", False),
+])
+def test_pixel_warnings_survive_the_clinical_image_scan(tmp_path, declaration, burned, identifiable):
+    from isotome_core.dicom_scanner import _read_instance
+
+    ds = image()
+    ds.SeriesInstanceUID = generate_uid()
+    if declaration is not None:
+        ds.BurnedInAnnotation = ds.RecognizableVisualFeatures = declaration
+    frame = _read_instance(tmp_path / "slice", ds)
+    assert frame.image_facts is None
+    assert frame.burned_in_annotation == burned
+    assert frame.recognizable_visual_features is identifiable
+
+
 def test_sparse_scan_does_not_query_missing_time_and_demographic_attributes(tmp_path, monkeypatch):
     """Most slices carry none of the optional timing keys. Avoid a miss for every key."""
     from isotome_core.dicom_scanner import _read_instance
@@ -125,12 +142,12 @@ def test_stored_bounds_padding_and_conflicting_functional_groups(tmp_path):
         DicomLoader().read_frame(path, 0)
 
 
-def make_cycle(root, *, same=False, count=3, unit="US", change=None):
+def make_cycle(root, *, same=False, count=3, unit="US", change=None, layers=(2, 0, 1)):
     study, reference, series = generate_uid(), generate_uid(), generate_uid()
     for t in range(count):
         if not same:
             series = generate_uid()
-        for z in (2, 0, 1):
+        for z in layers:
             d = image()
             d.PatientID = "SYNTHETIC"
             d.SeriesInstanceUID, d.StudyInstanceUID, d.FrameOfReferenceUID = series, study, reference
@@ -151,6 +168,71 @@ def make_cycle(root, *, same=False, count=3, unit="US", change=None):
             d.save_as(root / f"{t}-{z}", enforce_file_format=True)
     return list(DicomFolderScanner().scan_files(sorted(root.iterdir()), folder=root,
                                                 can_publish=lambda: False))[-1].series
+
+
+@pytest.mark.parametrize("unit", ["HU", "US"])
+@pytest.mark.parametrize("center", [4, 5])
+def test_ct_volume_uses_the_nearest_valid_window_in_physical_order(tmp_path, unit, center):
+    def change(ds, t, z):
+        ds.InstanceNumber = 9 - z
+        if z == center:
+            ds.WindowCenter, ds.WindowWidth, ds.VOILUTFunction = -24, 60, "SIGMOID"
+        elif z < 3:
+            ds.WindowCenter, ds.WindowWidth = -999, 1
+        else:
+            del ds.WindowWidth
+
+    series, = make_cycle(tmp_path, count=1, unit=unit, change=change, layers=reversed(range(9)))
+    volume = VolumeManager().get_or_build(series)
+    assert (volume.default_window.center, volume.default_window.width) == (-24, 60)
+    assert volume.representative_instance_meta.voi_lut_function == "SIGMOID"
+    assert volume.representative_instance_meta.instance_number == 9 - center
+    np.testing.assert_equal(volume.modality_pixels[:, 0, 0], 2 * np.arange(9) - 33)
+    assert volume.pixel_value_meta.unit == ("HU" if unit == "HU" else "a.u.")
+
+
+def test_spacing_tolerance_cannot_hide_a_duplicate_plane(tmp_path):
+    from dataclasses import replace
+
+    series, = make_cycle(tmp_path, count=1, unit="HU")
+    duplicate = replace(series, instances=tuple(
+        replace(instance, image_position_patient=(0., 0., z))
+        for instance, z in zip(series.instances, (0., 0., .0008))))
+    assert ct_view_error(duplicate, "mpr")
+
+
+def test_grid_preserves_endpoints_with_rounded_oblique_positions(tmp_path):
+    from dataclasses import replace
+
+    series, = make_cycle(tmp_path, count=1, unit="HU")
+    # A spacing of 5/12 mm steps by -0.25 and 1/3 mm in patient Y and Z.
+    # DS rounding makes the more frequent adjacent step a biased estimate.
+    source = series.instances[0]
+    origin = np.array([-3., 4., -100.])
+    positions = np.round(origin + np.outer(np.arange(301), (0., -.25, 1/3)), 3)
+
+    def stack(points):
+        return replace(series, instances=tuple(
+            replace(source, instance_number=k + 1, sop_instance_uid=f"2.25.{k + 1}",
+                    image_position_patient=tuple(pos),
+                    image_orientation_patient=(1., 0., 0., 0., .8, .6))
+            for k, pos in enumerate(points[::-1])))
+
+    candidate = stack(positions)
+    assert not ct_view_error(candidate, "mpr")
+    plan = VolumeManager.plan_reconstruction(candidate)
+    assert plan.geometry.slice_spacing == pytest.approx(5/12, abs=1e-12)
+    indices = np.column_stack((np.arange(301), np.zeros((301, 2)), np.ones(301)))
+    predicted = (indices @ plan.geometry.voxel_to_patient.T)[:, :3]
+    np.testing.assert_allclose(predicted, positions, rtol=0, atol=.0005)
+    np.testing.assert_allclose(predicted[[0, -1]], positions[[0, -1]], rtol=0, atol=1e-10)
+
+    for axis in (0, 2):
+        # Slowly varying input can pass every local gap check but curve away
+        # from the patient grid between the two endpoints.
+        bowed = positions.copy()
+        bowed[:, axis] += .01 * np.sin(np.linspace(0., np.pi, len(positions)))
+        assert ct_view_error(stack(bowed), "mpr")
 
 
 @pytest.mark.parametrize("same,count,unit", [(True, 4, "US"), (False, 10, "US"), (False, 2, "HU")])

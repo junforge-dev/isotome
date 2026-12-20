@@ -253,7 +253,7 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         series_type=pet_series_type,
     )
 
-    from isotome_core.image_facts import image_facts
+    from isotome_core.image_facts import image_facts, pixel_identity_flag
     facts = image_facts(dataset)
     domain, hu_pixels = ct_frame_domains(dataset) if not facts and modality.upper() == "CT" else ("", False)
     return DicomInstanceMeta(
@@ -292,6 +292,9 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         ct_hu_supported=domain == "HU",
         ct_hu_pixels=hu_pixels,
         image_facts=facts,
+        burned_in_annotation=(facts.burned_in if facts else pixel_identity_flag(dataset, "BurnedInAnnotation")),
+        recognizable_visual_features=(facts.recognizable if facts else
+                                      pixel_identity_flag(dataset, "RecognizableVisualFeatures") == "YES"),
         ct_scalar_domain=domain if domain != "HU" else "",
         ct_reconstruction=_ct_reconstruction(dataset) if modality.upper() == "CT" else (),
         number_of_frames=number_of_frames,
