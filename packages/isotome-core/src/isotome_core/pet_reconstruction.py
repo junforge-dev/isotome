@@ -2,7 +2,6 @@
 from isotome_core.messages import message as _msg
 from collections import OrderedDict
 from dataclasses import replace
-from itertools import product
 
 import numpy as np
 
@@ -17,11 +16,35 @@ from isotome_core.model.render_models import (PetBatchRenderResult,
                                                 PetMipRenderResult, MprRenderResult)
 
 
+def _native_mip_stack(volume, grid, count):
+    """Borrow full aligned PET planes, ordered from the first to the last ray sample."""
+    pixels = volume.modality_pixels
+    if pixels.dtype != np.float32:
+        return None
+    transform = grid.image_index_to_voxel(volume.geometry)
+    basis = transform[:3, :3]
+    if np.count_nonzero(basis) != 3:
+        return None  # Oblique projections still require physical interpolation.
+    axes = np.argmax(np.abs(basis), axis=0)
+    if len(set(axes)) != 3:
+        return None
+    steps = basis[axes, np.arange(3)]
+    stack = pixels.transpose(axes)
+    if stack.shape != (count, grid.rows, grid.columns):
+        return None
+    last = np.array(stack.shape) - 1
+    first = transform[:3, 3] + basis[:, 0] * (grid.navigation_origin_offset / grid.navigation_spacing)
+    if (np.any(np.abs(first[axes] - np.where(steps < 0, last, 0)) > 1e-10)
+            or np.any(np.abs(np.abs(steps) - 1) * last > 1e-10)):
+        return None
+    return stack[tuple(slice(None, None, int(sign)) for sign in np.sign(steps))]
+
+
 class PetReconstructor:
-    def __init__(self, catalog, volumes):
+    def __init__(self, catalog, volumes, *, reslicer=None):
         self.catalog = catalog
         self.volumes = volumes
-        self.reslicer = MprReslicer()
+        self.reslicer = reslicer if reslicer is not None else MprReslicer()
         self._cache = OrderedDict()
         self._mip_cache, self._display_cache, self._unit_cache = OrderedDict(), OrderedDict(), OrderedDict()
         self._gesture_volumes = OrderedDict()
@@ -115,7 +138,8 @@ class PetReconstructor:
                     response_id=request.request_id, viewport_id=viewport_id, series_uid=pet.series_uid,
                     view_type=TwoDViewType.PET_MIP, image=image, modality_pixel=pixels,
                     frame_meta=self._meta(pet, mip, pet_window), mpr_frame=geometry.frame,
-                    plane_geometry=geometry, peak_positions=peaks, preview=request.preview, content_key=content_key))
+                    plane_geometry=geometry, peak_positions=peaks, preview=request.preview, content_key=content_key,
+                    volume=transformed_pet))
                 continue
             plane = request.plane if ct else MprPlane(role)
             geometry, index, count = self.reslicer.prepare_plane(reference, plane, state.frame,
@@ -195,28 +219,30 @@ class PetReconstructor:
             grid = MprGridSpec(rows=rows, columns=columns,
                 row_spacing=grid.row_spacing * grid.rows / rows,
                 column_spacing=grid.column_spacing * grid.columns / columns)
-        sampled = self.reslicer.reslice(volume, MprPlane.CORONAL, frame, grid_spec=grid)
-        g = sampled.geometry
-        corners = np.array([(*p, 1) for p in product(*[(0, n-1) for n in volume.modality_pixels.shape])])
-        positions = (volume.geometry.voxel_to_patient @ corners.T).T[:, :3]
+        g, index, depth = self.reslicer.prepare_plane(volume, MprPlane.CORONAL, frame, grid_spec=grid)
         normal = np.asarray(g.navigation_direction_patient)
-        depths = (positions - g.image_origin_patient) @ normal
-        count = max(2, int(np.ceil(np.ptp(depths) / g.navigation_spacing)) + 1)
-        if preview:
-            count = min(64, count)
+        # prepare_plane already resolved the integer count and derived the
+        # spacing from it. Dividing again may add a sample by rounding up
+        # 127.00000000000001 and move a narrow peak between two samples.
+        count = min(64, depth) if preview else depth
+        start = g.navigation_origin_offset
+        offsets = np.linspace(start, start + (depth-1)*g.navigation_spacing, count)
+        stack = _native_mip_stack(volume, g, count)
         maximum = np.full((g.rows, g.columns), -np.inf, dtype=np.float32)
-        peak_depth = np.full_like(maximum, np.nan)
+        peak_depth = np.full(maximum.shape, np.nan)
         # Bounded memory: one sampled plane at a time, no full CT-grid PET copy.
-        for offset in np.linspace(depths.min(), depths.max(), count):
+        for i, offset in enumerate(offsets):
             self._check_cancelled(cancel_event)
-            pixels = self.reslicer._sample_plane(volume, g, float(offset))
+            pixels = stack[i] if stack is not None else self.reslicer._sample_plane(volume, g, float(offset))
             better = np.isfinite(pixels) & (pixels > maximum)
-            maximum[better] = pixels[better]
+            np.copyto(maximum, pixels, where=better)
             peak_depth[better] = offset
         maximum[~np.isfinite(maximum)] = np.nan
-        row, col = np.indices(maximum.shape)
-        peaks = (np.asarray(g.image_origin_patient)[None, None, :]
-                 + row[..., None] * g.row_spacing * np.asarray(g.row_direction_patient)
-                 + col[..., None] * g.column_spacing * np.asarray(g.column_direction_patient)
-                 + peak_depth[..., None] * normal).astype(np.float32)
-        return replace(sampled, modality_pixels=maximum), peaks
+        row = np.arange(g.rows)[:, None] * g.row_spacing
+        col = np.arange(g.columns) * g.column_spacing
+        peaks = np.empty((*maximum.shape, 3), np.float32)
+        for axis in range(3):
+            self._check_cancelled(cancel_event)
+            peaks[..., axis] = (g.image_origin_patient[axis] + row * g.row_direction_patient[axis]
+                                + col * g.column_direction_patient[axis] + peak_depth * normal[axis])
+        return MprSlice(maximum, g, index, depth), peaks

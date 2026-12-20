@@ -67,10 +67,21 @@ def prepare_volume_data(volume, padding="mr", *, masked=False):
     if finite is None:
         return PreparedVolumeData(pixels)
     if padding in ("ct", "pet") and not masked:
-        if not finite.any():
+        if padding == "pet":
+            if not finite.any():
+                raise ValueError(_msg('text.0017'))
+            return PreparedVolumeData(np.where(finite, pixels, np.float32(0)))
+        # Fusion has no independent mask input for each layer. Reserve one
+        # distinct scalar below all real CT values, even after float32 rounding.
+        low = np.min(pixels, where=finite, initial=np.inf)
+        if not np.isfinite(low) or low == np.finfo(np.float32).min:
             raise ValueError(_msg('text.0017'))
-        fill = 0 if padding == "pet" else min(-4096., float(np.min(pixels, where=finite, initial=np.inf))-1)
-        return PreparedVolumeData(np.where(finite, pixels, fill).astype(np.float32, copy=False))
+        fill = np.float32(min(-4096., float(low)-1))
+        if fill >= low:
+            fill = np.nextafter(low, np.float32(-np.inf))
+        check_render_cancelled()
+        pixels = np.where(finite, pixels, fill)
+        return PreparedVolumeData(pixels, valid_range=(float(low), float(pixels.max())))
     # Ignore NaN padding but reject either infinity and all-padding volumes.
     # Reductions avoid allocating a volume-sized isinf temporary.
     low = float(np.fmin.reduce(pixels, axis=None, initial=np.inf))

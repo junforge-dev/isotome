@@ -85,6 +85,26 @@ def test_masked_scalar_texture_preserves_fill_visibility_and_source(mode, fill):
     assert fusion.mask_pixels is None and fusion.validity is None
 
 
+@pytest.mark.parametrize("minimum", [-950., -4096., -50_000_000.])
+def test_fused_ct_payload_identifies_padding_separately_from_the_source_minimum(minimum):
+    pixels = np.array([[[minimum, 20., np.nan, np.inf, -np.inf]]], dtype=np.float32)
+    before = pixels.copy()
+    result = prepare_volume_data(volume(pixels), "ct")
+    assert result.valid_range == (minimum, 20.)
+    assert result.pixels.dtype == np.float32
+    assert result.mask_pixels is None and result.validity is None
+    assert result.pixels.min() < minimum and np.isfinite(result.pixels).all()
+    np.testing.assert_array_equal(result.pixels[0, 0, :2], [minimum, 20.])
+    np.testing.assert_array_equal(result.pixels[0, 0, 2:], np.full(3, result.pixels.min()))
+    np.testing.assert_array_equal(pixels, before)
+
+
+def test_fused_ct_rejects_padding_that_cannot_be_distinguished_from_valid_pixels():
+    pixels = np.array([[[np.finfo(np.float32).min, np.nan]]], dtype=np.float32)
+    with pytest.raises(ValueError):
+        prepare_volume_data(volume(pixels), "ct")
+
+
 @pytest.mark.parametrize("mode", ["ct", "pet", "mr"])
 @pytest.mark.parametrize("invalid", [np.inf, -np.inf])
 def test_masked_texture_never_turns_infinity_into_visible_data(mode, invalid):

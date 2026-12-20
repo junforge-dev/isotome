@@ -125,3 +125,32 @@ def test_no_snapping_of_shifted_scaled_or_outside_planes(axis, component, value)
     for shape in ((4, 5), (3, 5), (4, 6)):
         np.testing.assert_array_equal(
             sample_matrix(array, matrix, shape), reference(array, matrix, shape))
+
+
+def test_exact_padded_slice_is_not_filled_by_machine_roundoff_in_its_offset():
+    array = np.ones((3, 4, 5), np.float32)
+    array[1] = np.nan
+    matrix = np.eye(4)
+    for offset in (1., np.nextafter(1., 2.), np.nextafter(1., 0.)):
+        matrix[0, 3] = offset
+        assert np.isnan(sample_matrix(array, matrix, (4, 5))).all()
+    matrix[0, 3] = 1. + 1e-7
+    assert (sample_matrix(array, matrix, (4, 5)) == 1).all()
+
+
+def test_finite_coordinate_does_not_change_when_another_ray_contains_padding():
+    from isotome_core.volume_sampling import sample_volume
+
+    array = np.zeros((2, 2, 4), np.float32)
+    array[1, :, :] = 1e6
+    array[:, :, -1] = np.nan
+    tiny = 1e-13
+    expected = np.float32(1e6 * tiny)
+    for strict in (False, True):
+        scalar = sample_volume(array, tiny, 0., 0., renormalize_missing=not strict)
+        batch = sample_volume(array, tiny, 0., [0., 2., 3.], renormalize_missing=not strict)
+        assert scalar == expected and batch[0] == batch[1] == expected
+        assert np.isnan(batch[-1])
+    matrix = np.eye(4)
+    matrix[0, 3] = tiny
+    assert np.all(sample_matrix(array, matrix, (2, 4))[:, :3] == expected)
