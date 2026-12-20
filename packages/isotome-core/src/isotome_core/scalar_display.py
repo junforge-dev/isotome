@@ -66,6 +66,13 @@ def resample_display(frame, width, height):
     """Pixel-center aligned bilinear sampling before VOI/LUT, in bounded strips."""
     pixels = frame.pixels
     rows, columns = pixels.shape
+    binary = frame.voi_lut_function == "LINEAR" and frame.window.width <= 1
+    native = type(pixels) is np.ndarray and pixels.dtype == np.float32
+    if native and not binary and (columns, rows) == (width, height):
+        gray = DicomLoader.apply_window(
+            pixels, frame.window, frame.inverted, minimum_width=1e-9,
+            voi_lut_function=frame.voi_lut_function)
+        return apply_color_map(gray, frame.color_map)
     x = np.clip((np.arange(width)+.5)*columns/width-.5,0,columns-1)
     y = np.clip((np.arange(height)+.5)*rows/height-.5,0,rows-1)
     x0, y0 = x.astype(np.intp), y.astype(np.intp)
@@ -75,10 +82,13 @@ def resample_display(frame, width, height):
     # One linear gather is substantially cheaper than a pair of broadcast
     # indices on a native plane. Never flatten a strided view by copying it.
     flat = None
-    if type(pixels) is np.ndarray and pixels.dtype == np.float32 and pixels.flags.c_contiguous:
+    if native and pixels.flags.c_contiguous:
         flat = pixels.reshape(-1)
+    # All four finite weights sum to one within float32 error, well above
+    # the coverage threshold. Don't scan a large source for a small thumbnail.
+    full_coverage = (flat is not None and not binary and pixels.size <= 4 * width * height
+                     and all(np.isfinite(pixels[block]).all() for block in display_rows(pixels)))
     out = np.empty((height,width),dtype=np.uint8)
-    binary = frame.voi_lut_function == "LINEAR" and frame.window.width <= 1
     # Interpolate signed distance to the threshold so a flat patch exactly
     # on it cannot flip between black and white due to weight rounding.
     window = WindowLevel(0.5, 1.0) if binary else frame.window
@@ -87,7 +97,7 @@ def resample_display(frame, width, height):
         a, b = y0[start:end,None], y1[start:end,None]
         wy_chunk = wy[start:end,None]
         values = np.zeros((end-start,width),dtype=np.float64 if binary else np.float32)
-        coverage = np.zeros_like(values)
+        coverage = None if full_coverage else np.zeros_like(values)
         # Materialize one neighbour at a time. Keep the original products
         # and addition order, including for narrow windows near a threshold.
         wy_top = 1 - wy_chunk
@@ -95,6 +105,11 @@ def resample_display(frame, width, height):
                                (b, x0, wy_chunk, wx_left), (b, x1, wy_chunk, wx)):
             sample = flat[iy * columns + ix] if flat is not None else pixels[iy, ix]
             weight = dy * dx
+            if coverage is None:
+                # Advanced indexing produced a private float32 buffer.
+                sample *= weight
+                values += sample
+                continue
             valid = np.isfinite(sample)
             if binary:
                 sample = sample.astype(np.float64) - (frame.window.center - 0.5)
@@ -104,7 +119,8 @@ def resample_display(frame, width, height):
             else:
                 values += np.where(valid, sample, 0) * weight
                 coverage += valid * weight
-        values[coverage < .99999] = np.nan
+        if coverage is not None:
+            values[coverage < .99999] = np.nan
         out[start:end] = DicomLoader.apply_window(
             values, window, frame.inverted, minimum_width=1e-9,
             voi_lut_function=frame.voi_lut_function)

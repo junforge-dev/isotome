@@ -10,6 +10,42 @@ from isotome_core.model import WindowLevel
 from isotome_core.scalar_display import ScalarDisplayFrame, resample_display
 
 
+@pytest.mark.parametrize("function,center,width,palette", [
+    ("LINEAR", 2048, 4096, "grayscale"),
+    ("LINEAR_EXACT", -.5, .0001, "hotIron"),
+    ("SIGMOID", 100, 80, "grayscale"),
+])
+def test_native_float_grid_windows_the_original_plane_without_gathering(monkeypatch, function, center, width, palette):
+    samples = np.random.default_rng(921).normal(size=(257, 323)).astype("f4")
+    samples[63, :3] = [np.nan, np.inf, -np.inf]
+    samples.flags.writeable = False
+    frame = ScalarDisplayFrame(samples, WindowLevel(center, width), True, palette, voi_lut_function=function)
+    expected = reference(frame, 323, 257)
+    original = DicomLoader.apply_window
+    calls = []
+
+    def observe(pixels, *args, **kwargs):
+        calls.append(pixels is samples)
+        return original(pixels, *args, **kwargs)
+
+    monkeypatch.setattr(DicomLoader, "apply_window", staticmethod(observe))
+    np.testing.assert_array_equal(resample_display(frame, 323, 257), expected)
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("invalid", [None, 31, 64, 255, -1])
+def test_interpolated_float_planes_cover_late_padding_and_exact_thresholds(invalid):
+    samples = np.random.default_rng(930).integers(0, 4096, size=(385, 420)).astype("f4")
+    if invalid is not None:
+        samples[invalid, :100] = np.nan
+    samples[85:190, 74:145] = 3.5
+    samples.flags.writeable = False
+    for function, width in (("LINEAR", 4096), ("LINEAR", 1), ("LINEAR_EXACT", .000001)):
+        frame = ScalarDisplayFrame(samples, WindowLevel(4., width), voi_lut_function=function)
+        for w, h in [(357, 365), (440, 601)]:
+            np.testing.assert_array_equal(resample_display(frame, w, h), reference(frame, w, h))
+
+
 def reference(frame, width, height):
     """Two-dimensional indexing with all four weights evaluated on the full grid."""
     pixels = frame.pixels
