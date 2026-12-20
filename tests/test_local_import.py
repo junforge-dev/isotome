@@ -31,6 +31,85 @@ def make_zip(path, *, mixed=False):
     return files
 
 
+def test_copied_members_reuse_header_without_missing_an_unnamed_archive(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    inner = tmp_path / "inner.zip"
+    expected = make_zip(inner, mixed=True)
+    source = tmp_path / "outer.zip"
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("empty", b"")
+        archive.writestr("plain.dcm", b"ordinary")
+        archive.write(inner, "extensionless")
+    store = LocalImportStore(tmp_path / "cache")
+    root = store.root
+    probes = []
+    original = Path.open
+
+    def track(path, mode="r", *args, **kwargs):
+        if mode == "rb" and path.is_relative_to(root):
+            probes.append(path.name)
+        return original(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(Path, "open", track)
+        result = store.prepare([source])
+    assert [(p.name, p.read_bytes()) for p in result] == [
+        ("empty", b""), ("plain.dcm", b"ordinary"), *expected
+    ]
+    assert all(store.source_for(p) == source.resolve() for p in result)
+    assert probes == []
+
+
+def test_fragmented_first_read_still_recognizes_nested_archive(tmp_path):
+    from io import BytesIO
+
+    class Fragments(BytesIO):
+        def read(self, n=-1):
+            return super().read(min(n, 2) if self.tell() < 10 else n)
+
+    inner = tmp_path / "inner.zip"
+    expected = make_zip(inner)
+    preparation = _Preparation(LocalImportStore(tmp_path / "cache"), lambda: False, lambda _: None)
+    copied = preparation.copy(Fragments(inner.read_bytes()), tmp_path / "no-extension")
+    files = preparation.input(copied, 1)
+    assert [(p.name, p.read_bytes()) for p in files] == expected
+
+
+def test_study_members_resolve_once_and_reuse_the_current_directory(tmp_path, monkeypatch):
+    from collections import Counter
+    from pathlib import Path
+
+    source = tmp_path / 'study.zip'
+    with zipfile.ZipFile(source, 'w') as archive:
+        for series in ('A', 'B', 'C'):
+            for i in range(10):
+                archive.writestr(f'{series}/{i}.dcm', b'image')
+    store = LocalImportStore(tmp_path / 'cache')
+    root = store.root
+    resolutions, directories = Counter(), Counter()
+    original_resolve, original_mkdir = Path.resolve, Path.mkdir
+
+    def resolve(path, *args, **kwargs):
+        if path.is_relative_to(root) and path.suffix == '.dcm':
+            resolutions[path] += 1
+        return original_resolve(path, *args, **kwargs)
+
+    def mkdir(path, *args, **kwargs):
+        if path.is_relative_to(root) and path.name in ('A', 'B', 'C'):
+            directories[path.name] += 1
+        return original_mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(Path, 'resolve', resolve)
+        changes.setattr(Path, 'mkdir', mkdir)
+        files = store.prepare([source, source])
+    assert len(files) == 30
+    assert all(p.is_absolute() and p.read_bytes() == b'image' for p in files)
+    assert resolutions == Counter(files)
+    assert directories == {'A': 1, 'B': 1, 'C': 1}
+
+
 def test_zip_order_mixed_sizes_and_progress_thread(tmp_path, monkeypatch):
     source = tmp_path / "series.zip"
     expected = make_zip(source, mixed=True)
