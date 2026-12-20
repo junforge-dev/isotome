@@ -1,9 +1,10 @@
 """CPU-only preparation of native 3D buffers; source voxel values stay intact."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from isotome_core.messages import message as _msg
+from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.volume_storage import empty_voxel_grid
 
 
@@ -12,6 +13,8 @@ class PreparedVolumeData:
     pixels: np.ndarray
     validity: np.ndarray | None = None
     mask_pixels: np.ndarray | None = None
+    # Float32 extrema before padding replacement, when already measured.
+    valid_range: tuple[float, float] | None = field(default=None, kw_only=True)
 
 
 def volume_data_key(volume):
@@ -31,6 +34,7 @@ def _finite_mask(pixels: np.ndarray) -> np.ndarray | None:
 
     flat = pixels.reshape(-1)  # Already C-contiguous.
     for start in range(0, flat.size, _CHECK_BLOCK):
+        check_render_cancelled()
         if np.isfinite(flat[start:start + _CHECK_BLOCK]).all():
             continue
         # Previous blocks passed. Fill the rest directly into the output mask.
@@ -73,6 +77,7 @@ def prepare_volume_data(volume, padding="mr", *, masked=False):
     high = float(np.fmax.reduce(pixels, axis=None, initial=-np.inf))
     if not (np.isfinite(low) and np.isfinite(high)):
         raise ValueError(_msg('text.0017'))
+    check_render_cancelled()
     if padding == "ct":
         fill = min(-4096., low - 1)
     elif padding == "pet":
@@ -84,7 +89,7 @@ def prepare_volume_data(volume, padding="mr", *, masked=False):
     pixels = np.where(finite, pixels, fill).astype(np.float32, copy=False)
     mask = empty_voxel_grid(finite.shape, dtype=np.uint8)
     np.multiply(finite, np.uint8(255), out=mask)
-    return PreparedVolumeData(pixels, finite, mask)
+    return PreparedVolumeData(pixels, finite, mask, valid_range=(low, high))
 
 
 def prepare_fusion_data(ct, pet):
