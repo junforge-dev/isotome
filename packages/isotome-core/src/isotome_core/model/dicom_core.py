@@ -132,6 +132,10 @@ class DicomVolume:
     suv_value_meta: PixelValueMeta | None = None
     fingerprint: str = ""
     value_unit_windows: dict[str, WindowLevel] | None = None
+    # Derived from this immutable pixel grid. A replacement (e.g. a different
+    # value domain) must never inherit the previous grid's display statistics.
+    mr_windows: tuple[WindowLevel, WindowLevel] | None = field(
+        init=False, default=None, repr=False, compare=False)
 
     def in_unit(self, unit_id: str | None) -> DicomVolume:
         """A light view of cached quantitative pixels, never a relabelled SUV."""

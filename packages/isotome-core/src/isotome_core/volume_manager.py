@@ -301,7 +301,7 @@ class VolumeManager:
         if volume_pixels.shape != (geometry.slice_count, geometry.rows, geometry.columns):
             raise VolumeBuildError(_msg("results.geometryMismatch"))
 
-        return DicomVolume(
+        volume = DicomVolume(
             modality_pixels=volume_pixels,
             geometry=geometry,
             series_uid=series.series_instance_uid,
@@ -314,6 +314,8 @@ class VolumeManager:
             source_value_meta=frames.source_meta,
             value_unit_windows=frames.unit_windows,
         )
+        volume.mr_windows = frames.mr_windows
+        return volume
 
     @staticmethod
     def _normalize(vector: np.ndarray) -> np.ndarray:
@@ -406,6 +408,7 @@ class _VolumeFrames:
     window: WindowLevel
     representative_meta: InstanceDisplayMeta
     unit_windows: dict[str, WindowLevel] | None = None
+    mr_windows: tuple[WindowLevel, WindowLevel] | None = None
 
 
 def _series_pet_rwvm_options(value_metas: list[PixelValueMeta]) -> tuple[PixelUnitOption, ...]:
@@ -587,18 +590,23 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     # 体数据轴顺序：(slice, row, column)
     check_render_cancelled()
 
+    mr_windows = None
     if source_window is not None:
         # Keep the window, its function and its precision together. Extract
         # display metadata only for the selected header, not for each candidate.
         default_window = source_window
         representative_meta = loader.extract_instance_meta(source_header)
-    elif modality == "MR" or (modality == "CT" and value_meta.unit != "HU"):
+    elif modality == "MR":
+        from isotome_core.mr import mr_volume_windows
+        mr_windows = mr_volume_windows(volume_pixels)
+        default_window = mr_windows[0]
+    elif modality == "CT" and value_meta.unit != "HU":
         from isotome_core.mr import automatic_mr_window
         default_window = automatic_mr_window(volume_pixels)
     if default_window is None or representative_meta is None:
         raise VolumeBuildError("Could not determine the volume display metadata")
     return _VolumeFrames(volume_pixels, source_pixels, value_meta, source_meta,
-                         default_window, representative_meta, unit_windows)
+                         default_window, representative_meta, unit_windows, mr_windows)
 
 
 def series_fingerprint(series: DicomSeriesRecord, *, verify_sources=False) -> str:
