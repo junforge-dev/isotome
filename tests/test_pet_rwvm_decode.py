@@ -365,3 +365,66 @@ def test_pet_calibration_uses_coded_units_including_long_ucum(value, key):
     option = build_pet_quantification_context(ds, stored_range=(0, 2)).mapping_for(key)
     assert option is not None and option.label != unit.CodeMeaning
     assert option.scale * 6 + option.offset == pytest.approx(16)
+
+
+@pytest.mark.parametrize("code,unit,factor", [
+    ("g/ml{SUVbw}", "SUVbw", 1.), ("g/mL{SUVbw}", "SUVbw", 1.),
+    ("g/mL{SUVlbm(Janma)}", "SUL", 1.), ("cm2/mL{SUVbsa}", "SUVbsa", 1.),
+    ("%{ID}/g", "percentIDg", 1.), ("Bq/mL", "kBqml", .001),
+    ("mBq.ml-1", "kBqml", 1e-6), ("kBq/ml", "kBqml", 1.), ("MBq/mL", "kBqml", 1000.),
+])
+def test_anonymous_pet_preserves_coded_mapping_without_copying_free_text(tmp_path, code, unit, factor):
+    import pydicom
+    from isotome_core.dicom_anonymizer import Anonymizer
+    from isotome_core.pet_quantification import build_pet_quantification_context
+
+    ds = pet_counts(generate_uid(), generate_uid(), generate_uid(), 0, 10.)
+    entry = ds.RealWorldValueMappingSequence[0]
+    entry.LUTLabel = "PRIVATE-123"
+    label = entry.MeasurementUnitsCodeSequence[0]
+    label.CodeMeaning = "PRIVATE-123"
+    del label.CodeValue
+    field = "LongCodeValue" if len(code) > 16 else "CodeValue"
+    setattr(label, field, code)
+    expected = np.array([[np.nan, 10.], [16., 22.]]) * factor
+
+    def read_mapping(dataset):
+        loader = DicomLoader()
+        mapping = build_pet_quantification_context(dataset, stored_range=(0, 2)).mapping_for(unit)
+        assert mapping and mapping.provenance == "Real World Value Mapping"
+        source = loader.load_dataset(dataset, None, False, preferred_unit="source")
+        values = source.modality_pixel * mapping.scale + mapping.offset
+        np.testing.assert_allclose(values, expected, rtol=1e-6)
+        if unit in ("SUVbw", "kBqml"):
+            view = loader.load_dataset(dataset, None, False, preferred_unit=unit.lower())
+            assert view.pixel_value_meta.unit_id == unit.lower()
+            np.testing.assert_allclose(view.modality_pixel, expected, rtol=1e-6)
+        return values
+
+    before = read_mapping(ds)
+    path = tmp_path / "clean.dcm"
+    Anonymizer().apply(ds).save_as(path, enforce_file_format=True)
+    assert b"PRIVATE" not in path.read_bytes()
+    clean = pydicom.dcmread(path)
+    saved = clean.RealWorldValueMappingSequence[0].MeasurementUnitsCodeSequence[0]
+    assert saved.CodingSchemeDesignator == "UCUM" and getattr(saved, field) == code
+    np.testing.assert_array_equal(read_mapping(clean), before)
+
+
+@pytest.mark.parametrize("scheme, token", [
+    ("UCUM", "g/ml{SUVbw}PRIVATE"), ("UCUM", "MBq/mL{PRIVATE}"),
+    ("99PRIVATE", "g/mL{SUVbw}"), ("UCUM", "PRIVATEBq/ml"),
+])
+def test_anonymous_unit_mapping_does_not_admit_custom_annotations(tmp_path, scheme, token):
+    from isotome_core.dicom_anonymizer import Anonymizer
+    ds = pet_counts(generate_uid(), generate_uid(), generate_uid(), 0, 10.)
+    label = ds.RealWorldValueMappingSequence[0].MeasurementUnitsCodeSequence[0]
+    del label.CodeValue
+    label.CodingSchemeDesignator = scheme
+    label.LongCodeValue = token
+    label.CodeMeaning = "PRIVATE"
+    clean = Anonymizer().apply(ds)
+    assert clean.RealWorldValueMappingSequence[0].MeasurementUnitsCodeSequence[0].CodingSchemeDesignator == "99VOXPLANE"
+    path = tmp_path / "anonymous.dcm"
+    clean.save_as(path, enforce_file_format=True)
+    assert b"PRIVATE" not in path.read_bytes()

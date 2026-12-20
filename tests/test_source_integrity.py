@@ -165,6 +165,65 @@ def test_anonymous_batch_without_patient_id_stays_within_study(tmp_path):
     assert result[0].PatientID == result[1].PatientID != result[2].PatientID
 
 
+def test_anonymous_transform_names_do_not_carry_source_text_or_merge_unit_groups(tmp_path):
+    from isotome_core.ct import ct_frame_domains
+    from isotome_core.dicom_anonymizer import Anonymizer
+
+    mapping = Anonymizer()
+    aliases = []
+    for z, suffix in enumerate(('A', 'B', 'A')):
+        ds = pydicom.dcmread(write_ct(tmp_path / str(z), z))
+        ds.ImageType = ['DERIVED', 'PRIMARY', 'AXIAL']
+        ds.RescaleType = 'PRIVATE-' + suffix
+        ds.RescaleSlope, ds.RescaleIntercept = 0.25, -8
+        group, linear, real = pydicom.Dataset(), pydicom.Dataset(), pydicom.Dataset()
+        linear.RescaleType = ds.RescaleType
+        group.PixelValueTransformationSequence = [linear]
+        real.LUTLabel = 'PRIVATE-' + suffix
+        real.LUTExplanation = 'PRIVATE case'
+        real.RealWorldValueSlope, real.RealWorldValueIntercept = .01, -1
+        group.RealWorldValueMappingSequence = [real]
+        ds.SharedFunctionalGroupsSequence = [group]
+        pixels = ds.PixelData
+        assert ct_frame_domains(ds) == ('', False)
+        out = tmp_path / f'clean-{z}.dcm'
+        mapping.apply(ds).save_as(out, enforce_file_format=True)
+        assert b'PRIVATE' not in out.read_bytes()
+        clean = pydicom.dcmread(out)
+        assert clean.PatientIdentityRemoved == 'YES'
+        assert clean.PixelData == pixels
+        assert (clean.RescaleSlope, clean.RescaleIntercept) == (.25, -8)
+        assert ct_frame_domains(clean) == ('', False)
+        group = clean.SharedFunctionalGroupsSequence[0]
+        real = group.RealWorldValueMappingSequence[0]
+        assert group.PixelValueTransformationSequence[0].RescaleType == clean.RescaleType
+        assert (real.RealWorldValueSlope, real.RealWorldValueIntercept) == (.01, -1)
+        assert 0 < len(real.LUTLabel) <= 16
+        assert clean.RescaleType and clean.RescaleType != real.LUTLabel
+        aliases.append((clean.RescaleType, real.LUTLabel))
+    assert aliases[0] == aliases[2]
+    assert all(a != b for a, b in zip(aliases[0], aliases[1]))
+
+
+@pytest.mark.parametrize("unit", [
+    "HU", "US", "OD", "MGML", "Z_EFF", "ED", "EDW", "HU_MOD", "PCT",
+    "10^-2 Z_EFF", "10^-2MGML", "10^-2ED", "10^-3EDW", "ms", "BQML", "SUVbw", "mm2/s",
+])
+def test_anonymous_standard_units_and_mapping_names_remain_usable(tmp_path, unit):
+    from isotome_core.dicom_anonymizer import Anonymizer
+    ds = pydicom.dcmread(write_ct(tmp_path / 'source', 0))
+    ds.RescaleType = unit
+    real = pydicom.Dataset()
+    real.LUTLabel = 'ELECTRON_DENSITY'
+    ds.RealWorldValueMappingSequence = [real]
+    lut = pydicom.Dataset()
+    lut.ModalityLUTType = unit
+    ds.ModalityLUTSequence = [lut]
+    clean = Anonymizer().apply(ds)
+    assert clean.RescaleType == clean.ModalityLUTSequence[0].ModalityLUTType == unit
+    assert clean.RealWorldValueMappingSequence[0].LUTLabel == 'ELECTRON_DENSITY'
+
+
 @pytest.mark.parametrize("with_header", [False, True])
 def test_mixed_vr_is_readable_through_an_open_source(with_header):
     from io import BytesIO
