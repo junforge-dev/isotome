@@ -54,7 +54,7 @@ def import_series(client: DicomWebClient | DimseClient, selections: list[dict], 
         check_cancel(client.cancel)
         if snapshot.dicom_file_count != count or snapshot.skipped_file_count:
             raise PacsError(_msg('text.0337'))
-        snapshot = merge_import_snapshot(snapshot, base_series or {})
+        snapshot = merge_import_snapshot(snapshot, base_series if base_series is not None else {})
         check_cancel(client.cancel)
         return PacsImportResult(folder, snapshot)
     except BaseException:

@@ -382,3 +382,38 @@ def test_large_malformed_header_does_not_read_the_entire_payload(tmp_path, monke
     broken.write_bytes(original)
     fixed, = merge_import_snapshot(scan([broken]), {incomplete.series_instance_uid: incomplete}).series
     assert not fixed.unreadable_instances
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_pacs_first_readable_frames_respect_previously_unmatched_gaps(tmp_path, repair):
+    from isotome_core.series_import import SeriesImportIndex
+    from isotome_pacs.importer import import_series
+
+    files = [write_ct(tmp_path / str(z), z) for z in range(5)]
+    originals = [path.read_bytes() for path in files]
+    for path in files[1::2]:
+        damage(path, "vr")
+    catalog = SeriesImportIndex()
+    catalog.accept(scan(files[1::2]))
+    assert not catalog and len(catalog.pending_sources) == 2
+    baseline = catalog.copy()
+    chosen = list(range(5)) if repair else [0, 2, 4]
+
+    class Download(LocalClient):
+        def instance_uids(self, study, series):
+            return chosen
+
+        def download_instance(self, study, series, sop, path):
+            path.write_bytes(originals[sop])
+
+    selection = [dict(uid="2.25.15", studyUid="2.25.12", instances=len(chosen))]
+    result = import_series(Download(), selection, tmp_path / "pacs", lambda *_: None, base_series=baseline)
+    try:
+        catalog.accept(result.snapshot)
+        assert not catalog.pending_sources and not catalog.pending_evidence
+        assert len(baseline.pending_sources) == 2 and not baseline
+        current = catalog["2.25.15"]
+        assert len(current.unreadable_instances) == (0 if repair else 2)
+        assert len(current.instances) == len(chosen)
+    finally:
+        result.discard()

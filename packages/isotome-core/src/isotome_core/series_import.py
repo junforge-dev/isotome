@@ -2,8 +2,44 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from isotome_core.dicom_scanner import _build_series_from_map
+from isotome_core.dicom_scanner import _build_series_from_map, series_gaps
 from isotome_core.source_identity import SourceFrameIndex, require_unique_series_studies
+
+
+class SeriesImportIndex(dict):
+    """A catalog snapshot can know about gaps before it has a display row.
+
+    The pending sets belong to this catalog only. Copying it for a background
+    merge shares immutable observations, never mutable state with the UI.
+    """
+
+    def __init__(self, series=()):
+        super().__init__(series)
+        self.pending_sources = getattr(series, "pending_sources", frozenset())
+        self.pending_evidence = getattr(series, "pending_evidence", frozenset())
+
+    def copy(self):
+        return SeriesImportIndex(self)
+
+    def accept(self, snapshot):
+        self.update((s.series_instance_uid, s) for s in snapshot.series)
+        if not self.pending_sources and not snapshot.unreadable_sources:
+            return
+        # An indexed source now carries its own restrictions, including in
+        # split MR or CT display series. Only keep observations with no row.
+        represented = set()
+        for series in self.values():
+            for group in (series, *series.phases):
+                if group.instances:
+                    source = group.instances[0]
+                    represented.add((source.study_instance_uid, source.series_instance_uid))
+                    represented.add(("", source.series_instance_uid))
+        self.pending_sources = frozenset(
+            entry for entry in self.pending_sources | snapshot.unreadable_sources
+            if entry[:2] not in represented)
+        self.pending_evidence = frozenset(
+            entry for entry in self.pending_evidence | snapshot.unreadable_evidence
+            if entry[:2] not in represented)
 
 
 def _phase_sources(phase):
@@ -105,7 +141,8 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
                  if series.study_instance_uid in incoming_studies}
     affected = [series for series in base_series.values()
                 if series.study_instance_uid in incoming_studies]
-    if not affected:
+    pending_sources = getattr(base_series, "pending_sources", ())
+    if not affected and not pending_sources:
         return replace(result, series=_preserve_series_phase_identifiers(result.series, reference),
                        incoming_series_uids=frozenset(incoming_uids))
     sources = SourceFrameIndex()
@@ -136,6 +173,17 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
             files = new_files if sources.add(instance, refresh=True) else existing_files
             files.add(instance.path)
     groups = sources.series_map()
+    if pending_sources:
+        pending, stamps = defaultdict(set), defaultdict(set)
+        for study, uid, sop, media in pending_sources:
+            pending[study, uid].add((sop, media))
+        for study, uid, sop, media, key in base_series.pending_evidence:
+            stamps[study, uid].add((sop, media, key))
+        for group in groups:
+            gaps, observations = series_gaps(group, pending, stamps)
+            if gaps:
+                previous_gaps.setdefault(group, set()).update(gaps)
+                previous_evidence[group].update(observations)
     for group, gaps in previous_gaps.items():
         # Only a newly accepted source with an unambiguous identity can repair
         # an earlier failure. A duplicate, UID collision or same-batch failure
