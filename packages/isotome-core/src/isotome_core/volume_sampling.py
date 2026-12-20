@@ -13,6 +13,11 @@ class VolumeSamplingError(RuntimeError):
     pass
 
 
+# A few float64 ULPs on a 4096-wide grid. A vanishingly small neighbour
+# weight must not turn padding into tissue after finite-weight normalization.
+INDEX_ROUNDOFF = 1e-12
+
+
 def sample_volume(
     volume: np.ndarray,
     slice_coordinates: np.ndarray,
@@ -106,7 +111,7 @@ def sample_volume(
                        for r in (row0, row1)
                        for c in (column0, column1))
 
-    if not renormalize_missing or all(np.isfinite(value).all() for value in values):
+    if all(np.isfinite(value).all() for value in values):
         # The usual CT/PET neighbourhood has no missing voxels. Separable
         # linear interpolation needs neither eight weight arrays nor a
         # validity denominator. Float64 weights preserve signed HU and tiny
@@ -122,17 +127,28 @@ def sample_volume(
 
     # Missing/non-finite neighbours retain the original finite-weight
     # renormalization; they must not turn valid tissue into black holes.
+    # A strict sample must also ignore a missing corner with zero weight.
+    # Test support per axis, without rounding the interpolation weights.
+    # A small product of three genuine subvoxel offsets still counts.
+    support = np.zeros_like(slices, dtype=bool)
     numerator = np.zeros_like(slices, dtype=np.float64)
     denominator = np.zeros_like(slices, dtype=np.float64)
     for index, value in enumerate(values):
-        weight = ((slice_weight if index & 4 else 1 - slice_weight)
-                  * (row_weight if index & 2 else 1 - row_weight)
-                  * (column_weight if index & 1 else 1 - column_weight))
-        supported = np.isfinite(value) & (weight > 0)
+        ws = slice_weight if index & 4 else 1 - slice_weight
+        wr = row_weight if index & 2 else 1 - row_weight
+        wc = column_weight if index & 1 else 1 - column_weight
+        weight = ws * wr * wc
+        contributes = (ws > INDEX_ROUNDOFF) & (wr > INDEX_ROUNDOFF) & (wc > INDEX_ROUNDOFF)
+        finite_value = np.isfinite(value)
+        if renormalize_missing:
+            support |= finite_value & contributes
+        else:
+            valid &= finite_value | ~contributes
+        supported = finite_value & (weight > 0)
         numerator += np.where(supported, value, 0) * weight
         denominator += np.where(supported, weight, 0)
     sampled = np.full(slices.shape, np.nan, dtype=np.float32)
-    np.divide(numerator, denominator, out=sampled, where=denominator > 0)
+    np.divide(numerator, denominator, out=sampled, where=support if renormalize_missing else valid)
 
     # Volume 之外的位置保留为缺失模态值；apply_window 会将其显示为背景。
     sampled[~valid] = np.nan

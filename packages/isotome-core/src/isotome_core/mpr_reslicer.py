@@ -18,7 +18,7 @@ from isotome_core.model.dicom_core import (
     MprViewGrids,
 )
 from isotome_core.mpr_rotation import resolve_sampling_basis
-from isotome_core.volume_sampling import sample_volume, VolumeSamplingError
+from isotome_core.volume_sampling import INDEX_ROUNDOFF, sample_volume, VolumeSamplingError
 
 
 if TYPE_CHECKING:
@@ -420,7 +420,7 @@ class MprReslicer:
                 total = valid_a * (1 - weight) + valid_b * weight
                 value = np.where(valid_a, a, 0.) * (1 - weight) + np.where(valid_b, b, 0.) * weight
                 result[rows].fill(np.nan)
-                np.divide(value, total, out=result[rows], where=total > 0)
+                np.divide(value, total, out=result[rows], where=total > INDEX_ROUNDOFF)
         return result
 
     def _sample_slab(
