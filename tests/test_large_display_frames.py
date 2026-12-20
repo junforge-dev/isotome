@@ -9,6 +9,30 @@ from isotome_core.model import WindowLevel
 from isotome_core.scalar_display import pack_scalar
 
 
+@pytest.mark.parametrize("slope,intercept", [
+    (1., -1024.), (1., .123456789), (.75, 0.), (-1., 4000.),
+    (.10000001, -10.1), (-.2, 6553.3), (.0000079, -.17264007),
+])
+@pytest.mark.parametrize("dtype", ["<i2", ">u2"])
+def test_rescale_preserves_double_rounding_and_stored_padding(dtype, slope, intercept):
+    from pydicom.dataset import Dataset
+
+    ds = Dataset()
+    ds.Modality = "CT"
+    ds.RescaleSlope, ds.RescaleIntercept = slope, intercept
+    ds.PixelPaddingValue, ds.PixelPaddingRangeLimit = 11, 9
+    # Every 16-bit code, noncontiguous and read-only. Exercise strip boundaries.
+    source = np.arange(4 * 65536).astype(dtype).reshape(512, 512)[::-1, ::-1]
+    source.flags.writeable = False
+    reference = source.astype("f8") * slope
+    reference += intercept
+    reference[(9 <= source) & (source <= 11)] = np.nan
+    result = DicomLoader.rescale_pixels(source, ds)
+    assert result.flags.c_contiguous and result.dtype == np.float32
+    np.testing.assert_array_equal(result, reference.astype("f4"))
+    np.testing.assert_array_equal(source[::-1, ::-1].ravel(), np.arange(source.size).astype(dtype))
+
+
 def test_scalar_display_accepts_a_single_sample():
     value = np.asarray(17.)
     rgba, origin, _ = pack_scalar(value)
@@ -78,10 +102,19 @@ def test_texture_packing_matches_integer_codes_and_validity(mode):
     np.testing.assert_array_equal(rgba[..., 3], finite.astype("u1") * 255)
 
 
-@pytest.mark.parametrize("mode", ["window", "texture"])
+@pytest.mark.parametrize("mode", ["window", "texture", "rescale", "rescale-padded"])
 def test_large_frame_temporary_memory_does_not_scale_like_float64_copies(mode):
     samples = np.arange(1536 * 2048, dtype="f4").reshape(1536, 2048)
     samples[20, 0] = np.nan
+    if mode.startswith("rescale"):
+        from pydicom.dataset import Dataset
+        ds = Dataset()
+        ds.Modality = "CT"
+        ds.RescaleSlope, ds.RescaleIntercept = (1., -1024.) if mode == "rescale" else (.10000001, -10.1)
+        if mode == "rescale-padded":
+            ds.PixelPaddingValue = 0
+        stored = np.arange(samples.size, dtype=np.uint16).reshape(samples.shape)
+        DicomLoader.rescale_pixels(stored[:1], ds)
     tracing = tracemalloc.is_tracing()
     if not tracing:
         tracemalloc.start()
@@ -90,11 +123,18 @@ def test_large_frame_temporary_memory_does_not_scale_like_float64_copies(mode):
         tracemalloc.reset_peak()
         if mode == "texture":
             result = pack_scalar(samples)[0]
+        elif mode.startswith("rescale"):
+            result = DicomLoader.rescale_pixels(stored, ds)
         else:
             result = DicomLoader.apply_window(samples, WindowLevel(1200., 2400.), False)
         peak = tracemalloc.get_traced_memory()[1] - before
     finally:
         if not tracing:
             tracemalloc.stop()
-    assert peak < result.nbytes + 12 * 1024**2, (mode, peak, result.nbytes)
-    assert samples[0, 1] == 1. and np.isnan(samples[20, 0])
+    max_overhead_mib = 2.75 if mode.startswith("rescale") else 12
+    assert peak < result.nbytes + max_overhead_mib * 1024**2, (mode, peak, result.nbytes)
+    if mode.startswith("rescale"):
+        assert stored[0, 1] == 1 and stored[0, 0] == 0
+        assert np.isnan(result[0, 0]) == (mode == "rescale-padded")
+    else:
+        assert samples[0, 1] == 1. and np.isnan(samples[20, 0])

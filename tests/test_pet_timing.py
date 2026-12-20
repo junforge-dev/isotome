@@ -48,3 +48,78 @@ def test_conflicting_private_and_public_start_keep_only_activity():
     ctx = build_pet_quantification_context(ds)
     assert ctx.mapping_for('SUVbw') is None
     assert ctx.mapping_for('kBqml').scale == .001
+
+
+@pytest.mark.parametrize("case", [
+    "two_injections", "partial_injection_date", "partial_injection_time", "partial_acquisition",
+    "partial_series", "expired", "multi_dose", "multi_weight", "zero_after_decay",
+])
+def test_ambiguous_pet_information_cannot_produce_a_derived_suv(case):
+    from copy import deepcopy
+
+    from isotome_core.pet_quantification import resolve_decay_corrected_dose_bq
+
+    ds = pet()
+    item = ds.RadiopharmaceuticalInformationSequence[0]
+    if case == "two_injections":
+        other = deepcopy(item)
+        other.RadionuclideTotalDose *= 2
+        ds.RadiopharmaceuticalInformationSequence.append(other)
+    elif case == "partial_injection_date":
+        item.RadiopharmaceuticalStartDateTime = "20260102"
+        del item.RadiopharmaceuticalStartTime
+    elif case == "partial_injection_time":
+        item.RadiopharmaceuticalStartTime = "23"
+    elif case == "partial_acquisition":
+        ds.AcquisitionDateTime = "20260102"
+    elif case == "partial_series":
+        # This is not evidence that the scan started at exactly midnight.
+        ds.SeriesTime = "00"
+    elif case == "expired":
+        item.RadiopharmaceuticalStartDateTime = "20251217235000"
+        del item.RadiopharmaceuticalStartTime
+    elif case == "multi_dose":
+        item.RadionuclideTotalDose = [350000000, 100000000]
+    elif case == "multi_weight":
+        ds.PatientWeight = [70, 80]
+    elif case == "zero_after_decay":
+        item.RadionuclideHalfLife = 0.001
+
+    ctx = build_pet_quantification_context(ds)
+    assert ctx.mapping_for("kBqml").scale == .001
+    assert ctx.mapping_for("SUVbw") is None
+    assert ctx.mapping_for("SUL") is None
+    assert ctx.mapping_for("SUVbsa") is None
+    if case == "two_injections":
+        assert ctx.tracer_name is None
+    scale, warning = DicomLoader._suvbw_scale(ds, None)
+    assert scale is None and warning
+    if case != "multi_weight":
+        dose, reason = resolve_decay_corrected_dose_bq(ds)
+        assert dose is None and reason
+
+
+def test_explicit_pet_date_crosses_midnight_and_preserves_fractional_seconds():
+    ds = pet()
+    ds.AcquisitionDateTime = "20260102001000.975+0800"
+    item = ds.RadiopharmaceuticalInformationSequence[0]
+    item.RadiopharmaceuticalStartDateTime = "20260101155000.125+0000"
+    expected = 70_000 / (350_000_000 * exp(-log(2) * 1200.85 / 6586.2))
+    ctx = build_pet_quantification_context(ds)
+    assert ctx.mapping_for("SUVbw").scale == pytest.approx(expected, rel=1e-12)
+    assert DicomLoader._suvbw_scale(ds, None)[0] == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize("half_life", [10., 18.])
+def test_finite_decayed_dose_must_not_overflow_the_display_domain(half_life):
+    ds = pet()
+    ds.BitsStored, ds.PixelRepresentation = 16, 0
+    ds.PatientSize, ds.PatientSex = 1.8, "M"
+    ds.RadiopharmaceuticalInformationSequence[0].RadionuclideHalfLife = half_life
+    ctx = build_pet_quantification_context(ds)
+    assert ctx.mapping_for("kBqml").scale == .001
+    assert ctx.mapping_for("SUVbw") is None
+    assert ctx.mapping_for("SUL") is None
+    assert ctx.mapping_for("SUVbsa") is None
+    scale, warning = DicomLoader._suvbw_scale(ds, None)
+    assert scale is None and warning

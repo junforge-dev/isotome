@@ -2,18 +2,33 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
+import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from pydicom import FileDataset
 
 
+def _offset(text: str) -> tzinfo:
+    if not re.fullmatch(r"[+-]\d{4}", text):
+        raise ValueError("Invalid DICOM UTC offset")
+    parsed = datetime.strptime(text, "%z")
+    if not timedelta(hours=-12) <= parsed.utcoffset() <= timedelta(hours=14):
+        raise ValueError("DICOM UTC offset outside range")
+    return parsed.tzinfo
+
+
 def _parse_dicom_datetime(value: Any) -> datetime | None:
     from pydicom.valuerep import DT
     text = str(value).strip() if value is not None else None
-    if text is None:
+    # PS3.5 6.2 permits partial dates and times. Missing components represent
+    # unknown precision, not zeroes. Only derive a dose from a complete clock.
+    match = re.fullmatch(r"\d{14}(?:\.\d{1,6})?([+-]\d{4})?", text or "")
+    if not match:
         return None
     try:
+        if match[1]:
+            _offset(match[1])
         parsed = DT(text)
     except (TypeError, ValueError):
         return None
@@ -35,7 +50,7 @@ def _parse_dicom_date(value: Any) -> date | None:
 def _parse_dicom_time(value: Any) -> time | None:
     from pydicom.valuerep import TM
     text = str(value).strip() if value is not None else None
-    if text is None:
+    if not re.fullmatch(r"\d{6}(?:\.\d{1,6})?", text or ""):
         return None
     try:
         parsed = TM(text)
@@ -72,8 +87,11 @@ def _private_pet_datetime(dataset: FileDataset, group: int, creator: str, elemen
 def pet_scan_start(
     dataset: FileDataset, offset: tzinfo | None, *, check_all_beds: bool,
 ) -> datetime | None:
-    acquisition = _parse_dicom_datetime(dataset.get("AcquisitionDateTime"))
-    if acquisition is None:
+    if dataset.get("AcquisitionDateTime"):
+        acquisition = _parse_dicom_datetime(dataset.get("AcquisitionDateTime"))
+        if acquisition is None:
+            return None
+    else:
         acquisition = _combine_datetime(
             dataset.get("AcquisitionDate"), dataset.get("AcquisitionTime"),
         )
@@ -81,6 +99,8 @@ def pet_scan_start(
     series = _with_dataset_offset(
         _combine_datetime(dataset.get("SeriesDate"), dataset.get("SeriesTime")), offset,
     )
+    if series is None and dataset.get("SeriesDate") and dataset.get("SeriesTime"):
+        return None
 
     # QIBA SUV vendor-neutral pseudocode (2018). Acquisition can be the
     # start of this bed. A later SeriesTime can be a reconstruction time.
@@ -117,11 +137,9 @@ def radiopharmaceutical_start_datetime(
     acquisition: datetime,
     offset: tzinfo | None,
 ) -> datetime | None:
-    parsed = _parse_dicom_datetime(
-        getattr(item, "RadiopharmaceuticalStartDateTime", None)
-    )
-    if parsed is not None:
-        return _with_dataset_offset(parsed, offset)
+    explicit = getattr(item, "RadiopharmaceuticalStartDateTime", None)
+    if explicit:
+        return _with_dataset_offset(_parse_dicom_datetime(explicit), offset)
 
     parsed_time = _parse_dicom_time(
         getattr(item, "RadiopharmaceuticalStartTime", None)
@@ -137,7 +155,7 @@ def radiopharmaceutical_start_datetime(
 
 def dataset_utc_offset(dataset: FileDataset) -> tzinfo | None:
     value = dataset.get("TimezoneOffsetFromUTC")
-    return datetime.strptime(str(value), "%z").tzinfo if value else None
+    return _offset(str(value).strip()) if value else None
 
 
 def scan_start_key(start: datetime) -> str:

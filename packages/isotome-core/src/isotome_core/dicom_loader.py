@@ -3,7 +3,7 @@ from __future__ import annotations
 from isotome_core.messages import message as _msg
 import os
 from collections import OrderedDict
-from math import exp, isfinite, log
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,9 +13,7 @@ from isotome_core.enhanced_frames import is_enhanced_ct
 from isotome_core.model.dicom_types import VoiLut
 from isotome_core.pixel_calibration import invalid_pet_mr_rescale, linear_rescale
 from isotome_core.mr import MR_MINIMUM_WINDOW, automatic_mr_window, read_mr_parameters, validate_mr_dataset
-from isotome_core.pet_timing import (
-    dataset_utc_offset, pet_scan_start, radiopharmaceutical_start_datetime, scan_start_key,
-)
+from isotome_core.pet_quantification import pet_dose, pet_mapping_representable, radiopharmaceutical_item, safe_float
 
 from isotome_core.model import (
     DicomLoadResult,
@@ -46,16 +44,26 @@ def _optional_float(value: Any) -> float | None:
         return None
 
 
-def stored_padding_mask(stored_pixels: np.ndarray, dataset) -> np.ndarray | None:
-    """Identify the inclusive DICOM padding interval before modality rescale."""
+def _padding_range(dataset):
     padding = _optional_float(getattr(dataset, "PixelPaddingValue", None))
     if padding is None:
         return None
     limit = _optional_float(getattr(dataset, "PixelPaddingRangeLimit", None))
-    if limit is None:
-        return stored_pixels == padding
-    lower, upper = sorted((padding, limit))
+    return (padding, padding) if limit is None else (min(padding, limit), max(padding, limit))
+
+
+def _padding_mask(stored_pixels, bounds):
+    if bounds is None:
+        return None
+    lower, upper = bounds
+    if lower == upper:
+        return stored_pixels == lower
     return (stored_pixels >= lower) & (stored_pixels <= upper)
+
+
+def stored_padding_mask(stored_pixels: np.ndarray, dataset) -> np.ndarray | None:
+    """Identify the inclusive DICOM padding interval before modality rescale."""
+    return _padding_mask(stored_pixels, _padding_range(dataset))
 
 
 def _presentation_window(dataset, samples):
@@ -224,17 +232,6 @@ def _string_values(value: Any) -> tuple[str, ...]:
         return (text,) if text else ()
 
 
-def _radiopharmaceutical_item(dataset: FileDataset):
-    sequence = getattr(
-        dataset,
-        "RadiopharmaceuticalInformationSequence",
-        None,
-    )
-    if sequence is None or len(sequence) != 1:
-        return None
-    return sequence[0]
-
-
 def _suv_unit(suv_type: str | None) -> tuple[str, str]:
     normalized = (suv_type or "BW").strip().upper()
     mapping = {
@@ -286,6 +283,22 @@ def display_rows(pixels, limit=131072):
     step = max(1, limit // pixels.shape[1])
     for first in range(0, pixels.shape[0], step):
         yield slice(first, first + step)
+
+
+def _linear_pixels(stored, slope, intercept):
+    """Match the float64 DICOM transform, rounding only the final result."""
+    if (slope == 1. and stored.dtype.kind in "iu" and stored.itemsize <= 2
+            and intercept.is_integer() and abs(intercept) <= 2**24 - 65536):
+        # All inputs and all possible sums are exactly representable as float32.
+        return np.add(stored, intercept, dtype=np.float32)
+    values = np.empty(stored.shape, dtype=np.float32)
+    if slope == 1.:
+        np.add(stored, intercept, dtype=np.float64, out=values)
+    else:
+        for rows in display_rows(stored):
+            product = np.multiply(stored[rows], slope, dtype=np.float64)
+            np.add(product, intercept, dtype=np.float64, out=values[rows])
+    return values
 
 
 class DicomLoader:
@@ -531,35 +544,47 @@ class DicomLoader:
         from isotome_core.color_image import is_color
         if is_color(dataset):
             return np.ascontiguousarray(stored)
-        padding_mask = stored_padding_mask(stored, dataset)
+        bounds = _padding_range(dataset)
         # RWVM and supplemental palettes address stored samples, independently
         # of rescale. Keep exact signed integers only for frames needing them.
         modality = str(dataset.get("Modality", "")).upper()
         if modality == "CT" and (dataset.get("RealWorldValueMappingSequence")
                                  or (is_enhanced_ct(dataset) and dataset.get("PixelPresentation") == "COLOR")):
             dataset._isotome_ct_stored = stored.copy()
-        if modality == "PT" and dataset.get("RealWorldValueMappingSequence"):
-            # RWVM bounds describe stored samples and exclude declared padding.
-            dataset._isotome_pet_stored_range = None
-            if padding_mask is None:
-                dataset._isotome_pet_stored_range = float(stored.min()), float(stored.max())
-            elif not padding_mask.all():
-                valid = stored[~padding_mask]
-                dataset._isotome_pet_stored_range = float(valid.min()), float(valid.max())
+        pet_range = modality == "PT" and bool(dataset.get("RealWorldValueMappingSequence"))
+        lower, upper = float("inf"), float("-inf")
         use_stored = ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset)
+        transform = None if use_stored else linear_rescale(dataset)
         with np.errstate(over="ignore", invalid="ignore"):
-            transformed = stored if use_stored else apply_modality_lut(stored, dataset)
-            values = np.asarray(transformed, dtype=np.float32)
-        if modality in ("CT", "PT", "MR") and not use_stored:
-            # Only source padding may create NaN during the linear transform.
-            invalid = ~np.isfinite(values)
-            if padding_mask is not None:
-                invalid &= ~padding_mask
-            if invalid.any():
-                raise ValueError(_msg("ct.invalidSamples" if modality == "CT" else "pixel.invalidSamples"))
-        if padding_mask is not None:
+            if transform is not None:
+                values = _linear_pixels(stored, *transform)
+            else:
+                # Preserve LUT precedence and unsupported-transform handling.
+                transformed = stored if use_stored else apply_modality_lut(stored, dataset)
+                values = np.asarray(transformed, dtype=np.float32)
+        if bounds is not None and (not values.flags.writeable or np.may_share_memory(values, stored)):
             values = values.copy()
-            values[padding_mask] = np.nan
+        validate = modality in ("CT", "PT", "MR") and not use_stored
+        if validate or pet_range or bounds is not None:
+            for rows in display_rows(values):
+                block, raw = values[rows], stored[rows]
+                mask = _padding_mask(raw, bounds)
+                if validate:
+                    # Only source padding may create non-finite modality values.
+                    invalid = ~np.isfinite(block)
+                    if mask is not None:
+                        invalid &= ~mask
+                    if invalid.any():
+                        raise ValueError(_msg("ct.invalidSamples" if modality == "CT" else "pixel.invalidSamples"))
+                if mask is not None:
+                    block[mask] = np.nan
+                if pet_range:
+                    # RWVM bounds describe stored samples and exclude padding.
+                    valid = raw if mask is None else raw[~mask]
+                    if valid.size:
+                        lower, upper = min(lower, float(valid.min())), max(upper, float(valid.max()))
+        if pet_range:
+            dataset._isotome_pet_stored_range = (lower, upper) if lower <= upper else None
         return np.ascontiguousarray(values, dtype=np.float32)
 
     _padding_mask = staticmethod(stored_padding_mask)
@@ -622,7 +647,14 @@ class DicomLoader:
                        else rwvm_options[0])
             option = next((item for item in rwvm_options if item.unit_id == preferred_unit), default)
             values = np.ascontiguousarray(option.convert_source(modality_pixels), dtype=np.float32)
-            return values, DicomLoader.pet_rwvm_value_meta(units, option, rwvm_options), option.scale_from_source
+            meta = DicomLoader.pet_rwvm_value_meta(units, option, rwvm_options)
+            if units == "BQML" and not any(o.unit_id == "suvbw" for o in rwvm_options):
+                # A valid activity mapping does not make an ambiguous dose reliable.
+                from dataclasses import replace
+                _, warning = DicomLoader._suvbw_scale(dataset, pet_series_start)
+                if warning:
+                    meta = replace(meta, warning=warning, quantification="unavailable")
+            return values, meta, option.scale_from_source
 
         if units == "GML":
             unit, normalized_type = _suv_unit(suv_type)
@@ -771,67 +803,15 @@ class DicomLoader:
         if calibration[1] != 0:
             return None, _msg("pet.nonzeroIntercept")
 
-        corrected = {
-            value.upper()
-            for value in _string_values(
-                getattr(dataset, "CorrectedImage", None)
-            )
-        }
-        missing_corrections = sorted({"ATTN", "DECY"} - corrected)
-        if missing_corrections:
-            return None, (
-                _msg('text.0064') + "/".join(missing_corrections)
-                + _msg('text.0065')
-            )
+        weight = safe_float(getattr(dataset, "PatientWeight", None))
+        if weight is None or weight <= 0:
+            return None, _msg("text.0067")
+        dose = pet_dose(dataset, pet_series_start)
+        if dose.bq is None:
+            return None, dose.warning
 
-        decay_correction = (
-            _optional_str(getattr(dataset, "DecayCorrection", None)) or ""
-        ).upper()
-        if decay_correction not in {"START", "ADMIN"}:
-            return None, _msg('text.0066')
-
-        patient_weight_kg = _optional_float(
-            getattr(dataset, "PatientWeight", None)
-        )
-        if patient_weight_kg is None or patient_weight_kg <= 0:
-            return None, _msg('text.0067')
-
-        item = _radiopharmaceutical_item(dataset)
-        if item is None:
-            return None, _msg('text.0068')
-        total_dose_bq = _optional_float(
-            getattr(item, "RadionuclideTotalDose", None)
-        )
-        if total_dose_bq is None or total_dose_bq <= 0:
-            return None, _msg('text.0069')
-
-        corrected_dose_bq = total_dose_bq
-        if decay_correction == "START":
-            half_life_seconds = _optional_float(item.get("RadionuclideHalfLife"))
-            if half_life_seconds is None or not isfinite(half_life_seconds) or half_life_seconds <= 0:
-                return None, _msg('text.0070')
-            try:
-                offset = dataset_utc_offset(dataset)
-                scan_start = pet_scan_start(dataset, offset, check_all_beds=pet_series_start is not None)
-                if scan_start is None or (
-                    pet_series_start is not None and scan_start_key(scan_start) != pet_series_start
-                ):
-                    return None, _msg("pet.scanStartUnavailable")
-                administration = radiopharmaceutical_start_datetime(item, scan_start, offset)
-                if administration is None:
-                    return None, _msg('text.0072')
-                elapsed_seconds = (scan_start - administration).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                # An explicit UTC offset cannot be compared to an unknown one.
-                return None, _msg("pet.scanStartUnavailable")
-            if elapsed_seconds < 0:
-                return None, _msg('text.0073')
-            corrected_dose_bq *= exp(-log(2.0) * elapsed_seconds / half_life_seconds)
-        if not isfinite(corrected_dose_bq) or corrected_dose_bq <= 0:
-            return None, _msg('text.0074')
-
-        scale = patient_weight_kg * 1000.0 / corrected_dose_bq
-        if not isfinite(scale) or scale <= 0:
+        scale = weight * 1000.0 / dose.bq
+        if scale <= 0 or not pet_mapping_representable(dataset, scale):
             return None, _msg('text.0075')
         return scale, None
 
@@ -990,7 +970,7 @@ class DicomLoader:
     def extract_instance_meta(
         dataset: FileDataset,
     ) -> InstanceDisplayMeta:
-        radiopharmaceutical_item = _radiopharmaceutical_item(dataset)
+        radiopharmaceutical = radiopharmaceutical_item(dataset)
         window, function = source_voi(dataset)
         # PET's viewer range is rebuilt in the selected unit from zero to
         # an upper bound. It is independent of the source VOI shape.
@@ -1033,12 +1013,12 @@ class DicomLoader:
             radiopharmaceutical=(
                 _optional_str(
                     getattr(
-                        radiopharmaceutical_item,
+                        radiopharmaceutical,
                         "Radiopharmaceutical",
                         None,
                     )
                 )
-                if radiopharmaceutical_item is not None
+                if radiopharmaceutical is not None
                 else None
             ),
             pet_units=_optional_str(getattr(dataset, "Units", None)),

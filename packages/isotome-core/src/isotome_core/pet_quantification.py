@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
 from math import exp, floor, isclose, isfinite, log, log10
 import re
 from typing import TYPE_CHECKING, Iterable, Iterator
 
 import numpy as np
 
+from isotome_core.messages import message as _msg
 from isotome_core.pixel_calibration import invalid_pet_mr_rescale, linear_rescale, mapping_unit
 from isotome_core.pet_timing import (
     dataset_utc_offset, pet_scan_start, pet_scan_start_candidate,
@@ -120,7 +120,7 @@ def normalize_pet_unit(value: object | None) -> str:
 def safe_float(value: object | None) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if isfinite(number) else None
 
@@ -147,70 +147,6 @@ def _sequence_items(dataset: Dataset | None, name: str) -> tuple[Dataset, ...]:
         return ()
 
 
-def _parse_timezone_offset(value: object | None) -> timezone | None:
-    text = str(value or "").strip()
-    if len(text) != 5 or text[0] not in "+-" or not text[1:].isdigit():
-        return None
-    hours = int(text[1:3])
-    minutes = int(text[3:5])
-    if hours > 14 or minutes > 59:
-        return None
-    delta = timedelta(hours=hours, minutes=minutes)
-    return timezone(delta if text[0] == "+" else -delta)
-
-
-def _parse_dicom_datetime(
-    date_value: object | None,
-    time_value: object | None = None,
-    *,
-    default_timezone: timezone | None = None,
-) -> datetime | None:
-    original_date = str(date_value or "").strip()
-    date_text = "".join(char for char in original_date if char.isdigit())
-    raw_time = str(time_value or "").strip()
-    if time_value is None and len(date_text) > 8:
-        match = re.fullmatch(
-            r"(?P<body>\d{4,14})(?:\.(?P<fraction>\d{1,6}))?(?P<offset>[+-]\d{4})?",
-            original_date,
-        )
-        if match is None:
-            return None
-        datetime_text = match.group("body")[:14].ljust(14, "0")
-        fraction = match.group("fraction") or ""
-        try:
-            parsed = datetime.strptime(datetime_text, "%Y%m%d%H%M%S")
-            parsed_timezone = _parse_timezone_offset(match.group("offset"))
-            return parsed.replace(
-                microsecond=int(fraction.ljust(6, "0") or "0"),
-                tzinfo=parsed_timezone or default_timezone,
-            )
-        except ValueError:
-            return None
-    if len(date_text) < 8:
-        return None
-    time_head, _, time_fraction = raw_time.partition(".")
-    time_text = "".join(char for char in time_head if char.isdigit())[:6].ljust(6, "0")
-    try:
-        parsed = datetime.strptime(f"{date_text[:8]}{time_text}", "%Y%m%d%H%M%S")
-        microsecond = int("".join(char for char in time_fraction if char.isdigit())[:6].ljust(6, "0") or "0")
-        return parsed.replace(microsecond=microsecond, tzinfo=default_timezone)
-    except ValueError:
-        return None
-
-
-def _whole_body_start(dataset: Dataset) -> bool:
-    types = getattr(dataset, "SeriesType", ())
-    first = types.split("\\")[0] if isinstance(types, str) else next(iter(types), "")
-    return str(first).strip().upper() == "WHOLE BODY" and getattr(dataset, "DecayCorrection", "") == "START"
-
-
-def _start_candidate(dataset: Dataset, *, allow_series: bool) -> datetime | None:
-    try:
-        return pet_scan_start(dataset, dataset_utc_offset(dataset), check_all_beds=allow_series)
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
 def whole_body_reference_key(dataset: Dataset) -> str | None:
     """Series-wide comparison key for START, including static multi-bed acquisitions."""
     if str(dataset.get("DecayCorrection", "")).strip().upper() != "START":
@@ -218,48 +154,73 @@ def whole_body_reference_key(dataset: Dataset) -> str | None:
     return pet_scan_start_candidate(dataset)
 
 
-def resolve_decay_corrected_dose_bq(
-    dataset: Dataset | None, *, series_reference: str | None = None
-) -> tuple[float | None, str | None]:
-    radiopharmaceutical = _first_sequence_item(dataset, "RadiopharmaceuticalInformationSequence")
-    if dataset is None or radiopharmaceutical is None:
-        return None, "Missing Radiopharmaceutical Information Sequence"
-    dose = safe_float(getattr(radiopharmaceutical, "RadionuclideTotalDose", None))
-    if dose is None or dose <= 0.0:
-        return None, "Missing or invalid injected dose"
+@dataclass(frozen=True, slots=True)
+class PetDose:
+    """One dose decision for the renderer and quantitative unit mappings."""
+
+    bq: float | None
+    reason: str | None = None
+    warning: str | None = None
+
+
+def radiopharmaceutical_item(dataset: Dataset | None) -> Dataset | None:
+    sequence = getattr(dataset, "RadiopharmaceuticalInformationSequence", None)
+    return sequence[0] if sequence and len(sequence) == 1 else None
+
+
+def pet_dose(dataset: Dataset | None, series_reference: str | None = None) -> PetDose:
+    drug = radiopharmaceutical_item(dataset)
+    if dataset is None or drug is None:
+        return PetDose(None, "Missing or ambiguous Radiopharmaceutical Information Sequence", _msg("text.0068"))
+    dose = safe_float(getattr(drug, "RadionuclideTotalDose", None))
+    if dose is None or dose <= 0:
+        return PetDose(None, "Missing or invalid injected dose", _msg("text.0069"))
 
     flags = getattr(dataset, "CorrectedImage", ()) or ()
     if isinstance(flags, str):
         flags = flags.split("\\")
     corrections = {str(flag).strip().upper() for flag in flags}
-    if "DECY" not in corrections:
-        return None, "PET pixels are not marked as decay corrected"
-    if "ATTN" not in corrections:
-        return None, "PET pixels are not marked as attenuation corrected"
-    decay_correction = str(getattr(dataset, "DecayCorrection", "") or "").strip().upper()
-    if decay_correction == "ADMIN":
-        return float(dose), None
-    if decay_correction != "START":
-        return None, "Decay Correction must identify START or ADMIN"
+    missing = sorted({"DECY", "ATTN"} - corrections)
+    if missing:
+        reason = ("PET pixels are not marked as decay corrected" if "DECY" in missing
+                  else "PET pixels are not marked as attenuation corrected")
+        return PetDose(None, reason, _msg("text.0064") + "/".join(missing) + _msg("text.0065"))
+    decay = str(getattr(dataset, "DecayCorrection", "") or "").strip().upper()
+    if decay == "ADMIN":
+        return PetDose(dose)
+    if decay != "START":
+        return PetDose(None, "Decay Correction must identify START or ADMIN", _msg("text.0066"))
 
-    half_life = safe_float(getattr(radiopharmaceutical, "RadionuclideHalfLife", None))
-    if half_life is None or half_life <= 0.0:
-        return None, "Missing or invalid radionuclide half-life"
-
+    half_life = safe_float(getattr(drug, "RadionuclideHalfLife", None))
+    if half_life is None or half_life <= 0:
+        return PetDose(None, "Missing or invalid radionuclide half-life", _msg("text.0070"))
     try:
         offset = dataset_utc_offset(dataset)
         scan = pet_scan_start(dataset, offset, check_all_beds=series_reference is not None)
         if scan is None or (series_reference is not None and scan_start_key(scan) != series_reference):
-            return None, "Missing or inconsistent PET decay reference time"
-        injection = radiopharmaceutical_start_datetime(radiopharmaceutical, scan, offset)
+            return PetDose(None, "Missing or inconsistent PET decay reference time", _msg("pet.scanStartUnavailable"))
+        injection = radiopharmaceutical_start_datetime(drug, scan, offset)
         if injection is None:
-            return None, "Missing injection or acquisition time"
-        elapsed_seconds = (scan - injection).total_seconds()
+            return PetDose(None, "Missing or incomplete administration time", _msg("text.0072"))
+        elapsed = (scan - injection).total_seconds()
     except (TypeError, ValueError, OverflowError):
-        return None, "Injection and reference time offsets are inconsistent"
-    if elapsed_seconds < 0.0 or elapsed_seconds > 14 * 24 * 3600:
-        return None, "Injection and acquisition times are inconsistent"
-    return float(dose) * exp(-log(2.0) * elapsed_seconds / float(half_life)), None
+        return PetDose(None, "Injection and reference time offsets are inconsistent", _msg("pet.scanStartUnavailable"))
+    if elapsed < 0:
+        return PetDose(None, "Administration is later than acquisition", _msg("text.0073"))
+    # Keep the existing quantitative context's plausibility bound for all callers.
+    if elapsed > 14 * 24 * 3600:
+        return PetDose(None, "Injection and acquisition times are inconsistent", _msg("pet.scanStartUnavailable"))
+    corrected = dose * exp(-log(2.0) * elapsed / half_life)
+    if not _valid_positive(corrected):
+        return PetDose(None, "Invalid decay-corrected dose", _msg("text.0074"))
+    return PetDose(corrected)
+
+
+def resolve_decay_corrected_dose_bq(
+    dataset: Dataset | None, *, series_reference: str | None = None
+) -> tuple[float | None, str | None]:
+    dose = pet_dose(dataset, series_reference)
+    return dose.bq, dose.reason
 
 
 def _rwvm_unit(item: Dataset) -> tuple[str | None, float, str]:
@@ -293,6 +254,15 @@ def _rwvm_bounds(item: Dataset, *, allow_unbounded: bool) -> tuple[float, float]
     return (low, high) if low is not None and high is not None and low <= high else None
 
 
+def _stored_limits(dataset: Dataset) -> tuple[int, int] | None:
+    bits = safe_float(dataset.get("BitsStored"))
+    if bits is None or not bits.is_integer() or not 1 <= bits <= 64:
+        return None
+    signed = dataset.get("PixelRepresentation", 0) == 1
+    limit = 2 ** (int(bits) - int(signed))
+    return -limit if signed else 0, limit - 1
+
+
 def _measurement_units_from_rwvm(
     dataset: Dataset | None, stored_range: tuple[float, float] | None = None,
 ) -> Iterator[tuple[str, float, float, str]]:
@@ -300,12 +270,10 @@ def _measurement_units_from_rwvm(
     items = _sequence_items(dataset, "RealWorldValueMappingSequence")
     if not items or dataset is None:
         return
-    bits = safe_float(dataset.get("BitsStored"))
-    integer = bits is not None and bits.is_integer() and 1 <= bits <= 64
-    if stored_range is None and integer:
-        signed = dataset.get("PixelRepresentation", 0) == 1
-        limit = 2 ** (int(bits) - int(signed))
-        stored_range = (-limit if signed else 0, limit - 1)
+    limits = _stored_limits(dataset)
+    integer = limits is not None
+    if stored_range is None:
+        stored_range = limits
     domain = stored_range if stored_range is not None else (-float("inf"), float("inf"))
     if domain[0] > domain[1]:
         return
@@ -316,7 +284,7 @@ def _measurement_units_from_rwvm(
         if unit is None:
             continue
         pieces = groups.setdefault(unit, [])
-        bounds = _rwvm_bounds(item, allow_unbounded=bits is None and "PixelData" not in dataset)
+        bounds = _rwvm_bounds(item, allow_unbounded=dataset.get("BitsStored") is None and "PixelData" not in dataset)
         if bounds is None:
             pieces.append((domain[0], domain[1], None, label))
             continue
@@ -360,17 +328,27 @@ def _mapping_from_stored_to_cached(dataset: Dataset, rwv_slope: float, rwv_inter
     slope, intercept = calibration or (1., 0.)
     scale = rwv_slope / slope
     offset = rwv_intercept - intercept * scale
-    # The cached representation and unit switching both use float32.
+    if not pet_mapping_representable(dataset, scale, offset, stored_range):
+        return None
+    return scale, offset
+
+
+def pet_mapping_representable(dataset, scale, offset=0., stored_range=None) -> bool:
+    """Check the cached float32 transform, including the ends of its input domain."""
+    if stored_range is None:
+        stored_range = _stored_limits(dataset)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        if not np.isfinite(np.float32(scale)) or not np.float32(scale) or not np.isfinite(np.float32(offset)):
-            return None
+        scale, offset = np.float32(scale), np.float32(offset)
+        if not np.isfinite(scale) or not scale or not np.isfinite(offset):
+            return False
         if stored_range is not None:
+            slope, intercept = linear_rescale(dataset) or (1., 0.)
             low, high = stored_range
             cached = (np.asarray(stored_range, dtype=np.float64) * slope + intercept).astype(np.float32)
-            converted = cached * np.float32(scale) + np.float32(offset)
+            converted = cached * scale + offset
             if not np.isfinite(converted).all() or (low != high and converted[0] == converted[1]):
-                return None
-    return scale, offset
+                return False
+    return True
 
 
 def _valid_positive(value: float | None) -> bool:
@@ -398,7 +376,7 @@ def _janmahasatian_lbm_kg(weight_kg: float, height_m: float, sex: str) -> float 
 
 
 def _radiopharmaceutical_name(dataset: Dataset | None) -> str | None:
-    item = _first_sequence_item(dataset, "RadiopharmaceuticalInformationSequence")
+    item = radiopharmaceutical_item(dataset)
     if item is None:
         return None
     for attribute in ("Radiopharmaceutical", "RadiopharmaceuticalCodeMeaning"):
@@ -512,42 +490,23 @@ def build_pet_quantification_context(
     sex = str(getattr(dataset, "PatientSex", "") or "").strip().upper() if dataset is not None else ""
 
     if bqml_mapping is not None and _valid_positive(dose_bq):
+        def derive(unit, numerator, provenance):
+            if unit in mappings:
+                return
+            factor = numerator / dose_bq
+            scale, offset = bqml_mapping.scale * factor, bqml_mapping.offset * factor
+            if pet_mapping_representable(dataset, scale, offset, stored_range):
+                mappings[unit] = PetLinearMapping(scale, offset, PET_UNIT_LABELS[unit], provenance)
+
         if _valid_positive(weight_kg):
-            factor = weight_kg * 1000.0 / float(dose_bq)
-            mappings.setdefault(
-                PET_UNIT_SUV_BW,
-                PetLinearMapping(
-                    bqml_mapping.scale * factor,
-                    bqml_mapping.offset * factor,
-                    PET_UNIT_LABELS[PET_UNIT_SUV_BW],
-                    "BQML + decay-corrected dose + body weight",
-                ),
-            )
+            derive(PET_UNIT_SUV_BW, weight_kg * 1000., "BQML + decay-corrected dose + body weight")
         if _valid_adult_anthropometrics(weight_kg, height_m):
-            height_cm = float(height_m) * 100.0
-            bsa_cm2 = 0.007184 * height_cm**0.725 * float(weight_kg) ** 0.425 * 10000.0
-            factor = bsa_cm2 / float(dose_bq)
-            mappings.setdefault(
-                PET_UNIT_SUV_BSA,
-                PetLinearMapping(
-                    bqml_mapping.scale * factor,
-                    bqml_mapping.offset * factor,
-                    PET_UNIT_LABELS[PET_UNIT_SUV_BSA],
-                    "BQML + Du Bois body-surface area",
-                ),
-            )
-            lbm_kg = _janmahasatian_lbm_kg(float(weight_kg), float(height_m), sex)
+            height_cm = height_m * 100.
+            bsa_cm2 = 0.007184 * height_cm**0.725 * weight_kg**0.425 * 10000.
+            derive(PET_UNIT_SUV_BSA, bsa_cm2, "BQML + Du Bois body-surface area")
+            lbm_kg = _janmahasatian_lbm_kg(weight_kg, height_m, sex)
             if lbm_kg is not None:
-                factor = lbm_kg * 1000.0 / float(dose_bq)
-                mappings.setdefault(
-                    PET_UNIT_SUL,
-                    PetLinearMapping(
-                        bqml_mapping.scale * factor,
-                        bqml_mapping.offset * factor,
-                        PET_UNIT_LABELS[PET_UNIT_SUL],
-                        "BQML + Janmahasatian lean body mass",
-                    ),
-                )
+                derive(PET_UNIT_SUL, lbm_kg * 1000., "BQML + Janmahasatian lean body mass")
 
     if source_units == "BQML" and bqml_mapping is None and nonzero_intercept:
         dose_reason = "Cannot derive SUV from a nonzero PET rescale intercept"
