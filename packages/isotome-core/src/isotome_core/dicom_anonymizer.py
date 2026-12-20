@@ -38,7 +38,21 @@ _REMOVE = {
     "PixelSpacingCalibrationType", "PixelSpacingCalibrationDescription",
 }
 _FREE_TEXT_VRS = {"LO", "LT", "SH", "ST", "UC", "UR", "UT"}
-_TECHNICAL_TEXT = {"RescaleType", "LUTLabel"}
+# DICOM PS3.3 C.11.1.1.2 permits other values. Restrict passthrough to
+# technical terms and common quantitative units, never arbitrary LO/SH text.
+_KNOWN_UNITS = frozenset({
+    "OD", "HU", "US", "MGML", "Z_EFF", "ED", "EDW", "HU_MOD", "PCT",
+    "10^-2 Z_EFF", "10^-2Z_EFF", "10^-2ED", "10^-3EDW", "10^-2MGML", "10^-1 PCT", "10^-1PCT",
+    "UNSPECIFIED", "a.u.", "1", "%", "mg/mL", "mg/ml", "g/mL", "g/ml", "mg/cm3",
+    "[hnsf'U]", "[arb'U]", "10*23/ml", "10*23/mL", "{ratio}",
+    "s", "ms", "Hz", "1/s", "s-1", "mm", "mm/s", "cm/s", "mm2/s", "mm^2/s", "ADC",
+    "BQML", "GML", "CNTS", "CPS", "Bq/ml", "Bq/mL", "kBq/ml", "kBq/mL",
+    "SUV", "SUVBW", "SUVbw", "SUVlbm", "SUVbsa", "SUL",
+})
+_KNOWN_LUT_LABELS = _KNOWN_UNITS | {
+    "VMI", "EFF_ATOMIC_NUM", "ELECTRON_DENSITY", "MAT_SPECIFIC",
+    "MAT_REMOVED", "MAT_FRACTIONAL", "MAT_VALUE_BASED", "MAT_MODIFIED",
+}
 _CODE_VALUES = ("CodeValue", "LongCodeValue", "URNCodeValue")
 _CODE_FIELDS = {*_CODE_VALUES, "CodingSchemeDesignator", "CodeMeaning"}
 # Exact technical identifiers only. Other vendor kernels retain their grouping
@@ -67,6 +81,19 @@ def _standard_meanings():
             for value, (meaning, _) in alternatives.items():
                 if len(meaning) <= 64:
                     meanings.setdefault((scheme, value), meaning)
+    # Preserve the case-sensitive activity scales and alternate spelling of
+    # milliliters used by the quantitative reader. A vendor's CodeMeaning is
+    # never a source for this table, even when the unit is recognized.
+    for prefix in ("", "k", "m", "M"):
+        for suffix in ("/ml", "/mL", ".ml-1", ".mL-1"):
+            code = prefix + "Bq" + suffix
+            meanings.setdefault(("UCUM", code), code)
+    for code in ("g/ml{SUVbw}", "cm2/ml{SUVbsa}", "g/ml{SUVlbm(Janma)}",
+                 "g/ml{SUVlbm}", "g/ml{SUVlbm(James128)}", "g/ml{SUVibw}",
+                 "mg/ml", "10*23/ml"):
+        meanings.setdefault(("UCUM", code.replace("/ml", "/mL")), meanings.get(("UCUM", code), code))
+    for code in ("%{ID}/g", "%ID/g"):
+        meanings.setdefault(("UCUM", code), "Percent injected dose per gram")
     return meanings
 
 
@@ -85,6 +112,8 @@ class Anonymizer:
         self._uids = {}
         self._stacks = {}
         self._kernels = {}
+        self._units = {}
+        self._lut_labels = {}
         self._codes = {}
         self._patients = {}
         self.patient_id = self._new_patient_id()
@@ -187,6 +216,16 @@ class Anonymizer:
                     self._clean(item)
             elif keyword == "StackID":
                 element.value = _short_id(self._stacks, str(element.value or ""), "S")
+            elif keyword in {"RescaleType", "ModalityLUTType"}:
+                unit = str(element.value or "").strip()
+                # Collapsing unknown scales to US (unspecified) can make a
+                # previously ineligible mixed CT stack appear reconstructible.
+                if unit not in _KNOWN_UNITS and unit.upper() not in {"HU", "US", "UNSPECIFIED"}:
+                    element.value = _short_id(self._units, unit, "ANON_UNIT_")
+            elif keyword == "LUTLabel":
+                label = str(element.value or "").strip()
+                if label not in _KNOWN_LUT_LABELS:
+                    element.value = _short_id(self._lut_labels, label, "LUT_")
             elif keyword == "ConvolutionKernel":
                 kernels = element.value if element.VM > 1 else [element.value]
                 element.value = [v if v in _KNOWN_KERNELS else _short_id(self._kernels, v, "K")
@@ -204,7 +243,7 @@ class Anonymizer:
                                      if element.VM > 1 else self.uid(element.value))
             elif element.VR in {"PN", "DA", "DT", "TM", "AS", "AE"}:
                 element.value = ""
-            elif element.VR in _FREE_TEXT_VRS and keyword not in _TECHNICAL_TEXT:
+            elif element.VR in _FREE_TEXT_VRS:
                 element.value = "ANONYMIZED"
 
     def apply(self, dataset):
