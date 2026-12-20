@@ -9,6 +9,7 @@ import numpy as np
 
 from isotome_core.messages import message as _msg
 from isotome_core.model.dicom_types import MrParameters, WindowLevel
+from isotome_core.render_cancellation import check_render_cancelled
 
 MR_IMAGE_STORAGE = "1.2.840.10008.5.1.4.1.1.4"
 MR_MINIMUM_WINDOW = 0.001
@@ -90,6 +91,7 @@ def _finite_tails(pixels: np.ndarray) -> tuple[np.ndarray, int]:
     chunks = np.nditer(pixels, flags=["buffered", "external_loop"],
                        order="K", buffersize=max(block_size, keep))
     for block in chunks:
+        check_render_cancelled()
         finite = block[np.isfinite(block)]
         if not finite.size:
             continue
@@ -103,21 +105,104 @@ def _finite_tails(pixels: np.ndarray) -> tuple[np.ndarray, int]:
 
 def automatic_mr_window(pixels) -> WindowLevel:
     """Linear 1st/99th percentiles of all finite values, including real zeros."""
-    tails, count = _finite_tails(np.asarray(pixels))
-    if not count:
-        return WindowLevel(0.5, 1.0)
-    # Mirror the lower order statistics from the upper end. Interpolate in
-    # double precision so large finite float32 samples cannot overflow.
+    pixels = np.asarray(pixels)
+    if _use_volume_histograms(pixels):
+        return mr_volume_windows(pixels)[0]
+    return _percentile_window(*_finite_tails(pixels))
+
+
+def _use_volume_histograms(pixels):
+    # A 2D frame needs no projection window. Preserve the lightweight path
+    # for small planes and sparse images encountered during scrolling.
+    return pixels.ndim >= 3 and pixels.dtype == np.float32 and pixels.size > 1 << 20
+
+
+def _window_ranks(count):
     i, remainder = divmod(count - 1, 100)
     j = i + int(remainder > 0)
+    return (0, i, j, count - 1 - j, count - 1 - i, count - 1), remainder / 100
+
+
+def _float32_window_samples(pixels):
+    """Exact finite order statistics in two bounded passes, without sorting the volume.
+
+    IEEE binary32 magnitudes sort lexicographically by their high and low
+    16-bit words. Negative values reverse both orders. A high word with an
+    all-ones exponent (0x7f80–0x7fff or 0xff80–0xffff) is never finite.
+    """
+    def blocks():
+        return np.nditer(pixels.view(np.uint32), flags=["buffered", "external_loop"],
+                         order="K", buffersize=1 << 20)
+
+    counts = np.zeros(65536, dtype=np.int64)
+    for block in blocks():
+        check_render_cancelled()
+        counts += np.bincount(block >> 16, minlength=65536)
+    order = np.r_[0xff7f:0x7fff:-1, 0:0x7f80]
+    cumulative = counts[order].cumsum()
+    count = int(cumulative[-1])
+    if not count:
+        return None
+    ranks, weight = _window_ranks(count)
+    positions = cumulative.searchsorted(ranks, side="right")
+    high_words = order[positions]
+    offsets = ranks - cumulative[positions] + counts[high_words]
+
+    # At most six low-word histograms, even for a billion-voxel acquisition.
+    lower = {int(word): np.zeros(65536, dtype=np.int64) for word in high_words}
+    for block in blocks():
+        check_render_cancelled()
+        high = block >> 16
+        for word, histogram in lower.items():
+            matches = block[high == word]
+            if matches.size:
+                histogram += np.bincount(matches & 0xffff, minlength=65536)
+    samples = np.empty(6, dtype=np.uint32)
+    for n, (word, offset) in enumerate(zip(high_words, offsets, strict=True)):
+        if word & 0x8000:
+            offset = counts[word] - 1 - offset
+        low = lower[word].cumsum().searchsorted(offset, side="right")
+        samples[n] = (int(word) << 16) | int(low)
+    return samples.view(np.float32), weight
+
+
+def _percentile_window(tails, count):
+    if not count:
+        return WindowLevel(0.5, 1.0)
+    ranks, weight = _window_ranks(count)
+    # The top two order statistics are relative to the retained upper tail.
+    i, j = ranks[1:3]
     tails.partition((i, j, -i - 1, -j - 1))
-    weight = remainder / 100
     low, high = float(tails[i]), float(tails[-i - 1])
     low += weight * (float(tails[j]) - low)
     high += weight * (float(tails[-j - 1]) - high)
     if high <= low:
         low, high = float(tails.min()), float(tails.max())
     return WindowLevel((low + high) / 2, max(high - low, MR_MINIMUM_WINDOW))
+
+
+def mr_volume_windows(pixels: np.ndarray) -> tuple[WindowLevel, WindowLevel]:
+    """Robust automatic window and full-range MIP window on the same finite data."""
+    pixels = np.asarray(pixels)
+    if not _use_volume_histograms(pixels):
+        tails, count = _finite_tails(pixels)
+        automatic = _percentile_window(tails, count)
+        if not count:
+            return automatic, automatic
+        low, high = float(tails.min()), float(tails.max())
+        return automatic, WindowLevel((low + high) / 2, max(high - low, MR_MINIMUM_WINDOW))
+    result = _float32_window_samples(pixels)
+    if result is None:
+        return (WindowLevel(0.5, 1.0),) * 2
+    values, weight = result
+    # Interpolate in double precision so extreme float32 samples cannot overflow.
+    first, low, next_low, next_high, high, last = map(float, values)
+    low += weight * (next_low - low)
+    high += weight * (next_high - high)
+    full = WindowLevel((first + last) / 2, max(last - first, MR_MINIMUM_WINDOW))
+    if high <= low:
+        return full, full
+    return WindowLevel((low + high) / 2, max(high - low, MR_MINIMUM_WINDOW)), full
 
 
 def mr_image_error(sop_class_uid, number_of_frames, photometric, samples=1, frame_index=None):

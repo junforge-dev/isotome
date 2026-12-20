@@ -72,6 +72,7 @@ def test_masked_scalar_texture_preserves_fill_visibility_and_source(mode, fill):
     before = source.copy()
     result = prepare_volume_data(volume(source), mode, masked=True)
     valid = np.isfinite(before)
+    assert result.valid_range == (-5010., 50.)
     assert result.pixels.flags.c_contiguous and result.pixels.dtype == np.float32
     np.testing.assert_array_equal(result.pixels, np.where(valid, before, fill))
     np.testing.assert_array_equal(result.validity, valid)
