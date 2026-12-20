@@ -5,12 +5,14 @@ A separate job anchor stays alive until cleanup, reserving its process-group ID
 even when the bridge exits. Only that group is signalled; no PID scans or reuse
 prone owner-PID checks are needed. Neither role imports the packaged application.
 """
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -62,7 +64,26 @@ def stop_job(job):
             time.sleep(.01)
 
 
-def supervise(lifetime_fd, command):
+@contextmanager
+def job_environment():
+    """Keep Python multiprocessing sockets short without moving worker data."""
+    root = tempfile.gettempdir()
+    # Darwin's sockaddr_un.sun_path holds 104 bytes including the terminator.
+    # multiprocessing.Manager appends /pymp-XXXXXXXX/listener-XXXXXXXX.
+    if len(os.fsencode(root)) + len(b"/pymp-XXXXXXXX/listener-XXXXXXXX") < 104:
+        yield None
+        return
+    # Both directories are private. Keep runtime data under the configured
+    # root and clean up stale worker sockets after the entire group exits,
+    # even when the GUI dies. Only a short symlink is created in /tmp.
+    with (tempfile.TemporaryDirectory(prefix="isotome-", dir=root) as scratch,
+          tempfile.TemporaryDirectory(prefix="isotome-", dir="/tmp") as private):
+        alias = Path(private) / "t"
+        alias.symlink_to(scratch, target_is_directory=True)
+        yield dict(os.environ, TMPDIR=str(alias))
+
+
+def supervise(lifetime_fd, command, env=None):
     adopt_orphans()
     os.set_inheritable(lifetime_fd, False)
     status_read, status_write = os.pipe()
@@ -75,7 +96,7 @@ def supervise(lifetime_fd, command):
                 return 0
             job = subprocess.Popen(
                 [command[0], str(Path(__file__).resolve()), '--job', str(status_write), *command],
-                start_new_session=True, pass_fds=(status_write,), close_fds=True)
+                start_new_session=True, pass_fds=(status_write,), close_fds=True, env=env)
             os.close(status_write)
             status_write = None
             selector.register(status_read, selectors.EVENT_READ, 'result')
@@ -105,7 +126,8 @@ if __name__ == '__main__':
     if sys.argv[1] == '--job':
         anchor(int(sys.argv[2]), sys.argv[3:])
     else:
-        exit_code = supervise(int(sys.argv[1]), sys.argv[2:])
+        with job_environment() as environment:
+            exit_code = supervise(int(sys.argv[1]), sys.argv[2:], env=environment)
         if exit_code < 0:
             # Preserve Popen's negative return code for a signal-killed bridge.
             os.kill(os.getpid(), -exit_code)
