@@ -45,6 +45,45 @@ def clip(sop=uid.UltrasoundMultiFrameImageStorage, modality="US", bits=8, *, rgb
     return ds, expected
 
 
+def test_display_observer_sees_the_final_plane_before_windowing_only_in_scope(tmp_path, monkeypatch):
+    path = tmp_path / "frames.dcm"
+    ds, _ = clip(uid.XRayAngiographicImageStorage, "XA", 16)
+    ds.RescaleSlope, ds.RescaleIntercept = 0.5, -100
+    ds.save_as(path, enforce_file_format=True)
+    loader = DicomLoader()
+    header, pixels = loader.read_frame(path, 2)
+    events = []
+    window = loader.apply_window
+
+    def apply(**kwargs):
+        events.append("window")
+        return window(**kwargs)
+
+    def cancel(_):
+        raise InterruptedError()
+
+    monkeypatch.setattr(loader, "apply_window", apply)
+    with loader.observe_display_pixels(events.append):
+        with pytest.raises(InterruptedError), loader.observe_display_pixels(cancel):
+            loader.load_dataset(header, None, False, modality_pixels=pixels)
+        result = loader.load_dataset(header, None, False, modality_pixels=pixels)
+    assert events[0] is result.modality_pixel
+    assert events[1:] == ["window"]
+    normal = loader.load_dataset(header, None, False, modality_pixels=pixels)
+    assert events[1:] == ["window", "window"]
+    np.testing.assert_array_equal(normal.image, result.image)
+
+
+def test_color_frame_does_not_publish_a_scalar_plane():
+    ds, rgb = clip(rgb=True)
+    loader = DicomLoader()
+    events = []
+    with loader.observe_display_pixels(events.append):
+        result = loader.load_dataset(ds, None, False, modality_pixels=rgb[1])
+    assert not events and result.modality_pixel is None
+    np.testing.assert_array_equal(result.image, rgb[1])
+
+
 @pytest.mark.parametrize("sop,modality,bits", [
     (uid.UltrasoundMultiFrameImageStorage, "US", 8),
     (uid.XRayAngiographicImageStorage, "XA", 16),
