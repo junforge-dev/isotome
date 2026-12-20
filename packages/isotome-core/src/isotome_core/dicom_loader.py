@@ -3,6 +3,8 @@ from __future__ import annotations
 from isotome_core.messages import message as _msg
 import os
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -308,6 +310,21 @@ class DicomLoader:
         self._headers = OrderedDict()
         self._maximum_cache_bytes = max(0, int(maximum_cache_bytes))
         self._maximum_cache_frames = max(1, int(maximum_cache_frames))
+        self._display_observer: Callable[[np.ndarray], None] | None = None
+
+    @contextmanager
+    def observe_display_pixels(self, observer: Callable[[np.ndarray], None]) -> Iterator[None]:
+        """Notify this loader's owner of the final scalar plane before windowing.
+
+        The observer may read the shared samples only. Any parallel read must
+        finish before the caller publishes the result or reuses the loader.
+        Color frames have no scalar plane.
+        """
+        previous, self._display_observer = self._display_observer, observer
+        try:
+            yield
+        finally:
+            self._display_observer = previous
 
     @property
     def cache_bytes(self) -> int:
@@ -460,6 +477,8 @@ class DicomLoader:
                 pet_series_start=pet_series_start,
             )
         )
+        if self._display_observer is not None:
+            self._display_observer(display_pixels)
         modality = (
             _optional_str(getattr(dataset, "Modality", None)) or ""
         ).upper()
