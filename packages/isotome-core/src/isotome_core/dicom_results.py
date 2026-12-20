@@ -23,6 +23,7 @@ from pydicom.sr.codedict import codes
 from pydicom.uid import UID, generate_uid
 
 from isotome_core.messages import message as _msg
+from isotome_core.source_identity import check_frame_identity, file_revision
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.model.measure import (
     AngleMeasurement,
@@ -60,13 +61,39 @@ def _code(value, meaning):
     return Code(value, "99VOXENRA", meaning)
 
 
+class _ExportHeaders(dict):
+    """One header and one original revision per physical file in a staged export."""
+
+    def __init__(self):
+        super().__init__()
+        self.revisions = {}
+
+
+def _revision(path):
+    try:
+        return file_revision(path)
+    except OSError as error:
+        raise ValueError(_msg("results.changedSource")) from error
+
+
+def _check_revisions(revisions, check=None):
+    for path, expected in revisions.items():
+        if _revision(path) != expected:
+            raise ValueError(_msg("results.changedSource"))
+        if check is not None:
+            check()
+
+
 def source_headers(instances, cache):
     result = {}
+    revisions = cache.revisions if isinstance(cache, _ExportHeaders) else {}
+    changed = False
     for instance in instances:
         if instance.content_digest:
             raise ValueError(_msg("results.ambiguousFrame"))
         path = Path(instance.path)
-        if path not in cache:
+        if path not in revisions:
+            revisions[path] = _revision(path)
             dataset = pydicom.dcmread(path, stop_before_pixels=True)
             for key in (
                 "StudyInstanceUID",
@@ -94,6 +121,15 @@ def source_headers(instances, cache):
         if str(dataset.SOPInstanceUID) != instance.sop_instance_uid:
             raise ValueError(_msg("results.changedSource"))
         frame = _frame_header(instance, cache)
+        if instance.source_revision is None:
+            # Older caller-created records lack a file revision. Check the
+            # flattened frame against the identity and geometry they retain.
+            try:
+                check_frame_identity(instance, frame)
+            except ValueError:
+                changed = True
+        elif instance.source_revision != revisions[path]:
+            changed = True
         if (frame.get("Rows"), frame.get("Columns")) != (
             instance.rows,
             instance.columns,
@@ -105,6 +141,7 @@ def source_headers(instances, cache):
                 frame.PixelSpacing,
                 [instance.pixel_spacing.row, instance.pixel_spacing.column],
                 atol=1e-5,
+                rtol=0,
             )
         ):
             raise ValueError(_msg("results.changedSource"))
@@ -115,7 +152,7 @@ def source_headers(instances, cache):
             actual = frame.get(key)
             if expected is not None and (
                 actual is None
-                or not np.allclose(np.asarray(actual, dtype=float), expected, atol=1e-5)
+                or not np.allclose(np.asarray(actual, dtype=float), expected, atol=1e-5, rtol=0)
             ):
                 raise ValueError(_msg("results.changedSource"))
         uid = str(dataset.SOPInstanceUID)
@@ -132,6 +169,12 @@ def source_headers(instances, cache):
     }
     if len(identities) != 1:
         raise ValueError(_msg("results.mixedPatient"))
+    if changed:
+        # Preserve the more specific diagnosis for a missing or mixed spatial reference.
+        _source_frame_uid(result.values())
+        raise ValueError(_msg("results.changedSource"))
+    if not isinstance(cache, _ExportHeaders):
+        _check_revisions(revisions)
     return list(result.values())
 
 
@@ -247,12 +290,13 @@ def build_segmentation(result, cache, number=1, *, additional=(), product_name="
             frame.get("ImagePositionPatient") is None
             or frame.get("ImageOrientationPatient") is None
             or not np.allclose(
-                frame.ImageOrientationPatient, expected_orientation, atol=1e-5
+                frame.ImageOrientationPatient, expected_orientation, atol=1e-5, rtol=0
             )
             or not np.allclose(
                 frame.PixelSpacing,
                 [geometry.row_spacing, geometry.column_spacing],
                 atol=1e-5,
+                rtol=0,
             )
             or (frame.Rows, frame.Columns) != (geometry.rows, geometry.columns)
         ):
@@ -273,6 +317,8 @@ def build_segmentation(result, cache, number=1, *, additional=(), product_name="
     for item in results:
         if _segment_grid_key(item) != _segment_grid_key(result):
             raise ValueError(_msg("results.geometryMismatch"))
+        if item.instances != result.instances:
+            raise ValueError(_msg("results.changedSource"))
         mask = item.evaluation.mask
         offset = np.asarray(item.evaluation.offset, dtype=int)
         if (
@@ -525,7 +571,7 @@ def planar_group(result, cache):
         if (
             len(source_pose) == 11
             and (source.Rows, source.Columns) == tuple(frame[3:5])
-            and np.allclose(np.asarray(source_pose, dtype=float), pose, atol=1e-5)
+            and np.allclose(np.asarray(source_pose, dtype=float), pose, atol=1e-5, rtol=0)
             and instance.sop_instance_uid == item.sop_instance_uid
         ):
             matching.append(instance)
@@ -635,7 +681,7 @@ def write_results(
     output = destination / (
         "voxplane-results-" + datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8]
     )
-    cache, studies, count = {}, {}, 0
+    cache, studies, count = _ExportHeaders(), {}, 0
 
     def check():
         if cancelled():
@@ -729,6 +775,7 @@ def write_results(
         if not count:
             raise ValueError(_msg("results.noResults"))
         check()
+        _check_revisions(cache.revisions, check)
         staging.rename(output)
         return output, count
     except BaseException:

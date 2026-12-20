@@ -1,3 +1,6 @@
+from dataclasses import replace
+import os
+
 import numpy as np
 import pydicom
 import pytest
@@ -51,6 +54,84 @@ def test_voxel_limit_before_source_decode(source_files, monkeypatch):
     monkeypatch.setattr(VolumeManager, 'get_or_build', lambda *_: pytest.fail('Decoded before budget check'))
     with pytest.raises(ValueError):
         load_segmentation_source(paths, series_uid=uid, max_voxels=104)
+
+
+@pytest.mark.parametrize("revision", [True, False])
+def test_source_headers_detect_replaced_study_without_relying_on_series_consistency(source_files, revision):
+    paths, uid = source_files
+    src = load_segmentation_source(paths, series_uid=uid)
+    instances = src.instances if revision else tuple(replace(i, source_revision=None) for i in src.instances)
+    assert len(dicom_results.source_headers(instances, {})) == len(paths)
+    study = generate_uid()
+    for path in paths:
+        ds = pydicom.dcmread(path)
+        ds.StudyInstanceUID = study
+        ds.save_as(path, enforce_file_format=True)
+    with pytest.raises(ValueError) as error:
+        dicom_results.source_headers(instances, {})
+    assert error.value.args[0].key == "results.changedSource"
+
+
+def test_source_headers_verify_pixel_file_even_when_size_and_mtime_are_restored(source_files):
+    paths, uid = source_files
+    src = load_segmentation_source(paths, series_uid=uid)
+    path = paths[0]
+    stat = path.stat()
+    ds = pydicom.dcmread(path)
+    ds.PixelData = (ds.pixel_array + 1).tobytes()
+    ds.save_as(path, enforce_file_format=True)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_size == stat.st_size
+    with pytest.raises(ValueError) as error:
+        dicom_results.source_headers(src.instances, {})
+    assert error.value.args[0].key == "results.changedSource"
+
+
+def test_segment_batch_never_attaches_stale_second_mask_to_fresh_sources(source_files, tmp_path):
+    paths, uid = source_files
+    old = load_segmentation_source(paths, series_uid=uid)
+    ds = pydicom.dcmread(paths[0])
+    ds.PixelData = (ds.pixel_array + 1).tobytes()
+    ds.save_as(paths[0], enforce_file_format=True)
+    new = load_segmentation_source(paths, series_uid=uid)
+    def result(source, label):
+        record, evaluation = mask_record(source.volume, np.ones((1, 2, 3), dtype=bool),
+                                         [1, 2, 2], name=label)
+        return dicom_results.SegmentResult(record, evaluation, source.instances)
+    with pytest.raises(ValueError) as error:
+        dicom_results.write_results(tmp_path, segments=[result(new, 'A'), result(old, 'B')], report=False)
+    assert error.value.args[0].key == "results.changedSource"
+    assert not list(tmp_path.glob('*voxplane-results-*'))
+
+
+@pytest.mark.parametrize("cancel_final_check", [False, True])
+def test_shared_frames_checked_twice_per_file_and_cancellable_during_publish(
+        source_files, tmp_path, monkeypatch, cancel_final_check):
+    from collections import Counter
+    paths, uid = source_files
+    src = load_segmentation_source(paths, series_uid=uid)
+    masks = []
+    for name in ['first', 'second']:
+        record, evaluation = mask_record(src.volume, np.ones((1, 2, 3), dtype=bool),
+                                         [1, 2, 2], name=name)
+        masks.append(dicom_results.SegmentResult(record, evaluation, src.instances))
+    calls = Counter()
+    read_revision = dicom_results.file_revision
+
+    def count_revision(path):
+        calls[path] += 1
+        return read_revision(path)
+
+    monkeypatch.setattr(dicom_results, "file_revision", count_revision)
+    if cancel_final_check:
+        with pytest.raises(InterruptedError):
+            dicom_results.write_results(tmp_path, segments=masks, report=False,
+                                        cancelled=lambda: sum(calls.values()) > len(paths))
+        assert not list(tmp_path.glob('*voxplane-results-*'))
+    else:
+        output, count = dicom_results.write_results(tmp_path, segments=masks, report=False)
+        assert count == 1 and (output / 'SEG-001.dcm').is_file()
+        assert calls == Counter({path: 2 for path in paths})
 
 
 def test_dicom_writer_identity_original_cielab_and_manual_edit(source_files, tmp_path):
