@@ -1,8 +1,10 @@
 """File revisions for render caches and content comparison for colliding DICOM UIDs."""
 from collections import defaultdict
 from dataclasses import replace
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import os
+from os import fstat
+from os.path import samestat
 from pathlib import Path
 from struct import unpack_from
 from typing import NamedTuple
@@ -56,16 +58,39 @@ def _windows_change(stream) -> tuple[int, int] | str:
                 return basic[3], usn
     # Shares, removable media and volumes without a usable journal need a
     # content check. Do not silently fall back to the same coarse clock.
-    return file_digest(stream, "sha256").hexdigest()
+    from isotome_core.render_cancellation import check_render_cancelled
+    # A frame read may leave this handle anywhere in the file. Discard any
+    # buffered header bytes and hash the entire current file on both checks.
+    position = stream.tell()
+    try:
+        stream.seek(0, 2)
+        stream.seek(0)
+        digest = sha256()
+        block = memoryview(bytearray(256 * 1024))
+        while True:
+            check_render_cancelled()
+            length = stream.readinto(block)
+            if length is None:
+                raise BlockingIOError
+            if length == 0:
+                return digest.hexdigest()
+            digest.update(block[:length])
+    finally:
+        stream.seek(position)
 
 
-def file_revision(path: Path) -> FileRevision:
+def file_revision(path: Path, *, stream=None) -> FileRevision:
     """Changes to contents must invalidate caches even if size and mtime are restored."""
     info = path.stat()
+    if stream is not None and not samestat(info, fstat(stream.fileno())):
+        raise IsotomeValueError("results.changedSource")
     change = info.st_ctime_ns
     if os.name == "nt":
-        with path.open("rb") as stream:
+        if stream is not None:
             change = _windows_change(stream)
+        else:
+            with path.open("rb") as opened:
+                change = _windows_change(opened)
     return FileRevision(str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change)
 
 

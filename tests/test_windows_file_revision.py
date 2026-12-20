@@ -68,3 +68,43 @@ def test_invalid_journal_records_cannot_mask_changed_bytes(version, size, sequen
     struct.pack_into("<IHH", raw, 0, len(raw), version, 0)
     struct.pack_into("<q", raw, 24 if version == 2 else 40, sequence)
     assert source_identity._usn_from_record(raw[:size]) is None
+
+
+def test_open_source_must_still_match_the_path(tmp_path):
+    first, other = tmp_path / "first", tmp_path / "other"
+    first.write_bytes(b"123")
+    other.write_bytes(b"123")
+    with first.open("rb") as stream:
+        assert source_identity.file_revision(first, stream=stream) == source_identity.file_revision(first)
+        with pytest.raises(ValueError):
+            source_identity.file_revision(other, stream=stream)
+
+
+def test_no_journal_rehashes_from_start_and_can_cancel_mid_read(tmp_path, monkeypatch):
+    from isotome_core.render_cancellation import render_cancellation
+
+    path = tmp_path / "no-journal"
+    content = b"header" + bytes(3 * 1024 * 1024)
+    path.write_bytes(content)
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=FileApi(None)), raising=False)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+    with path.open("rb") as stream:
+        stream.seek(3)
+        assert source_identity.file_revision(path, stream=stream).change == sha256(content).hexdigest()
+        assert stream.tell() == 3
+        assert stream.read(3) == b"der"
+        with path.open("r+b") as writer:
+            writer.write(b"X")
+        now = source_identity.file_revision(path, stream=stream)
+        assert now.change == sha256(b"X" + content[1:]).hexdigest()
+        assert stream.tell() == 6
+
+        class StopAfterOneBlock:
+            def is_set(self):
+                assert stream.tell() < len(content)
+                return stream.tell() > 0
+
+        with render_cancellation(StopAfterOneBlock()), pytest.raises(InterruptedError):
+            source_identity.file_revision(path, stream=stream)
+        assert stream.tell() == 6

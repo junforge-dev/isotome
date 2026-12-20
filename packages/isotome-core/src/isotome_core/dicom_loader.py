@@ -16,6 +16,7 @@ from isotome_core.mr import MR_MINIMUM_WINDOW, automatic_mr_window, read_mr_para
 from isotome_core.pet_timing import (
     dataset_utc_offset, pet_scan_start, radiopharmaceutical_start_datetime, scan_start_key,
 )
+from isotome_core.render_cancellation import check_render_cancelled
 
 from isotome_core.model import (
     DicomLoadResult,
@@ -27,6 +28,9 @@ from isotome_core.model import (
 
 if TYPE_CHECKING:
     from pydicom import FileDataset
+
+
+_HEADER_ONLY_BYTES = 4 * 1024 * 1024
 
 
 def _first_value(value: Any) -> Any:
@@ -332,15 +336,35 @@ class DicomLoader:
         )
 
     def read_frame(self, instance_path, frame_index=None, *, expected_instance=None):
-        import pydicom
-        from isotome_core.enhanced_frames import frame_metadata, is_enhanced_image
-        from isotome_core.pixel_codecs import decode_pixels
-        from isotome_core.source_identity import check_frame_identity, check_source_revision, file_revision
+        from isotome_core.source_identity import FileRevision
         # bools and floats can alias integer keys in a populated frame cache.
         if frame_index is not None and (isinstance(frame_index, bool)
                                         or not isinstance(frame_index, (int, np.integer)) or frame_index < 0):
             raise ValueError(_msg("viewer.frameLayoutUnsupported"))
-        source = file_revision(instance_path)
+        check_render_cancelled()
+        # Use the scan only to plan I/O. Always check the live revision below.
+        # Share one handle only when its file ID can be matched to the path.
+        hint = getattr(expected_instance, "source_revision", None)
+        if isinstance(hint, FileRevision):
+            share_handle = (hint.inode and hint.size > _HEADER_ONLY_BYTES
+                            and getattr(expected_instance, "image_facts", None) is not None
+                            and (*hint, frame_index) not in self._decoded)
+        else:
+            info = instance_path.stat()
+            share_handle = info.st_ino and info.st_size > _HEADER_ONLY_BYTES
+        if share_handle:
+            with instance_path.open("rb") as stream:
+                return self._read_frame(instance_path, frame_index, expected_instance, stream)
+        return self._read_frame(instance_path, frame_index, expected_instance, None)
+
+    def _read_frame(self, instance_path, frame_index, expected_instance, stream):
+        import pydicom
+        from isotome_core.enhanced_frames import frame_metadata, is_enhanced_image
+        from isotome_core.pixel_codecs import decode_pixels, native_rgb_layout
+        from isotome_core.source_identity import check_frame_identity, check_source_revision, file_revision
+
+        source = file_revision(instance_path, stream=stream)
+        check_render_cancelled()
         if expected_instance is not None:
             if expected_instance.path != instance_path or expected_instance.frame_index != frame_index:
                 raise ValueError(_msg("results.changedSource"))
@@ -348,12 +372,15 @@ class DicomLoader:
         key = (*source, frame_index)
         if key not in self._decoded:
             from isotome_core.color_image import is_color
-            header = self._headers.get(source)
-            if header is None:
+            header, native_rgb = self._headers.get(source, (None, None))
+            read_from = stream if stream is not None else instance_path
+            new_header = header is None
+            header_only = source.size > _HEADER_ONLY_BYTES
+            if new_header:
                 # Ordinary CT and MR slices fit in a single read. Probe only the
                 # header of larger objects so multiframe decoding stays bounded.
-                header_only = source.size > 4 * 1024 * 1024
-                header = pydicom.dcmread(instance_path, stop_before_pixels=header_only)
+                header = pydicom.dcmread(read_from, stop_before_pixels=header_only)
+                check_render_cancelled()
                 if header_only and is_enhanced_image(header) and source.size <= 64 * 1024 * 1024:
                     header = pydicom.dcmread(instance_path)
             if is_enhanced_image(header):
@@ -364,12 +391,16 @@ class DicomLoader:
             else:
                 from isotome_core.ordinary_frames import check_frame_index
                 from isotome_core.image_facts import check_presentation
-                check_presentation(header, frame_index=frame_index)
-                check_frame_index(header, frame_index)
+                facts = check_presentation(header, frame_index=frame_index)
+                check_frame_index(header, frame_index, facts=facts)
                 if is_color(header):
-                    pixels = decode_pixels(instance_path, header=header, index=frame_index if frame_index is not None else 0)
+                    if stream is not None and new_header and header_only and facts:
+                        native_rgb = native_rgb_layout(stream, header, source.size)
+                    check_render_cancelled()
+                    pixels = decode_pixels(read_from, header=header, native_rgb=native_rgb if stream else None,
+                                           index=int(frame_index) if frame_index is not None else 0)
                 elif frame_index is not None:
-                    stored = decode_pixels(instance_path, header=header, index=int(frame_index))
+                    stored = decode_pixels(read_from, header=header, index=int(frame_index))
                     pixels = self.rescale_pixels(stored, header)
                 else:
                     full = header if "PixelData" in header else pydicom.dcmread(instance_path)
@@ -390,13 +421,15 @@ class DicomLoader:
             validate_ct_dataset(dataset)
             from isotome_core.image_facts import presentation_header
             validate_mr_dataset(presentation_header(dataset))
-            if file_revision(instance_path) != source:
+            check_render_cancelled()
+            if file_revision(instance_path, stream=stream) != source:
                 raise ValueError(_msg("results.changedSource"))
+            check_render_cancelled()
             if is_enhanced_image(header) or frame_index is not None:
-                self._headers[source] = header
+                self._headers[source] = header, native_rgb
                 self._headers.move_to_end(source)
                 while (len(self._headers) > 4 or sum(len(getattr(d, "PixelData", b""))
-                       for d in self._headers.values()) > 128 * 1024 * 1024):
+                       for d, _ in self._headers.values()) > 128 * 1024 * 1024):
                     self._headers.popitem(last=False)
             self._decoded[key] = (dataset, pixels)
             self._trim_decoded_cache()

@@ -177,7 +177,8 @@ def ordinary_frame_count(ds, *, frame_index=None):
     return 0
 
 
-def check_frame_index(ds, index):
-    count = ordinary_frame_count(ds, frame_index=index)
+def check_frame_index(ds, index, *, facts=None):
+    # check_presentation already checked this frame's SC geometry, if known.
+    count = facts.frame_count if facts is not None else ordinary_frame_count(ds, frame_index=index)
     if not count or (index is None and count != 1) or (index is not None and not 0 <= index < count):
         raise IsotomeValueError("viewer.frameLayoutUnsupported")

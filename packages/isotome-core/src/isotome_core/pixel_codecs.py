@@ -4,6 +4,7 @@ Never fall back to Pillow or rewrite the source transfer syntax. Compressed
 pixels are decoded by the same bundled plugins on every supported platform.
 """
 from pathlib import Path
+from struct import unpack
 
 import pydicom
 from pydicom.dataset import Dataset
@@ -83,9 +84,53 @@ def _dataset_fallback(source, kwargs):
     return dataset
 
 
-def decode_pixels(source, *, header=None, **kwargs):
+def native_rgb_layout(stream, header, size):
+    """Reuse the pixel position left by dcmread(stop_before_pixels=True).
+
+    Only accept a complete, defined-length 8-bit RGB element. Other layouts
+    stay on pydicom's general reader, including mixed VR and encapsulation.
+    """
+    from pydicom.pixels.utils import as_pixel_options
+    from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
+
+    syntax = getattr(header.file_meta, "TransferSyntaxUID", None)
+    if (syntax not in (ExplicitVRLittleEndian, ImplicitVRLittleEndian)
+            or "ExtendedOffsetTable" in header
+            or header.get("PhotometricInterpretation") != "RGB"
+            or header.get("SamplesPerPixel") != 3 or header.get("PlanarConfiguration") not in (0, 1)
+            or header.get("BitsAllocated") != 8 or header.get("BitsStored") != 8
+            or header.get("PixelRepresentation") != 0):
+        return None
+    implicit = syntax == ImplicitVRLittleEndian
+    if header.original_encoding != (implicit, True):
+        return None
+    length = 8 if implicit else 12
+    element = stream.read(length)
+    if len(element) != length or unpack("<HH", element[:4]) != (0x7FE0, 0x0010):
+        return None
+    explicit_vr = element[4:8] in (b"OB\x00\x00", b"OW\x00\x00")
+    if implicit == explicit_vr:
+        return None
+    options = as_pixel_options(header, pixel_keyword="PixelData")
+    expected = 3 * int(header.Rows) * int(header.Columns) * int(options["number_of_frames"])
+    declared, = unpack("<I", element[-4:])
+    if declared == 0xFFFFFFFF or declared < expected or stream.tell() + expected > size:
+        # A streaming decoder relies on the rows/columns/frame count. Do not
+        # allow it to treat subsequent DICOM tags as part of a short element.
+        raise PixelDecodeError("codec.failed", syntax=syntax.name)
+    if declared != expected + expected % 2 or stream.tell() + declared > size:
+        return None
+    return stream.tell(), options
+
+
+def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
     options, uid = decoder_options(_header(source, header))
     try:
+        if native_rgb is not None:
+            offset, pixel_options = native_rgb
+            source.seek(offset)
+            # Use the same decoder, validation and planar handling as pixel_array.
+            return get_decoder(uid).as_array(source, validate=True, **pixel_options, **kwargs)[0]
         try:
             return pixel_array(source, **options, **kwargs)
         except ValueError:
