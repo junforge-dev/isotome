@@ -65,6 +65,64 @@ def test_padding_and_noncontiguous_sources_keep_existing_semantics():
         prepare_volume_data(volume(np.full((1, 2, 3), np.nan, np.float32)), "ct")
 
 
+@pytest.mark.parametrize("mode,fill", [("ct", -5011.), ("pet", 0.)])
+def test_masked_scalar_texture_preserves_fill_visibility_and_source(mode, fill):
+    original = np.array([[[-5010., np.nan, 0.], [50., -4096., -3000.]]], dtype=np.float64)
+    source = original[:, :, ::-1]
+    before = source.copy()
+    result = prepare_volume_data(volume(source), mode, masked=True)
+    valid = np.isfinite(before)
+    assert result.pixels.flags.c_contiguous and result.pixels.dtype == np.float32
+    np.testing.assert_array_equal(result.pixels, np.where(valid, before, fill))
+    np.testing.assert_array_equal(result.validity, valid)
+    np.testing.assert_array_equal(result.mask_pixels, valid.astype(np.uint8) * 255)
+    assert result.mask_pixels.dtype == np.uint8
+    np.testing.assert_array_equal(source, before)
+    # Fusion relies on its established fill-only convention.
+    fusion = prepare_volume_data(volume(source), mode)
+    np.testing.assert_array_equal(fusion.pixels, result.pixels)
+    assert fusion.mask_pixels is None and fusion.validity is None
+
+
+@pytest.mark.parametrize("mode", ["ct", "pet", "mr"])
+@pytest.mark.parametrize("invalid", [np.inf, -np.inf])
+def test_masked_texture_never_turns_infinity_into_visible_data(mode, invalid):
+    source = np.array([[[2., np.nan, invalid]]], dtype=np.float32)
+    with pytest.raises(ValueError):
+        prepare_volume_data(volume(source, mr=mode == "mr"), mode, masked=True)
+
+
+def test_masked_texture_reuses_single_validity_grid_across_block_boundary(monkeypatch):
+    import isotome_core.volume_render_data as module
+
+    pixels = np.full((5, 7, 3), 100., dtype=np.float32)
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 21)
+    plain = prepare_volume_data(volume(pixels), "ct", masked=True)
+    assert plain.pixels is pixels and plain.mask_pixels is None and plain.validity is None
+    pixels[3, 0, 0] = np.nan
+    original = module._finite_mask
+    grids = []
+
+    def observe(source):
+        grids.append(original(source))
+        return grids[-1]
+
+    monkeypatch.setattr(module, "_finite_mask", observe)
+    result = prepare_volume_data(volume(pixels), "ct", masked=True)
+    assert len(grids) == 1 and result.validity is grids[0]
+    np.testing.assert_array_equal(result.validity, np.isfinite(pixels))
+    np.testing.assert_array_equal(result.mask_pixels, np.isfinite(pixels) * 255)
+    assert result.pixels[3, 0, 0] == -4096.
+
+
+@pytest.mark.parametrize("mode", ["ct", "mr", "pet"])
+def test_empty_and_fully_padded_grids_cannot_be_rendered(mode):
+    for shape in ((3, 0, 4), (3, 7, 4)):
+        source = volume(np.full(shape, np.nan, dtype=np.float32), mr=mode == "mr")
+        with pytest.raises(ValueError):
+            prepare_volume_data(source, mode, masked=True)
+
+
 def test_grid_allocation_falls_back_when_anonymous_mapping_fails(monkeypatch):
     from isotome_core import volume_storage
 

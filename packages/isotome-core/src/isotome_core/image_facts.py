@@ -4,6 +4,7 @@ from math import isfinite
 
 from pydicom import uid
 from pydicom.datadict import tag_for_keyword
+from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
 
 from isotome_core.ordinary_frames import (
@@ -110,7 +111,9 @@ def pixel_identity_flag(ds, keyword: str) -> str:
     A malformed multi-value flag cannot cancel an affirmative warning.
     A missing or ambiguous declaration must never become an explicit NO.
     """
-    value = getattr(ds, keyword, None)
+    value = _optional(ds, keyword) if isinstance(ds, Dataset) else getattr(ds, keyword, None)
+    if value is None:
+        return ""
     items = value if isinstance(value, (MultiValue, tuple, list)) else (value,)
     flags = []
     for item in items:

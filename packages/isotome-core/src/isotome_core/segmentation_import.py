@@ -12,7 +12,7 @@ from isotome_core.dicom_scanner import DicomFolderScanner, stack_phase_key
 from isotome_core.model import DicomInstanceMeta, DicomSeriesRecord, DicomVolume
 from isotome_core.source_identity import file_revision
 from isotome_core.volume_manager import VolumeManager
-from isotome_core.segmentation_masks import mask_record
+from isotome_core.segmentation_masks import mask_record, native_mask_mapping
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.messages import message as _msg
 
@@ -246,14 +246,10 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
         steps = inverse[:3, :3] @ np.column_stack(
             (orientation[:3] * spacing[1], orientation[3:] * spacing[0])
         )
-        integer_steps = np.rint(steps).astype(int)
-        if (
-            not np.allclose(origin, np.rint(origin), atol=1e-3, rtol=0)
-            or not np.allclose(steps, integer_steps, atol=1e-5, rtol=0)
-            or not np.array_equal(integer_steps.T @ integer_steps, np.eye(2))
-        ):
+        mapping = native_mask_mapping(origin, steps, (cols, rows), step_tolerance=1e-5)
+        if mapping is None:
             raise ValueError(_msg("seg.invalidGeometry"))
-        origin = np.rint(origin).astype(int)
+        origin, integer_steps = mapping
         # Repeated frames for one segment would silently union contradictory
         # pixels. Multiple segments at the same position remain independent.
         key = (segment, *origin, *integer_steps.ravel())

@@ -35,7 +35,7 @@ class ImportLimits:
     max_rar_dictionary_bytes: int = 512 * 1024**2
 
 
-def archive_kind(path):
+def archive_kind(path, *, header=None):
     name = path.name.lower()
     if name.endswith(
         (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar")
@@ -54,8 +54,9 @@ def archive_kind(path):
     if name.endswith(".xz"):
         return "xz"
     # Archives are sometimes sent without an extension.
-    with path.open("rb") as stream:
-        header = stream.read(8)
+    if header is None:
+        with path.open("rb") as stream:
+            header = stream.read(8)
     if header.startswith(b"PK\x03\x04"):
         return "zip"
     if header.startswith(b"7z\xbc\xaf\x27\x1c"):
@@ -199,7 +200,9 @@ class LocalImportStore:
                 else:
                     raise ImportErrorDetail(_msg('text.0197'))
             preparation.check()
-            return tuple(dict.fromkeys(p.resolve() for p in result))
+            # input() has already resolved each path and deduplicated it in
+            # discovery order, including files from nested archives.
+            return tuple(result)
         except BaseException:
             self._discard(preparation.created)
             raise
@@ -209,6 +212,8 @@ class _Preparation:
     def __init__(self, store, cancelled, progress):
         self.store, self.cancelled, self.progress = store, cancelled, progress
         self.created, self.seen = [], set()
+        self._copied_headers = {}
+        self._last_parent = None
         self.count, self.bytes = 0, 0
         self._last_report = 0.0
         self._phase = _msg('text.0194')
@@ -245,17 +250,26 @@ class _Preparation:
             raise ImportErrorDetail(_msg('text.0202'))
 
     def copy(self, source, target):
-        target.parent.mkdir(parents=True, exist_ok=True)
+        parent = target.parent
+        if parent != self._last_parent:
+            parent.mkdir(parents=True, exist_ok=True)
+            self._last_parent = parent
         total = 0
+        header = b""
         with target.open("xb") as output:
             while True:
                 self.check()
                 data = source.read(1024 * 1024)
                 if not data:
                     break
+                if len(header) < 8:
+                    header += data[:8 - len(header)]
                 total += len(data)
                 self.account(len(data), total)
                 output.write(data)
+        # A large study can contain thousands of files. Retain just the
+        # signature for the nested-archive check, including short reads.
+        self._copied_headers[target] = header
         return target
 
     def member(self, root, name, used):
@@ -273,7 +287,7 @@ class _Preparation:
             return []
         self.seen.add(path)
         try:
-            kind = archive_kind(path)
+            kind = archive_kind(path, header=self._copied_headers.pop(path, None))
         except OSError as error:
             raise ImportErrorDetail(_msg('text.0204')) from error
         if not kind:

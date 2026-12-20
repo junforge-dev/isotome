@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import isqrt
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -31,12 +32,20 @@ class MprResliceError(RuntimeError):
 class MprReslicer:
     """从源 DICOM 体数据中重采样标准解剖平面。"""
 
-    def __init__(self, max_output_dimension: int = 1024) -> None:
+    def __init__(
+        self, max_output_dimension: int = 1024, *, max_output_pixels: int | None = None,
+    ) -> None:
+        """Limit newly generated planes. A supplied grid always retains its coordinates."""
         if max_output_dimension < 2:
             raise ValueError(
                 "max_output_dimension must be at least 2"
             )
+        if max_output_pixels is not None and (
+            type(max_output_pixels) is not int or max_output_pixels < 4
+        ):
+            raise ValueError("max_output_pixels must be an integer of at least 4")
         self._max_output_dimension = max_output_dimension
+        self._max_output_pixels = max_output_pixels
 
     def reslice(
         self,
@@ -187,22 +196,8 @@ class MprReslicer:
                 volume,
                 column_direction_patient,
             )
-            row_spacing = self._bounded_axis_spacing(
-                preferred_spacing=preferred_row_spacing,
-                extent=row_extent,
-            )
-            column_spacing = self._bounded_axis_spacing(
-                preferred_spacing=preferred_column_spacing,
-                extent=column_extent,
-            )
-            grid_spec = MprGridSpec(
-                rows=self._sample_count(row_extent, row_spacing),
-                columns=self._sample_count(
-                    column_extent,
-                    column_spacing,
-                ),
-                row_spacing=row_spacing,
-                column_spacing=column_spacing,
+            grid_spec = self._bounded_grid(
+                row_extent, column_extent, preferred_row_spacing, preferred_column_spacing,
             )
 
         # 有了固定网格后，旋转只会改变采样方向，不再改变
@@ -324,28 +319,10 @@ class MprReslicer:
         )
         row_extent = row_bounds[1] - row_bounds[0]
         column_extent = column_bounds[1] - column_bounds[0]
-        row_spacing = self._bounded_axis_spacing(
-            preferred_spacing=self._spacing_along_direction(
-                volume,
-                np.asarray(sampling_basis.row_direction_patient),
-            ),
-            extent=row_extent,
-        )
-        column_spacing = self._bounded_axis_spacing(
-            preferred_spacing=self._spacing_along_direction(
-                volume,
-                np.asarray(sampling_basis.column_direction_patient),
-            ),
-            extent=column_extent,
-        )
-        return MprGridSpec(
-            rows=self._sample_count(row_extent, row_spacing),
-            columns=self._sample_count(
-                column_extent,
-                column_spacing,
-            ),
-            row_spacing=row_spacing,
-            column_spacing=column_spacing,
+        return self._bounded_grid(
+            row_extent, column_extent,
+            self._spacing_along_direction(volume, np.asarray(sampling_basis.row_direction_patient)),
+            self._spacing_along_direction(volume, np.asarray(sampling_basis.column_direction_patient)),
         )
 
     def _sample_plane(
@@ -370,6 +347,13 @@ class MprReslicer:
         voxel_row_step = image_to_voxel[:3, 1]
         voxel_column_step = image_to_voxel[:3, 2]
 
+        aligned = self._aligned_plane(
+            volume.modality_pixels, (geometry.rows, geometry.columns),
+            voxel_origin, voxel_row_step, voxel_column_step,
+        )
+        if aligned is not None:
+            return aligned
+
         column_indices = np.arange(geometry.columns, dtype=np.float64)[None, :]
         pixels = np.empty((geometry.rows, geometry.columns), dtype=np.float32)
         # Keep coordinate grids and the eight interpolation neighbourhoods small
@@ -389,6 +373,55 @@ class MprReslicer:
                 volume.modality_pixels, *coordinates
             )
         return pixels
+
+    @staticmethod
+    def _aligned_plane(
+        pixels: np.ndarray, shape: tuple[int, int], origin: np.ndarray,
+        row_step: np.ndarray, column_step: np.ndarray,
+    ) -> np.ndarray | None:
+        """Read full signed permutations directly. Never round an oblique or shifted grid."""
+        if (pixels.ndim != 3 or pixels.dtype.kind not in "fiu"
+                or np.count_nonzero(row_step) != 1 or np.count_nonzero(column_step) != 1):
+            return None
+        row = int(np.argmax(np.abs(row_step)))
+        col = int(np.argmax(np.abs(column_step)))
+        dr, dc = row_step[row], column_step[col]
+        if (row == col or abs(dr) != 1 or abs(dc) != 1
+                or shape != (pixels.shape[row], pixels.shape[col])
+                or origin[row] != (0 if dr > 0 else shape[0] - 1)
+                or origin[col] != (0 if dc > 0 else shape[1] - 1)):
+            return None
+        nav = 3 - row - col
+        position = origin[nav]
+        if not 0 <= position <= pixels.shape[nav] - 1:
+            return None
+        stack = pixels.transpose(nav, row, col)[:, ::int(dr), ::int(dc)]
+        index = int(position)
+        weight = position - index
+        if weight == 0:
+            # The result must not retain the whole volume or share writeable data.
+            plane = np.array(stack[index], dtype=np.float32, order="C", copy=True)
+            if pixels.dtype.kind == "f":
+                plane[~np.isfinite(stack[index] if pixels.itemsize > 4 else plane)] = np.nan
+            return plane
+
+        # Only the through-plane coordinate is fractional. Use float64 until
+        # assignment and renormalize finite neighbours just as sample_volume does.
+        result = np.empty(shape, dtype=np.float32)
+        block = max(1, 65536 // shape[1])
+        for start in range(0, shape[0], block):
+            rows = slice(start, start + block)
+            a = np.asarray(stack[index, rows], dtype=np.float64, order="C")
+            b = np.asarray(stack[index + 1, rows], dtype=np.float64, order="C")
+            valid_a, valid_b = np.isfinite(a), np.isfinite(b)
+            if valid_a.all() and valid_b.all():
+                result[rows] = a * (1 - weight) + b * weight
+            else:
+                total = valid_a * (1 - weight) + valid_b * weight
+                value = np.where(valid_a, a, 0.) * (1 - weight) + np.where(valid_b, b, 0.) * weight
+                result[rows].fill(np.nan)
+                np.divide(value, total, out=result[rows], where=total > 0)
+        return result
 
     def _sample_slab(
         self,
@@ -469,16 +502,33 @@ class MprReslicer:
         except VolumeSamplingError as error:
             raise MprResliceError(str(error)) from error
 
-    def _bounded_axis_spacing(
+    def _bounded_grid(
         self,
-        preferred_spacing: float,
-        extent: float,
-    ) -> float:
+        row_extent: float,
+        column_extent: float,
+        preferred_row_spacing: float,
+        preferred_column_spacing: float,
+    ) -> MprGridSpec:
+        """Keep the short side at native spacing when the long side needs more samples."""
         maximum_intervals = self._max_output_dimension - 1
-        return max(
-            preferred_spacing,
-            extent / maximum_intervals,
-        )
+        row_spacing = max(preferred_row_spacing, row_extent / maximum_intervals)
+        column_spacing = max(preferred_column_spacing, column_extent / maximum_intervals)
+        rows = self._sample_count(row_extent, row_spacing)
+        columns = self._sample_count(column_extent, column_spacing)
+        budget = self._max_output_pixels
+        if budget is not None and rows * columns > budget:
+            side = isqrt(budget)
+            if rows <= side:
+                columns = budget // rows
+                column_spacing = column_extent / (columns - 1)
+            elif columns <= side:
+                rows = budget // columns
+                row_spacing = row_extent / (rows - 1)
+            else:
+                rows = columns = side
+                row_spacing = row_extent / (side - 1)
+                column_spacing = column_extent / (side - 1)
+        return MprGridSpec(rows, columns, row_spacing, column_spacing)
 
     @staticmethod
     def _spacing_along_direction(

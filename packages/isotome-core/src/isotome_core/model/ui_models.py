@@ -111,6 +111,10 @@ class DicomInstanceMeta:
     ct_hu_pixels: bool = False
     image_facts: "ImageFacts | None" = None
     cine_timing: "CineTiming | None" = field(default=None, repr=False, hash=False)
+    # Pixel identity declarations apply to every storage class, including
+    # CT, MR and PT that do not use the presentation-only ImageFacts model.
+    burned_in_annotation: str = ""
+    recognizable_visual_features: bool = False
 
     @property
     def file_identity(self) -> tuple[str, ...]:

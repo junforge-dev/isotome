@@ -18,7 +18,7 @@ import zlib
 import numpy as np
 
 from isotome_core.errors import IsotomeValueError
-from isotome_core.segmentation_masks import mask_record
+from isotome_core.segmentation_masks import mask_grid_matches, mask_record, native_mask_mapping
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.messages import message as _msg
 
@@ -287,7 +287,7 @@ def write_segmentation(path, volume, records, evaluations, *, cancelled=lambda: 
     for n, (record, result) in enumerate(zip(records, results)):
         if cancelled():
             raise InterruptedError()
-        if not np.allclose(result.geometry.voxel_to_patient, volume.geometry.voxel_to_patient, atol=1e-5, rtol=0):
+        if not mask_grid_matches(volume.geometry, result.geometry.voxel_to_patient):
             raise ValueError(_msg("results.geometryMismatch"))
         offset = result.offset-low
         data[(*[slice(int(a), int(a+b)) for a, b in zip(offset, result.mask.shape)], n)] = result.mask
@@ -313,12 +313,12 @@ def read_segmentation(path, volume, *, phase=None, cancelled=lambda: False):
     if header.get("Segmentation_SourceRepresentation", "Binary labelmap") != "Binary labelmap" or data.dtype.kind not in "ui":
         raise _invalid()
     transform = volume.geometry.patient_to_voxel @ affine
-    steps = np.rint(transform[:3, :3]).astype(int)
-    origin = np.rint(transform[:3, 3]).astype(int)
-    if (not np.allclose(transform[:3, :3], steps, atol=1e-4, rtol=0)
-            or not np.array_equal(steps.T @ steps, np.eye(3))
-            or not np.allclose(transform[:3, 3], origin, atol=1e-3, rtol=0)):
+    mapping = native_mask_mapping(
+        transform[:3, 3], transform[:3, :3], data.shape[:3], step_tolerance=1e-4
+    )
+    if mapping is None:
         raise ValueError(_msg("nrrd.gridMismatch"))
+    origin, steps = mapping
     indices = sorted({int(m.group(1)) for key in header if (m := re.fullmatch(r"Segment(\d+)_ID", key))})
     if indices:
         specifications = [(n, int(header[f"Segment{n}_Layer"]), int(header[f"Segment{n}_LabelValue"])) for n in indices]
