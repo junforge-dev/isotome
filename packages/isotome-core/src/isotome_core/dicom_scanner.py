@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from isotome_core.messages import message as _msg
 import errno
+from hashlib import sha256
 from math import dist
 import os
 import re
@@ -330,6 +331,26 @@ class _UnreadableHeader(Exception):
         super().__init__()
         self.group = group
         self.identity = identity
+        self.observation = ""
+
+
+def _failed_source_key(path, revision):
+    # Only on malformed headers. A retry of an unchanged file, including a
+    # freshly extracted archive member, must not create a second missing slice.
+    # Bound the extra read for large objects. A changed revision is ambiguous.
+    if isinstance(revision.change, str):
+        return revision.change
+    if revision.size <= 4 * 1024 * 1024:
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(revision.size + 1)
+            if len(data) != revision.size:
+                raise IsotomeValueError("results.changedSource")
+            return sha256(data).hexdigest()
+        except OSError as exc:
+            if _system_failure(exc):
+                raise
+    return sha256(repr(revision).encode()).hexdigest()
 
 
 def _header_failure(dataset, errors):
@@ -407,8 +428,11 @@ def _read_frames(file_path, *, validate_payload=None):
         if isinstance(exc, OSError) and _system_failure(exc):
             raise
         # A concurrent rewrite can also present as a malformed header.
+        failure = _header_failure(dataset, errors)
+        if failure.group and validate_payload is None:
+            failure.observation = _failed_source_key(file_path, revision)
         _verify_scan_revision(file_path, revision)
-        raise _header_failure(dataset, errors) from exc
+        raise failure from exc
 
 
 def _expand_frames(file_path, dataset, revision):
@@ -1001,10 +1025,30 @@ def _matches_expected_phase_count(
     )
 
 
+def series_gaps(group, unreadable, evidence):
+    """Resolve damaged siblings for one original series, including a lost study UID."""
+    if not unreadable:
+        return (), ()
+    groups = (group, ("", group[1])) if group[0] else (group,)
+    missing = {pair for key in groups for pair in unreadable.get(key, ())}
+    if not missing:
+        return (), ()
+    observations = {entry for key in groups for entry in evidence.get(key, ())} if evidence else set()
+    # Split display series and retries can repeat one observation. Different
+    # observations under one UID pair must survive a single-file replacement.
+    if len({(a, b) for a, b, _ in observations}) < len(observations):
+        missing.add(("", ""))
+    if ("", "") in missing:
+        # This series requires a fresh scan anyway. Do not accumulate a
+        # growing history of failures on further retries.
+        observations.clear()
+    return tuple(sorted(missing)), tuple(sorted(observations))
+
+
 def _build_series_from_map(
     series_map: dict[tuple[str, str], list[DicomInstanceMeta]],
     *,
-    link_cross_series: bool = True, saved_ct_phases=(), unreadable=None,
+    link_cross_series: bool = True, saved_ct_phases=(), unreadable=None, evidence=None,
 ) -> list[DicomSeriesRecord]:
     from isotome_core.mr import split_mr_series
     from isotome_core.ct import split_ct_series
@@ -1013,11 +1057,7 @@ def _build_series_from_map(
         require_consistent_series(instances)
     series = []
     for group, instances in series_map.items():
-        missing = unreadable.get(group) if unreadable else None
-        # A damaged Study UID cannot contribute a frame. A readable Series UID
-        # still restricts the matching source, unique across the studies above.
-        if unreadable and group[0] and (unknown := unreadable.get(("", group[1]))):
-            missing = unknown.union(missing or ())
+        missing, observations = series_gaps(group, unreadable, evidence)
         if any(i.image_facts for i in instances):
             records = [_build_series_record(instances)]
         elif instances[0].modality.upper() == "CT":
@@ -1028,8 +1068,8 @@ def _build_series_from_map(
             records = split_mr_series(instances, _build_series_record)
         if missing:
             # Never infer a temporal peer or reconstruct through a known gap.
-            identities = tuple(sorted(missing))
-            series.extend(replace(s, unreadable_instances=identities, phases=(), phase_source_keyword=None)
+            series.extend(replace(s, unreadable_instances=missing, unreadable_evidence=observations,
+                                  phases=(), phase_source_keyword=None)
                           for s in records)
         else:
             series.extend(records)
@@ -1065,6 +1105,7 @@ class DicomFolderScanner:
         duplicate_file_count = 0
         unreadable_file_count = 0
         unreadable = defaultdict(set)
+        evidence = defaultdict(set)
         source_index = SourceFrameIndex()
         file_count = 0
         seen = set()
@@ -1079,8 +1120,10 @@ class DicomFolderScanner:
                 unreadable_file_count=unreadable_file_count,
                 unreadable_sources=frozenset((*group, *pair) for group, pairs in unreadable.items()
                                              for pair in pairs),
+                unreadable_evidence=frozenset((*group, *entry) for group, entries in evidence.items()
+                                              for entry in entries),
                 series=_build_series_from_map(source_index.series_map(), link_cross_series=final,
-                                              unreadable=unreadable),
+                                              unreadable=unreadable, evidence=evidence),
             )
 
         last_snapshot = time.monotonic()
@@ -1105,6 +1148,8 @@ class DicomFolderScanner:
                         # single file can prove both gaps were repaired.
                         identities.add(("", ""))
                     identities.add(failure.identity)
+                    if failure.observation:
+                        evidence[failure.group].add((*failure.identity, failure.observation))
                 frames = ()
             instance = frames[0] if frames else None
             if instance is not None:

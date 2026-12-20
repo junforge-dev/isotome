@@ -1,4 +1,5 @@
 """Merge immutable import snapshots before publishing them on the GUI thread."""
+from collections import defaultdict
 from dataclasses import replace
 
 from isotome_core.dicom_scanner import _build_series_from_map
@@ -76,6 +77,9 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     # An append of *only* damaged files can still identify missing slices in
     # an existing series. Never advertise those files as successfully imported.
     unreadable = {}
+    evidence = defaultdict(set)
+    for study, uid, sop, media, observation in result.unreadable_evidence:
+        evidence[study, uid].add((sop, media, observation))
     for study, uid, sop, media in result.unreadable_sources:
         if study:
             incoming_studies.add(study)
@@ -106,11 +110,13 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
                        incoming_series_uids=frozenset(incoming_uids))
     sources = SourceFrameIndex()
     previous_gaps = {}
+    previous_evidence = defaultdict(set)
     for series in affected:
         if series.unreadable_instances and series.instances:
             source = series.instances[0]
             group = source.study_instance_uid, source.series_instance_uid
             previous_gaps.setdefault(group, set()).update(series.unreadable_instances)
+            previous_evidence[group].update(series.unreadable_evidence)
     # Reconsider the affected studies so newly imported phase peers can link
     # across batches, using the scanner's same geometry/temporal checks.
     # A restored catalog may contain only one member of a temporal group;
@@ -125,6 +131,7 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
             source = series.instances[0]
             group = source.study_instance_uid, source.series_instance_uid
             unreadable.setdefault(group, set()).update(series.unreadable_instances)
+            evidence[group].update(series.unreadable_evidence)
         for instance in series.instances:
             files = new_files if sources.add(instance, refresh=True) else existing_files
             files.add(instance.path)
@@ -135,9 +142,10 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
         # must not silently clear a missing slice.
         gaps.difference_update(i.file_identity[:2] for i in groups.get(group, ())
                                if i.path in new_files and not i.content_digest)
+        evidence[group].update(entry for entry in previous_evidence[group] if entry[:2] in gaps)
         unreadable.setdefault(group, set()).update(gaps)
     # An enhanced object is an existing file only if every incoming frame existed.
-    rebuilt = _build_series_from_map(groups, unreadable=unreadable, saved_ct_phases=(
+    rebuilt = _build_series_from_map(groups, unreadable=unreadable, evidence=evidence, saved_ct_phases=(
         s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
     stable = _preserve_series_phase_identifiers(rebuilt, reference)
     return replace(result, series=[series for series in stable

@@ -176,6 +176,9 @@ class DicomSeriesRecord:
     # Body and file-meta SOP identities of damaged siblings in this source series.
     # Gaps cannot be inferred reliably from slice spacing alone.
     unreadable_instances: tuple[tuple[str, str], ...] = ()
+    # Failed file observations distinguish a retry from another file that
+    # reuses the same two SOP identifiers. These never authorize a repair.
+    unreadable_evidence: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def dicom_file_count(self) -> int:
@@ -295,6 +298,7 @@ class DicomFolderScanSnapshot:
     # Study, series, SOP and file-meta SOP for incremental imports where no
     # readable sibling from this series was included in the incoming batch.
     unreadable_sources: frozenset[tuple[str, str, str, str]] = frozenset()
+    unreadable_evidence: frozenset[tuple[str, str, str, str, str]] = frozenset()
 
 @dataclass(frozen=True, slots=True)
 class SeriesDisplayMeta:

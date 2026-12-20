@@ -308,3 +308,77 @@ def test_matrix_required_for_image_classes_but_not_reports(tmp_path, sop):
         assert result.dicom_file_count == 1 and not result.unreadable_file_count
     else:
         assert result.unreadable_file_count == 1 and not result.series
+
+
+@pytest.mark.parametrize("mode", ["append", "split-study", "split-study-append", "repeat", "full-retry"])
+def test_reused_uid_at_the_end_of_a_stack_cannot_hide_a_second_gap(tmp_path, mode):
+    from isotome_core.volume_manager import VolumeBuildError, VolumeManager
+
+    paths = [write_ct(tmp_path / f"slice-{z}", z) for z in range(5)]
+    for path in paths[3:]:
+        ds = pydicom.dcmread(path)
+        ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = "2.25.506"
+        ds.save_as(path, enforce_file_format=True)
+    good = paths[3].read_bytes()
+    for path in paths[3:]:
+        damage(path, "vr")
+    if "split-study" in mode:
+        paths[4].write_bytes(paths[4].read_bytes().replace(b"\x20\x00\x0d\x00UI", b"\x20\x00\x0d\x00XX"))
+    current, = scan(paths if mode == "split-study" else paths[:-1]).series
+    for _ in range(2):
+        if mode == "split-study":
+            break
+        extra = paths[:4] if mode == "full-retry" else [paths[3 if mode == "repeat" else 4]]
+        merged = merge_import_snapshot(scan(extra), {current.series_instance_uid: current})
+        if merged.series:
+            current, = merged.series
+    paths[3].write_bytes(good)
+    repaired, = merge_import_snapshot(scan([paths[3]]), {current.series_instance_uid: current}).series
+    if mode in ("repeat", "full-retry"):
+        # Only the first four files have ever been selected, with one broken file.
+        assert not repaired.unreadable_instances
+        assert VolumeManager().get_or_build(repaired).modality_pixels.shape == (4, 4, 4)
+    else:
+        assert repaired.unreadable_instances
+        with pytest.raises(VolumeBuildError):
+            VolumeManager().get_or_build(repaired)
+
+
+def test_reimporting_an_unchanged_failed_archive_member_does_not_duplicate_a_gap(tmp_path):
+    # Simulate extracting the very same damaged source into a second temporary directory.
+    paths = [write_ct(tmp_path / str(z), z) for z in range(4)]
+    good = paths[3].read_bytes()
+    damage(paths[3], "vr")
+    first, = scan(paths).series
+    other = tmp_path / "other"
+    other.mkdir()
+    duplicate = other / paths[3].name
+    shutil.copyfile(paths[3], duplicate)
+    retry = merge_import_snapshot(scan([duplicate]), {first.series_instance_uid: first})
+    assert not retry.series or retry.series == [first]
+    duplicate.write_bytes(good)
+    repaired, = merge_import_snapshot(scan([duplicate]), {first.series_instance_uid: first}).series
+    assert not repaired.unreadable_instances and not repaired.unreadable_evidence
+
+
+def test_large_malformed_header_does_not_read_the_entire_payload(tmp_path, monkeypatch):
+    paths = [write_ct(tmp_path / str(z), z) for z in range(4)]
+    broken = paths[-1]
+    original = broken.read_bytes()
+    damage(broken, "vr")
+    with broken.open("ab") as handle:
+        handle.truncate(16 * 1024 * 1024)
+
+    # On a large file reuse the revision. No additional open for hashing.
+    from isotome_core.source_identity import file_revision
+    rev = file_revision(broken)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(broken), "open", lambda *_args, **_kw: pytest.fail("opened pixels"))
+        assert dicom_scanner._failed_source_key(broken, rev)
+    incomplete, = scan(paths).series
+    assert incomplete.unreadable_instances
+    again = merge_import_snapshot(scan([broken]), {incomplete.series_instance_uid: incomplete})
+    assert not again.series or again.series == [incomplete]
+    broken.write_bytes(original)
+    fixed, = merge_import_snapshot(scan([broken]), {incomplete.series_instance_uid: incomplete}).series
+    assert not fixed.unreadable_instances
