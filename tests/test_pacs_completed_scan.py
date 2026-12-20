@@ -49,8 +49,8 @@ def test_cancel_checked_between_received_files_and_rolls_back(tmp_path, monkeypa
     read = dicom_scanner._read_frames
     visited = []
 
-    def cancel_first(path):
-        result = read(path)
+    def cancel_first(path, **kwargs):
+        result = read(path, **kwargs)
         visited.append(path)
         client.cancel.set()
         return result

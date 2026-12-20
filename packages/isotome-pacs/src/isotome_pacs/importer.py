@@ -4,6 +4,7 @@ from isotome_core.messages import message as _msg
 import shutil
 import tempfile
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -46,8 +47,10 @@ def import_series(client: DicomWebClient | DimseClient, selections: list[dict], 
             count = len(requests)
         # There is no consumer for partial lists after retrieval. Keep
         # cancellation between files without regrouping the entire prefix.
+        from isotome_pacs._pixel_transport import validate_payload
         snapshot = next(DicomFolderScanner().scan(
-            folder, can_publish=lambda: False, cancelled=client.cancel.is_set))
+            folder, can_publish=lambda: False, cancelled=client.cancel.is_set,
+            validate_payload=partial(validate_payload, cancel=client.cancel)))
         check_cancel(client.cancel)
         if snapshot.dicom_file_count != count or snapshot.skipped_file_count:
             raise PacsError(_msg('text.0337'))
