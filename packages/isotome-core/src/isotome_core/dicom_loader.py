@@ -584,6 +584,11 @@ class DicomLoader:
         if bounds is not None and (not values.flags.writeable or np.may_share_memory(values, stored)):
             values = values.copy()
         validate = modality in ("CT", "PT", "MR") and not use_stored
+        if validate and transform is not None and stored.dtype.kind in "iu" and stored.itemsize <= 2:
+            # Bound every possible input before skipping the extra image pass.
+            # 2**127 leaves nearly a factor of two for rounding below float32 max.
+            slope, intercept = transform
+            validate = abs(slope) * 65536 + abs(intercept) > 2.0 ** 127
         if validate or pet_range or bounds is not None:
             for rows in display_rows(values):
                 block, raw = values[rows], stored[rows]

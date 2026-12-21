@@ -33,6 +33,51 @@ def test_rescale_preserves_double_rounding_and_stored_padding(dtype, slope, inte
     np.testing.assert_array_equal(source[::-1, ::-1].ravel(), np.arange(source.size).astype(dtype))
 
 
+@pytest.mark.parametrize("modality", ["CT", "MR", "PT"])
+def test_bounded_rescale_avoids_rescanning_16_bit_values(modality, monkeypatch):
+    from pydicom.dataset import Dataset
+
+    ds = Dataset()
+    ds.Modality = modality
+    ds.RescaleSlope, ds.RescaleIntercept = -.25, 1000.
+    ds.PixelPaddingValue = 65535
+    if modality == "PT":
+        ds.RealWorldValueMappingSequence = [Dataset()]
+    source = np.arange(65536, dtype=">u2").reshape(256, 256)[::-1]
+    expected = (source.astype("f8") * -.25 + 1000.).astype("f4")
+    expected[source == 65535] = np.nan
+    original = np.isfinite
+
+    def check(values, *args, **kwargs):
+        assert not isinstance(values, np.ndarray) or values.ndim < 2
+        return original(values, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "isfinite", check)
+        actual = DicomLoader.rescale_pixels(source, ds)
+    np.testing.assert_array_equal(actual, expected)
+    if modality == "PT":
+        assert ds._isotome_pet_stored_range == (0., 65534.)
+
+
+@pytest.mark.parametrize("modality", ["CT", "MR", "PT"])
+def test_rescale_still_checks_unbounded_values_outside_padding(modality):
+    from pydicom.dataset import Dataset
+
+    ds = Dataset()
+    ds.Modality = modality
+    ds.RescaleSlope, ds.RescaleIntercept = 1e35, 0.
+    raw = np.array([[1, 2], [3, 65535]], "u2")
+    with pytest.raises(ValueError):
+        DicomLoader.rescale_pixels(raw, ds)
+    ds.PixelPaddingValue = 65535
+    np.testing.assert_array_equal(DicomLoader.rescale_pixels(raw, ds),
+                                  np.array([[1e35, 2e35], [3e35, np.nan]], "f4"))
+    ds.RescaleSlope = 1.
+    with pytest.raises(ValueError):
+        DicomLoader.rescale_pixels(np.array([[0., np.inf]]), ds)
+
+
 def test_scalar_display_accepts_a_single_sample():
     value = np.asarray(17.)
     rgba, origin, _ = pack_scalar(value)
