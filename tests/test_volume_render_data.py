@@ -1,10 +1,11 @@
 """Bound 3D preparation scratch space without changing the handling of invalid voxels."""
 from types import SimpleNamespace
+from weakref import ref
 
 import numpy as np
 import pytest
 
-from isotome_core.volume_render_data import prepare_volume_data
+from isotome_core.volume_render_data import prepare_volume_data, volume_data_key
 
 
 def volume(data, *, mr=False, negative=False):
@@ -13,6 +14,29 @@ def volume(data, *, mr=False, negative=False):
     meta = SimpleNamespace(mr_parameters={} if mr else None,
                            photometric_interpretation="MONOCHROME1" if negative else "MONOCHROME2")
     return SimpleNamespace(modality_pixels=data, geometry=geometry, representative_instance_meta=meta)
+
+
+def test_render_key_only_reuses_live_voxel_storage(monkeypatch):
+    import isotome_core.volume_render_data as render_data
+
+    # Simulate a recycled array address independently of the Python allocator.
+    monkeypatch.setattr(render_data, "id", lambda _: 17, raising=False)
+    pixels = np.full((2, 3, 4), 10., dtype=np.float32)
+    original = ref(pixels)
+    first = volume_data_key(volume(pixels))
+    cached = {first[0]: 10}
+    assert cached[volume_data_key(volume(pixels))[0]] == 10
+    assert first == volume_data_key(volume(pixels))
+    assert first != volume_data_key(volume(pixels, mr=True))
+    assert first != volume_data_key(volume(pixels, negative=True))
+    assert first != volume_data_key(volume(pixels.copy()))
+    del pixels
+    assert original() is None
+    current = np.full((2, 3, 4), 20., dtype=np.float32)
+    replacement = volume_data_key(volume(current))
+    assert first != replacement
+    assert cached[first[0]] == 10 and replacement[0] not in cached
+    assert replacement == volume_data_key(volume(current))
 
 
 def test_finite_float32_reuses_source_with_bounded_boolean_scratch(monkeypatch):
