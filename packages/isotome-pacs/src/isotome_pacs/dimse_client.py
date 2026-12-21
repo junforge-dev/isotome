@@ -22,7 +22,7 @@ from pynetdicom.sop_class import (
 )
 
 from isotome_core.messages import message as _msg
-from isotome_pacs.client import PacsError, check_cancel, study_filters, uid, value
+from isotome_pacs.client import PacsError, check_cancel, series_row, study_filters, study_row, uid, value
 
 DIMSE_PENDING_STATUSES = frozenset({0xFF00, 0xFF01})
 DIMSE_SUCCESS_STATUS = 0x0000
@@ -184,14 +184,12 @@ class DimseClient:
         return rows
 
     def studies(self, filters, offset, limit):
-        keys = dict(StudyInstanceUID='', PatientName='', PatientID='', StudyDate='',
+        keys = dict(StudyInstanceUID='', PatientName='', PatientID='', IssuerOfPatientID='', StudyDate='',
                     StudyDescription='', AccessionNumber='', ModalitiesInStudy='', NumberOfStudyRelatedSeries='')
         keys.update(study_filters(filters))
         rows = self._find('STUDY', keys, 'StudyInstanceUID')
         rows.sort(key=lambda row: (value(row, '00080020'), value(row, '0020000D')), reverse=True)
-        return [dict(uid=value(r,'0020000D'), patientName=value(r,'00100010'), patientId=value(r,'00100020'),
-                     date=value(r,'00080020'), description=value(r,'00081030'), modality=value(r,'00080061'),
-                     accession=value(r,'00080050'), seriesCount=value(r,'00201206')) for r in rows[offset:offset+limit]]
+        return [study_row(r) for r in rows[offset:offset+limit]]
 
     def series(self, study, offset, limit):
         rows = self._find('SERIES', dict(StudyInstanceUID=uid(study), SeriesInstanceUID='',
@@ -201,11 +199,9 @@ class DimseClient:
             except ValueError: number = 0
             return number, value(row, '0020000E')
         rows.sort(key=order)
-        return [dict(uid=value(r,'0020000E'), studyUid=study, description=value(r,'0008103E'),
-                     modality=value(r,'00080060'), number=value(r,'00200011'), instances=value(r,'00201209'))
-                for r in rows[offset:offset+limit]]
+        return [series_row(r, study) for r in rows[offset:offset+limit]]
 
-    def retrieve_series(self, selections, folder, progress):
+    def retrieve_series(self, selections, folder, progress, *, check_patient=None):
         from isotome_pacs.dimse_receiver import MoveReceiver
         expected = {}
         for selection in selections:
@@ -217,6 +213,8 @@ class DimseClient:
             if not rows or (count.isdigit() and int(count) != len(rows)):
                 raise PacsError(_msg('text.0335'))
             for row in rows:
+                if check_patient is not None:
+                    check_patient(study, row)
                 sop = uid(value(row, '00080018'))
                 if sop in expected: raise PacsError(_msg('dimse.invalidResponse'))
                 expected[sop] = (study, series, value(row, '00080016'))

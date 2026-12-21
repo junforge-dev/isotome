@@ -57,6 +57,12 @@ The first WADO request lists the usual native representation first, followed by 
 
 DIMSE C-GET offers independent native and HTJ2K storage contexts for classic CT and MR, so a server can return mixed representations without transcoding. Classic PET has a native context and one additional compressed context, with one HTJ2K syntax selected by the peer per association. Received files are staged until the complete transfer succeeds. Wrong study, series or instance identities, duplicates, failed stores and incomplete transfers fail the import.
 
+## Selecting a PACS study
+
+Pass the row selected from `client.studies(...)` as `selected_study` to [import_series](packages/isotome-pacs/src/isotome_pacs/importer.py), including when retrieval uses a fresh connection. This binds the selection to the returned identifiers before any files enter the catalog. Without this argument the importer only has the selected series, instance responses and downloaded files to compare.
+
+Patient ID, local issuer and available [issuer qualifiers](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.15.html) are checked per study. If either patient ID is missing, a conflicting name can stop the transfer. Absent fields cannot verify identity. Keep the selected record in memory and avoid logging patient data.
+
 ## Installation
 
 The 0.2.1 workspace includes HTJ2K decoding, exact MR automatic windows and the Stack grayscale LUT contract. The examples below reference the existing v0.1.0 tag. To test 0.2.1 before publication, replace each `tag` with `rev` and the same verified Git commit for all three packages. In the pip URL replace `v0.1.0` with that commit.

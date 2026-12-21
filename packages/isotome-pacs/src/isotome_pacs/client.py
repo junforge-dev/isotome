@@ -85,6 +85,57 @@ def value(row: dict, tag: str) -> str:
     return " / ".join(str(v) for v in values)
 
 
+def query_patient(row: dict) -> dict:
+    """Only keep explicit ID fields. A displayed PN is not a stable identifier."""
+    fields = {}
+    for tag, field in (("00100020", "patientId"), ("00100021", "patientIdIssuer")):
+        values = row.get(tag, {}).get("Value", [])
+        if not values or values == [None]:
+            continue
+        if len(values) != 1 or not isinstance(values[0], str):
+            raise PacsError(_msg("pacs.invalidPatient"))
+        if text := values[0].strip():
+            fields[field] = text
+    if "00100022" in row or "00100024" in row:
+        from pydicom import Dataset
+        from isotome_core.patient_identity import patient_id_scope
+
+        # Use the same issuer semantics as local files. Never load unrelated
+        # query attributes (e.g. bulk data) just to compare patient IDs.
+        scope = None
+        try:
+            attrs = {k: row[k] for k in ("00100022", "00100024") if k in row}
+            scope = patient_id_scope(Dataset.from_json(attrs))
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+            pass
+        if scope is None:
+            raise PacsError(_msg("pacs.invalidPatient"))
+        if scope:
+            fields["patientIdScope"] = scope
+    return fields
+
+
+def _check_parent(row, study, series=None):
+    for tag, expected in (("0020000D", study), ("0020000E", series)):
+        if expected and (actual := value(row, tag)) and actual != expected:
+            raise PacsError(_msg("dimse.invalidResponse"))
+
+
+def study_row(row: dict) -> dict:
+    """Both transports return DICOM JSON for the same study-level fields."""
+    return {"uid": uid(value(row, "0020000D")), "patientName": value(row, "00100010"),
+            "patientId": "", **query_patient(row), "date": value(row, "00080020"),
+            "description": value(row, "00081030"), "modality": value(row, "00080061"),
+            "accession": value(row, "00080050"), "seriesCount": value(row, "00201206")}
+
+
+def series_row(row: dict, study: str) -> dict:
+    _check_parent(row, study)
+    return {"uid": uid(value(row, "0020000E")), "studyUid": study, **query_patient(row),
+            "description": value(row, "0008103E"), "modality": value(row, "00080060"),
+            "number": value(row, "00200011"), "instances": value(row, "00201209")}
+
+
 def study_filters(filters: dict) -> dict:
     result = {}
     for key in ("PatientName", "PatientID", "AccessionNumber", "ModalitiesInStudy",
@@ -202,24 +253,18 @@ class DicomWebClient:
 
     def studies(self, filters: dict, offset: int, limit: int) -> list[dict]:
         rows = self._page("/studies", {**study_filters(filters),
-                          "includefield": ["StudyDescription", "NumberOfStudyRelatedSeries"]},
+                          "includefield": ["StudyDescription", "NumberOfStudyRelatedSeries",
+                                           "IssuerOfPatientID", "TypeOfPatientID", "IssuerOfPatientIDQualifiersSequence"]},
                           offset, limit, "0020000D")
-        return [{"uid": uid(value(row, "0020000D")), "patientName": value(row, "00100010"),
-                 "patientId": value(row, "00100020"), "date": value(row, "00080020"),
-                 "description": value(row, "00081030"), "modality": value(row, "00080061"),
-                 "accession": value(row, "00080050"), "seriesCount": value(row, "00201206")}
-                for row in rows]
+        return [study_row(row) for row in rows]
 
     def series(self, study: str, offset: int, limit: int) -> list[dict]:
         rows = self._page(f"/studies/{uid(study)}/series",
                           {"includefield": ["SeriesDescription", "NumberOfSeriesRelatedInstances"]},
                           offset, limit, "0020000E")
-        return [{"uid": uid(value(row, "0020000E")), "studyUid": study,
-                 "description": value(row, "0008103E"), "modality": value(row, "00080060"),
-                 "number": value(row, "00200011"), "instances": value(row, "00201209")}
-                for row in rows]
+        return [series_row(row, study) for row in rows]
 
-    def instance_uids(self, study: str, series: str) -> list[str]:
+    def instance_uids(self, study: str, series: str, *, check_patient=None) -> list[str]:
         found, seen, offset = [], set(), 0
         while True:
             rows = self.query(f"/studies/{uid(study)}/series/{uid(series)}/instances",
@@ -227,6 +272,9 @@ class DicomWebClient:
             if not rows:
                 break
             for row in rows:
+                _check_parent(row, study, series)
+                if check_patient is not None:
+                    check_patient(study, row)
                 sop = uid(value(row, "00080018"))
                 if sop in seen:
                     raise PacsError(_msg('text.0359'))
