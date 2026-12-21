@@ -191,3 +191,123 @@ def test_grid_bypasses_mappings_for_small_or_object_arrays(monkeypatch):
     monkeypatch.setattr(volume_storage, "_MAPPING_MIN_BYTES", 64)
     assert volume_storage.empty_voxel_grid((2, 2, 2)).flags.owndata
     assert volume_storage.empty_voxel_grid((4, 4, 4), dtype=object).flags.owndata
+
+
+@pytest.mark.parametrize("invalid", [0, 12, 28, -1])
+def test_finite_mask_keeps_cancellation_granularity_after_padding(monkeypatch, invalid):
+    import isotome_core.volume_render_data as module
+
+    values = np.full((8, 5, 2), 100., dtype=np.float32)
+    values.flat[invalid] = np.nan
+    original = np.isfinite
+    sizes = []
+
+    def measure(data, *args, **kwargs):
+        if isinstance(data, np.ndarray):
+            sizes.append(data.size)
+        return original(data, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 12)
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "isfinite", measure)
+        mask = module._finite_mask(values)
+    assert sizes and max(sizes) <= 12
+    np.testing.assert_array_equal(mask, original(values))
+
+
+def test_masked_padding_uses_global_bounds_and_checks_cancellation(monkeypatch):
+    import isotome_core.volume_render_data as module
+
+    pixels = np.full((8, 5, 2), np.nan, dtype=np.float32)
+    pixels[2, 1, 0] = -5000
+    pixels[5, 1, 0] = 3555
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 12)
+    mr = volume(pixels, mr=True, negative=True)
+    assert module.masked_padding_parameters(mr, pixels, "ct") == (-5000., 3555., -5001.)
+    assert module.masked_padding_parameters(mr, pixels, "pet") == (-5000., 3555., 0.)
+    assert module.masked_padding_parameters(mr, pixels, "mr") == (-5000., 3555., 3555.)
+    calls = []
+
+    def cancel():
+        calls.append(True)
+        if len(calls) == 3:
+            raise InterruptedError
+
+    monkeypatch.setattr(module, "check_render_cancelled", cancel)
+    with pytest.raises(InterruptedError):
+        module.masked_padding_parameters(mr, pixels, "ct")
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(("mode","masked"), [("ct", True), ("pet", True), ("mr", True), ("ct", False), ("pet", False)])
+def test_replacement_and_mask_conversion_do_not_copy_the_whole_grid_at_once(monkeypatch, mode, masked):
+    import isotome_core.volume_render_data as module
+
+    pixels = np.arange(135, dtype=np.float32).reshape(5, 3, 9)
+    pixels.flat[::11] = np.nan
+    before = pixels.copy()
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 17)
+    original = np.where
+    blocks = []
+
+    def observe(condition, *args, **kwargs):
+        blocks.append(condition.size)
+        return original(condition, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "where", observe)
+        result = prepare_volume_data(volume(pixels, mr=mode == "mr"), mode, masked=masked)
+    assert all(n <= 17 for n in blocks)
+    valid = np.isfinite(before)
+    fill = {"ct": -4096., "pet": 0., "mr": 1.}[mode]
+    np.testing.assert_array_equal(result.pixels, np.where(valid, before, fill))
+    np.testing.assert_array_equal(pixels, before)
+    if masked:
+        np.testing.assert_array_equal(result.mask_pixels, valid.astype(np.uint8) * 255)
+    else:
+        assert result.mask_pixels is result.validity is None
+
+
+@pytest.mark.parametrize("mode", ["ct", "pet"])
+def test_fusion_can_stop_during_range_scan_before_allocating_pixels(monkeypatch, mode):
+    import isotome_core.volume_render_data as module
+
+    data = np.full((20, 4, 3), np.nan, np.float32)
+    data[-1] = 1.5
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 16)
+    # Start with the validity mask already computed. No second full-size
+    # allocation should follow a cancellation during the range scan.
+    monkeypatch.setattr(module, "_finite_mask", np.isfinite)
+    monkeypatch.setattr(module, "_replace_padding",
+                        lambda *args: pytest.fail("cancelled task allocated a new texture"))
+    checked = []
+
+    def check():
+        checked.append(True)
+        if len(checked) == 2:
+            raise InterruptedError
+
+    monkeypatch.setattr(module, "check_render_cancelled", check)
+    with pytest.raises(InterruptedError):
+        prepare_volume_data(volume(data), mode)
+
+
+@pytest.mark.parametrize("size", [3, 7, 80, 8192])
+def test_fusion_extrema_cover_sparse_and_empty_blocks_without_infinities(monkeypatch, size):
+    import isotome_core.volume_render_data as module
+
+    monkeypatch.setattr(module, "_CHECK_BLOCK", size)
+    data = np.full((10, 5, 4), np.nan, np.float32)
+    data.flat[1:5] = -np.inf
+    data.flat[23] = -50000000
+    data.flat[80:95] = -5
+    data.flat[112] = np.inf
+    data.flat[-2] = -2
+    before = data.copy()
+    result = prepare_volume_data(volume(data), "ct")
+    assert result.valid_range == (-50000000., -2.)
+    fill = np.nextafter(np.float32(-50000000), np.float32(-np.inf))
+    np.testing.assert_array_equal(result.pixels, np.where(np.isfinite(data), data, fill))
+    pet = prepare_volume_data(volume(data), "pet")
+    np.testing.assert_array_equal(pet.pixels, np.where(np.isfinite(data), data, 0.))
+    np.testing.assert_array_equal(data, before)
