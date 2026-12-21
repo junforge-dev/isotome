@@ -362,6 +362,34 @@ def test_two_new_readable_candidates_with_same_uid_cannot_repair_by_position_alo
     assert len(merged.instances) == 3 and merged.unreadable_instances
 
 
+@pytest.mark.parametrize("copy_repair", [False, True])
+def test_reimporting_a_verified_repair_alone_after_a_uid_collision_keeps_proof(tmp_path, copy_repair):
+    from isotome_core.series_import import SeriesImportIndex
+
+    first = write_ct(tmp_path / "first", 0)
+    good = write_ct(tmp_path / "good", 1)
+    broken = damage(shutil.copyfile(good, tmp_path / "broken"), "vr")
+    index = SeriesImportIndex()
+    index.accept(scan([first, broken]))
+    index.accept(merge_import_snapshot(scan([good]), index))
+    fixed, = [i for i in index["2.25.15"].instances if i.path == good]
+    assert fixed.repaired_observation
+    other = tmp_path / "same-identifiers"
+    ds = pydicom.dcmread(good)
+    ds.ImagePositionPatient = [0, 0, 4]
+    ds.save_as(other, enforce_file_format=True)
+    index.accept(merge_import_snapshot(scan([other]), index))
+    source = shutil.copyfile(good, tmp_path / "verified-copy") if copy_repair else good
+    index.accept(merge_import_snapshot(scan([source]), index))
+    indexed = {i.path: i for i in index["2.25.15"].instances}
+    assert set(indexed) == {first, source, other}
+    assert indexed[source].content_digest and indexed[source].content_digest != indexed[other].content_digest
+    assert not indexed[other].repaired_observation
+    assert indexed[source].repaired_observation == fixed.repaired_observation
+    index.accept(merge_import_snapshot(scan([broken]), index))
+    assert not index["2.25.15"].unreadable_instances
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_retried_damage_requires_the_replacement_to_still_exist_unchanged(tmp_path, missing):
     first = write_ct(tmp_path / "first", 0)

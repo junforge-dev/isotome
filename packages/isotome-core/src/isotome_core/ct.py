@@ -322,10 +322,12 @@ def legacy_classic_ct_uid(series):
     from pydicom.uid import CTImageStorage
     if series.modality.upper() != "CT" or not series.instances:
         return None
-    first = series.instances[0]
-    if first.sop_class_uid != CTImageStorage or first.frame_index is not None or first.image_facts:
-        return None
-    return _ct_group_uid(first.series_instance_uid, _ct_group_key(first))
+    # A later secondary capture can precede the original slices in display
+    # order. Only a classic CT instance can establish the historical ID.
+    for item in series.instances:
+        if item.sop_class_uid == CTImageStorage and item.frame_index is None and not item.image_facts:
+            return _ct_group_uid(item.series_instance_uid, _ct_group_key(item))
+    return None
 
 
 def split_ct_series(instances, build):

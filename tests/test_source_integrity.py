@@ -186,19 +186,31 @@ def test_pre_grouping_mr_keeps_its_uid_when_other_groups_arrive(tmp_path, kind):
         assert result.incoming_series_uids == ({uid} if kind == "match" else set(current) - {uid})
 
 
-def test_previously_hashed_classic_group_keeps_its_saved_id_on_supplement(tmp_path):
+@pytest.mark.parametrize("capture_first", [None, True, False])
+def test_previously_hashed_classic_group_keeps_its_saved_id_on_supplement(tmp_path, capture_first):
     from dataclasses import replace
     from hashlib import sha256
-    paths = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    paths = [write_ct(tmp_path / str(i), i) for i in range(1, 4)]
     classic, = scan(paths[:2]).series
     # This is the exact ID produced by earlier mixed classic/enhanced scans.
     key = (str(CTImageStorage), (), (), False)
     digest = sha256((classic.series_instance_uid + repr(key)).encode()).digest()[:16]
     saved = "2.25." + str(int.from_bytes(digest, "big"))
-    snapshot = merge_import_snapshot(scan(paths[2:]), {saved: replace(classic, series_instance_uid=saved)})
+    catalog = {saved: replace(classic, series_instance_uid=saved)}
+    if capture_first is not None:
+        path = write_ct(tmp_path / "capture", 0 if capture_first else 4)
+        ds = pydicom.dcmread(path)
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = pydicom.uid.SecondaryCaptureImageStorage
+        ds.save_as(path, enforce_file_format=True)
+        change = merge_import_snapshot(scan([path]), catalog)
+        assert change.incoming_series_uids == {saved}
+        catalog.update((s.series_instance_uid, s) for s in change.series)
+    snapshot = merge_import_snapshot(scan(paths[2:]), catalog)
     assert snapshot.incoming_series_uids == {saved}
     result, = snapshot.series
     assert result.series_instance_uid == saved
+    if capture_first is not None:
+        paths.insert(0 if capture_first else len(paths), path)
     assert [i.path for i in result.instances] == paths
     assert {i.series_instance_uid for i in result.instances} == {classic.series_instance_uid}
 
@@ -468,6 +480,29 @@ def test_merge_can_refresh_a_verified_byte_copy_without_duplicating_a_slice(tmp_
     assert result.existing_file_count == 1
     refreshed, = result.series
     assert [i.path for i in refreshed.instances] == [paths[0], new_path, paths[2]]
+
+
+def test_selected_source_keeps_its_collision_identity_when_scanned_alone(tmp_path):
+    from dataclasses import replace
+    from isotome_core.source_identity import SourceFrameIndex
+
+    source = write_ct(tmp_path / "original", 1)
+    other = tmp_path / "unselected"
+    ds = pydicom.dcmread(source)
+    ds.PixelData = np.full((4, 4), 42, "<i2").tobytes()
+    ds.save_as(other, enforce_file_format=True)
+    frames = scan([source, other]).series[0].instances
+    kept, = [i for i in frames if i.path == source]
+    alone, = scan([source]).series[0].instances
+    assert kept.content_digest and not alone.content_digest
+    index = SourceFrameIndex()
+    index.add(kept)
+    assert not index.add(alone, refresh=True)
+    assert index.series_map()[("2.25.12", "2.25.15")] == [kept]
+    # Even an identical revision cannot override contradictory byte evidence.
+    with pytest.raises(IsotomeValueError, match="import.changedVersion"):
+        index.add(replace(kept, content_digest="0" * 64), refresh=True)
+    assert index.series_map()[("2.25.12", "2.25.15")] == [kept]
 
 
 @pytest.mark.parametrize("changed", [False, True])

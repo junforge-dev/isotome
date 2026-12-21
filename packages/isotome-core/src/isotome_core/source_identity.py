@@ -303,6 +303,17 @@ class SourceFrameIndex:
         is_new = instance.frame_index not in frames
         if refresh and not is_new:
             old = frames[instance.frame_index]
+            # A rescan of one file may not see the other object which made
+            # these UIDs ambiguous. Keep that distinction for the same
+            # revision (including a copy just verified by _move_frames).
+            if (old.content_digest != instance.content_digest and old.source_revision is not None
+                    and old.source_revision == instance.source_revision):
+                if old.content_digest and instance.content_digest:
+                    raise IsotomeValueError("import.changedVersion")
+                if old.content_digest:
+                    instance = replace(instance, content_digest=old.content_digest)
+                else:
+                    old = replace(old, content_digest=instance.content_digest)
             if old.repaired_observation and old == instance:
                 instance = replace(instance, repaired_observation=old.repaired_observation)
         if refresh or is_new:
@@ -320,9 +331,11 @@ class SourceFrameIndex:
         grouped = defaultdict(list)
         for (study, series, *_), files in self._files.items():
             for path, frames in files.items():
-                digest = self._digests[path] if len(files) > 1 else ""
+                # A workspace can retain just one digest-verified source
+                # from a collision. A later append must not rename its frames.
+                digest = self._digests[path] if len(files) > 1 else None
                 for frame in frames.values():
-                    if frame.content_digest != digest:
+                    if digest is not None and frame.content_digest != digest:
                         frame = replace(frame, content_digest=digest)
                     grouped[study, series].append(frame)
         return grouped
