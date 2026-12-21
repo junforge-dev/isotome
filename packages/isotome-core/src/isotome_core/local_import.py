@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import bz2
 import gzip
+import io
 import lzma
 import re
 import shutil
@@ -24,6 +25,45 @@ class ImportCancelled(Exception):
 
 class ImportErrorDetail(ValueError):
     """User-readable import error without patient paths or archive member names."""
+
+
+class _SevenZipInput(io.BufferedReader):
+    """Only limit compressed payload reads. Headers require exact-length reads."""
+
+    payload_limit = None
+
+    def read(self, size=-1):
+        if self.payload_limit is not None and size is not None and size > self.payload_limit:
+            size = self.payload_limit
+        return super().read(size)
+
+
+@contextmanager
+def _seven_zip_members(path):
+    import py7zr
+
+    with _SevenZipInput(io.FileIO(path, "rb")) as stream, py7zr.SevenZipFile(stream, "r") as archive:
+        if archive.needs_password():
+            raise ImportErrorDetail(_msg('text.0207'))
+        members = archive.list()
+        # No stream information exists in an empty or directory-only archive.
+        if len(members) < 2 or not any(item.uncompressed for item in members):
+            yield archive, members
+            return
+        info = archive.archiveinfo()
+        if info.blocks <= 1:
+            # A solid stream decodes many slices with one LZMA decoder. Feeding
+            # 1 MiB per small output file can queue most of a study inside it.
+            if info.solid and info.method_names in (["LZMA"], ["LZMA2"]):
+                stream.payload_limit = 64 * 1024
+            yield archive, members
+            return
+    # Independent blocks need a path for py7zr's parallel readers. Validate
+    # the member list of the actual open archive used for extraction.
+    with py7zr.SevenZipFile(path, "r") as archive:
+        if archive.needs_password():
+            raise ImportErrorDetail(_msg('text.0207'))
+        yield archive, archive.list()
 
 
 @dataclass(frozen=True)
@@ -457,10 +497,9 @@ class _Preparation:
                 return Output(targets[filename])
 
         try:
-            with py7zr.SevenZipFile(path, "r") as archive:
-                if archive.needs_password():
-                    raise ImportErrorDetail(_msg('text.0207'))
-                for info in archive.list():
+            with _seven_zip_members(path) as (archive, members):
+                for info in members:
+                    self.check()
                     target = self.member(root, info.filename, used)
                     if info.is_directory:
                         continue

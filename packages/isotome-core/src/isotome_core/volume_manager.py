@@ -67,11 +67,56 @@ class _VolumeSources:
                 raise VolumeBuildError(_msg("results.changedSource"))
 
 
+@dataclass(frozen=True, slots=True)
+class _CompactCTPhase:
+    """Internal backing only. Consumers always receive the original float32 domain."""
+    stored: DicomVolume
+
+    @classmethod
+    def try_pack(cls, volume: DicomVolume, phase_count: int, budget: int) -> _CompactCTPhase | None:
+        pixels = volume.modality_pixels
+        # Only spend time packing when this can turn a cyclic stream of
+        # evictions into a complete study plus one active float32 grid.
+        if (pixels.dtype != np.float32 or not pixels.flags.c_contiguous
+                or volume.suv_pixels is not None or volume.source_pixels is not None
+                or not pixels.nbytes * (phase_count + 2) // 2 <= budget < pixels.nbytes * phase_count):
+            return None
+        try:
+            packed = _allocate_volume(pixels.shape, np.int16, prefer_mapping=True)
+            with np.errstate(invalid="ignore", over="ignore"):
+                for a, b in cls._blocks(pixels, packed):
+                    b[:] = a
+                    # Includes signed zero. Fractional, padded and out-of-range
+                    # samples retain the ordinary unmodified cache entry.
+                    if not np.array_equal(a.view(np.uint32), b.astype(np.float32).view(np.uint32)):
+                        return None
+        except MemoryError:
+            return None
+        return cls(replace(volume, modality_pixels=packed))
+
+    @staticmethod
+    def _blocks(source, destination):
+        a, b = source.reshape(-1), destination.reshape(-1)
+        step = 1 << 18  # Check up to one MiB of float32 data at a time.
+        for start in range(0, a.size, step):
+            check_render_cancelled()
+            yield a[start:start + step], b[start:start + step]
+
+    def expand(self) -> DicomVolume:
+        stored = self.stored.modality_pixels
+        pixels = _allocate_volume(stored.shape, prefer_mapping=True)
+        for a, b in self._blocks(stored, pixels):
+            b[:] = a
+        return replace(self.stored, modality_pixels=pixels)
+
+
 class VolumeManager:
-    def __init__(self, maximum_cache_bytes: int = 1024 * 1024 * 1024) -> None:
+    def __init__(self, maximum_cache_bytes: int = 1024 * 1024 * 1024, *, compact_ct_phases: bool = False) -> None:
         self._maximum_cache_bytes = max(0, int(maximum_cache_bytes))
+        self._compact_ct_phases = compact_ct_phases
+        self._expanded: tuple[_CompactCTPhase, DicomVolume] | None = None
         self._volumes_by_series_uid: OrderedDict[
-            tuple[str, int | None], DicomVolume
+            tuple[str, int | None], DicomVolume | _CompactCTPhase
         ] = OrderedDict()
         self._sources: dict[tuple[str, int | None], _VolumeSources] = {}
 
@@ -79,16 +124,21 @@ class VolumeManager:
     def cache_bytes(self):
         # SUV/modality often reference the same allocation. Count it once.
         buffers = {}
-        for volume in self._volumes_by_series_uid.values():
+        for entry in self._volumes_by_series_uid.values():
+            volume = entry.stored if isinstance(entry, _CompactCTPhase) else entry
             for array in (volume.modality_pixels, volume.source_pixels, volume.suv_pixels):
                 if array is not None:
                     buffers[id(array)] = array.nbytes
+        if self._expanded is not None:
+            pixels = self._expanded[1].modality_pixels
+            buffers[id(pixels)] = pixels.nbytes
         return sum(buffers.values())
 
     def clear_cache(self) -> None:
         """Release cached volumes on the render thread when leaving a workspace."""
         self._volumes_by_series_uid.clear()
         self._sources.clear()
+        self._expanded = None
 
     def _trim_cache(self):
         # Retain one oversized volume: otherwise three MPR planes would decode
@@ -104,10 +154,17 @@ class VolumeManager:
         phase_identifier: int | None = None,
     ) -> DicomVolume | None:
         key = (series_uid, phase_identifier)
-        volume = self._volumes_by_series_uid.get(key)
-        if volume is not None:
-            self._volumes_by_series_uid.move_to_end(key)
-        return volume
+        entry = self._volumes_by_series_uid.get(key)
+        if entry is None:
+            return None
+        self._volumes_by_series_uid.move_to_end(key)
+        if not isinstance(entry, _CompactCTPhase):
+            self._expanded = None
+            return entry
+        if self._expanded is None or self._expanded[0] is not entry:
+            self._expanded = (entry, entry.expand())
+            self._trim_cache()
+        return self._expanded[1]
 
     def get_or_build(
         self,
@@ -148,10 +205,15 @@ class VolumeManager:
 
         volume = self._build_volume(series, instances=instances)
         check_render_cancelled()
+        volume.fingerprint = fingerprint
+        packed = None
+        if self._compact_ct_phases and phase_identifier is not None and series.modality == "CT":
+            packed = _CompactCTPhase.try_pack(volume, series.phase_count, self._maximum_cache_bytes)
         if fingerprint != series_fingerprint(replace(series, instances=instances)):
             raise VolumeBuildError(_msg("results.changedSource"))
-        volume.fingerprint = fingerprint
-        self._volumes_by_series_uid[key] = volume
+        self._expanded = (packed, volume) if packed is not None else None
+        self._volumes_by_series_uid[key] = packed or volume
+        self._volumes_by_series_uid.move_to_end(key)
         self._sources[key] = _VolumeSources.capture(series, instances)
         self._trim_cache()
         return volume
