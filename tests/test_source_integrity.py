@@ -128,6 +128,41 @@ def test_enhanced_ct_peer_never_renames_or_hides_classic_stack(tmp_path, enhance
     assert [i.path for i in first["2.25.15"].instances] == classic
 
 
+@pytest.mark.parametrize("modality, sop", [
+    ("MR", pydicom.uid.MRImageStorage), ("CT", pydicom.uid.EnhancedCTImageStorage),
+])
+@pytest.mark.parametrize("capture_first", [False, True])
+def test_capture_with_same_modality_never_hides_or_duplicates_source_group(
+        tmp_path, modality, sop, capture_first):
+    paths = []
+    for number, storage in enumerate((sop, pydicom.uid.SecondaryCaptureImageStorage)):
+        path = write_ct(tmp_path / str(number), number)
+        ds = pydicom.dcmread(path)
+        ds.Modality = modality
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = storage
+        ds.save_as(path, enforce_file_format=True)
+        paths.append(path)
+    if capture_first:
+        paths.reverse()
+    separate = {s.series_instance_uid: s for path in paths for s in scan([path]).series}
+    before = {s.series_instance_uid: s for s in scan(paths[:1]).series}
+    updates = merge_import_snapshot(scan(paths[1:]), before)
+    visible = set(before) | updates.incoming_series_uids
+    before.update({s.series_instance_uid: s for s in updates.series})
+    together = {s.series_instance_uid: s for s in scan(paths).series}
+    assert len(separate) == 2 and visible == set(separate)
+    assert before == together == separate
+    assert together["2.25.15"].instances[0].image_facts.kind == "SC"
+
+    # Reimport either source into a pre-split workspace. Never reuse its
+    # existing display ID for just the capture or drop its other frames.
+    from isotome_core.dicom_scanner import _build_series_record
+    old = _build_series_record([i for s in separate.values() for i in s.instances])
+    merged = merge_import_snapshot(scan(paths[:1]), {old.series_instance_uid: old})
+    assert list(merged.series) == [old]
+    assert merged.incoming_series_uids == {old.series_instance_uid}
+
+
 def test_previously_hashed_classic_group_keeps_its_saved_id_on_supplement(tmp_path):
     from dataclasses import replace
     from hashlib import sha256

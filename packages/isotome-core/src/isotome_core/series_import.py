@@ -2,7 +2,7 @@
 from dataclasses import replace
 
 from isotome_core.ct import legacy_classic_ct_uid
-from isotome_core.dicom_scanner import _build_series_from_map
+from isotome_core.dicom_scanner import _build_series_from_map, is_legacy_capture_stack
 from isotome_core.source_identity import SourceFrameIndex, require_unique_series_studies
 
 
@@ -107,8 +107,17 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
             files = new_files if sources.add(instance, refresh=True) else existing_files
             files.add(instance.path)
     # An enhanced object is an existing file only if every incoming frame existed.
-    rebuilt = _build_series_from_map(sources.series_map(), saved_ct_phases=(
-        s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
+    # Restored 2D stacks must not lose frames or silently become quantitative
+    # when the user adds another object to the same source series.
+    legacy = {s.series_instance_uid for s in affected
+              if s.instances and s.instances[0].series_instance_uid == s.series_instance_uid
+              and is_legacy_capture_stack(s.instances)}
+    if legacy:
+        incoming_uids = {s.instances[0].series_instance_uid
+                         if s.instances and s.instances[0].series_instance_uid in legacy
+                         else s.series_instance_uid for s in result.series}
+    rebuilt = _build_series_from_map(sources.series_map(), legacy_capture_uids=legacy,
+        saved_ct_phases=(s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
     # Keep tabs and measurements in a restored workspace bound to the
     # previous display ID. The source SeriesInstanceUID is never rewritten.
     aliases = {s.instances[0].series_instance_uid: s.series_instance_uid for s in affected

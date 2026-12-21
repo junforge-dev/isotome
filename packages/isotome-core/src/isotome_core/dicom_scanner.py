@@ -913,10 +913,24 @@ def _matches_expected_phase_count(
     )
 
 
+def _has_display_group(instance):
+    """Only these sources already have a distinct ID in a separate scan."""
+    from isotome_core.enhanced_frames import ENHANCED_CT_CLASSES
+    modality = instance.modality.upper()
+    return not instance.image_facts and (modality == "MR" or
+            (modality == "CT" and instance.sop_class_uid in ENHANCED_CT_CLASSES))
+
+
+def is_legacy_capture_stack(instances):
+    """Older workspaces kept these distinct groups in one 2D-only stack."""
+    return (bool(instances) and instances[0].modality.upper() in ("MR", "CT")
+            and any(i.image_facts for i in instances)
+            and any(_has_display_group(i) for i in instances))
+
+
 def _build_series_from_map(
     series_map: dict[tuple[str, str], list[DicomInstanceMeta]],
-    *,
-    link_cross_series: bool = True, saved_ct_phases=(),
+    *, link_cross_series: bool = True, saved_ct_phases=(), legacy_capture_uids=(),
 ) -> list[DicomSeriesRecord]:
     from isotome_core.mr import split_mr_series
     from isotome_core.ct import split_ct_series
@@ -925,9 +939,23 @@ def _build_series_from_map(
         require_consistent_series(instances)
     series = []
     for instances in series_map.values():
+        modality = instances[0].modality.upper()
         if any(i.image_facts for i in instances):
-            series.append(_build_series_record(instances))
-        elif instances[0].modality.upper() == "CT":
+            # A capture may carry the scanner's modality. Keep the original
+            # UID for the presentation stack, without swallowing display
+            # groups that already have stable IDs in a partial scan.
+            if (modality not in ("CT", "MR")
+                    or instances[0].series_instance_uid in legacy_capture_uids):
+                series.append(_build_series_record(instances))
+                continue
+            raw, grouped = [], []
+            for item in instances:
+                (grouped if _has_display_group(item) else raw).append(item)
+            series.append(_build_series_record(raw))
+            if not grouped:
+                continue
+            instances = grouped
+        if modality == "CT":
             records = split_ct_series(instances, _build_series_record)
             series.extend(_link_internal_ct(records) if link_cross_series else records)
         else:
