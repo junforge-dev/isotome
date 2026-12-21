@@ -108,6 +108,43 @@ def test_conflicting_spatial_references_do_not_inherit_the_first_slice_for_linki
     assert scan(files[::2]).series[0].frame_of_reference_uid == "2.25.10"
 
 
+@pytest.mark.parametrize("enhanced_first", [False, True])
+def test_enhanced_ct_peer_never_renames_or_hides_classic_stack(tmp_path, enhanced_first):
+    from pydicom.uid import EnhancedCTImageStorage
+    classic = [write_ct(tmp_path / str(i), i) for i in range(2)]
+    extra = write_ct(tmp_path / "extra", 2)
+    ds = pydicom.dcmread(extra)
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = EnhancedCTImageStorage
+    ds.NumberOfFrames = 1  # even an incomplete enhanced object must preserve the classic group
+    ds.save_as(extra, enforce_file_format=True)
+    paths = [[extra], classic] if enhanced_first else [classic[:1], [extra, classic[1]]]
+    first = {s.series_instance_uid: s for s in scan(paths[0]).series}
+    update = merge_import_snapshot(scan(paths[1]), first)
+    shown = set(first) | set(update.incoming_series_uids)
+    first.update({s.series_instance_uid: s for s in update.series})
+    together = {s.series_instance_uid: s for s in scan(classic + [extra]).series}
+    assert len(first) == len(shown) == 2
+    assert first == together and shown == set(first)
+    assert [i.path for i in first["2.25.15"].instances] == classic
+
+
+def test_previously_hashed_classic_group_keeps_its_saved_id_on_supplement(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+    paths = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    classic, = scan(paths[:2]).series
+    # This is the exact ID produced by earlier mixed classic/enhanced scans.
+    key = (str(CTImageStorage), (), (), False)
+    digest = sha256((classic.series_instance_uid + repr(key)).encode()).digest()[:16]
+    saved = "2.25." + str(int.from_bytes(digest, "big"))
+    snapshot = merge_import_snapshot(scan(paths[2:]), {saved: replace(classic, series_instance_uid=saved)})
+    assert snapshot.incoming_series_uids == {saved}
+    result, = snapshot.series
+    assert result.series_instance_uid == saved
+    assert [i.path for i in result.instances] == paths
+    assert {i.series_instance_uid for i in result.instances} == {classic.series_instance_uid}
+
+
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_unambiguous_and_anonymous_series_remain_readable(tmp_path, anonymous):
     files = [write_ct(tmp_path / str(z), z, patient='' if anonymous else 'A') for z in range(3)]
