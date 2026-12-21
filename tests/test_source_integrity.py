@@ -62,6 +62,147 @@ def test_missing_id_does_not_bridge_two_different_ids(tmp_path):
         scan(files)
 
 
+@pytest.mark.parametrize("modality, sop", [
+    ("MR", pydicom.uid.MRImageStorage), ("PT", pydicom.uid.PositronEmissionTomographyImageStorage),
+    ("OT", pydicom.uid.SecondaryCaptureImageStorage), ("", CTImageStorage),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("incremental", [False, True])
+def test_series_cannot_change_modality_with_read_order(tmp_path, modality, sop, reverse, incremental):
+    paths = [write_ct(tmp_path / "classic", 0), write_ct(tmp_path / "other", 1)]
+    ds = pydicom.dcmread(paths[1])
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = sop
+    ds.Modality = modality
+    ds.save_as(paths[1], enforce_file_format=True)
+    if reverse:
+        paths.reverse()
+    first, = scan(paths[:1]).series
+    base = {first.series_instance_uid: first}
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        if incremental:
+            merge_import_snapshot(scan(paths[1:]), base)
+        else:
+            scan(paths)
+    assert base[first.series_instance_uid] is first and len(first.instances) == 1
+
+
+def test_different_modalities_remain_available_as_separate_series_in_one_study(tmp_path):
+    a = write_ct(tmp_path / "ct", 0)
+    b = write_ct(tmp_path / "mr", 1, series="2.25.17")
+    ds = pydicom.dcmread(b)
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = pydicom.uid.MRImageStorage
+    ds.Modality = "MR"
+    ds.save_as(b, enforce_file_format=True)
+    assert {r.modality for r in scan([a, b]).series} == {"CT", "MR"}
+
+
+@pytest.mark.parametrize("other", ["", "2.25.72"])
+def test_conflicting_spatial_references_do_not_inherit_the_first_slice_for_linking(tmp_path, other):
+    files = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    ds = pydicom.dcmread(files[1])
+    ds.FrameOfReferenceUID = other
+    ds.save_as(files[1], enforce_file_format=True)
+    series, = scan(files[::-1]).series
+    assert [i.frame_of_reference_uid for i in series.instances] == ["2.25.10", other, "2.25.10"]
+    assert not series.frame_of_reference_uid
+    assert scan(files[::2]).series[0].frame_of_reference_uid == "2.25.10"
+
+
+@pytest.mark.parametrize("enhanced_first", [False, True])
+def test_enhanced_ct_peer_never_renames_or_hides_classic_stack(tmp_path, enhanced_first):
+    from pydicom.uid import EnhancedCTImageStorage
+    classic = [write_ct(tmp_path / str(i), i) for i in range(2)]
+    extra = write_ct(tmp_path / "extra", 2)
+    ds = pydicom.dcmread(extra)
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = EnhancedCTImageStorage
+    ds.NumberOfFrames = 1  # even an incomplete enhanced object must preserve the classic group
+    ds.save_as(extra, enforce_file_format=True)
+    paths = [[extra], classic] if enhanced_first else [classic[:1], [extra, classic[1]]]
+    first = {s.series_instance_uid: s for s in scan(paths[0]).series}
+    update = merge_import_snapshot(scan(paths[1]), first)
+    shown = set(first) | set(update.incoming_series_uids)
+    first.update({s.series_instance_uid: s for s in update.series})
+    together = {s.series_instance_uid: s for s in scan(classic + [extra]).series}
+    assert len(first) == len(shown) == 2
+    assert first == together and shown == set(first)
+    assert [i.path for i in first["2.25.15"].instances] == classic
+
+
+@pytest.mark.parametrize("modality, sop", [
+    ("MR", pydicom.uid.MRImageStorage), ("CT", pydicom.uid.EnhancedCTImageStorage),
+])
+@pytest.mark.parametrize("capture_first", [False, True])
+def test_capture_with_same_modality_never_hides_or_duplicates_source_group(
+        tmp_path, modality, sop, capture_first):
+    paths = []
+    for number, storage in enumerate((sop, pydicom.uid.SecondaryCaptureImageStorage)):
+        path = write_ct(tmp_path / str(number), number)
+        ds = pydicom.dcmread(path)
+        ds.Modality = modality
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = storage
+        ds.save_as(path, enforce_file_format=True)
+        paths.append(path)
+    if capture_first:
+        paths.reverse()
+    separate = {s.series_instance_uid: s for path in paths for s in scan([path]).series}
+    before = {s.series_instance_uid: s for s in scan(paths[:1]).series}
+    updates = merge_import_snapshot(scan(paths[1:]), before)
+    visible = set(before) | updates.incoming_series_uids
+    before.update({s.series_instance_uid: s for s in updates.series})
+    together = {s.series_instance_uid: s for s in scan(paths).series}
+    assert len(separate) == 2 and visible == set(separate)
+    assert before == together == separate
+    assert together["2.25.15"].instances[0].image_facts.kind == "SC"
+
+    # Reimport either source into a pre-split workspace. Never reuse its
+    # existing display ID for just the capture or drop its other frames.
+    from isotome_core.dicom_scanner import _build_series_record
+    old = _build_series_record([i for s in separate.values() for i in s.instances])
+    merged = merge_import_snapshot(scan(paths[:1]), {old.series_instance_uid: old})
+    assert list(merged.series) == [old]
+    assert merged.incoming_series_uids == {old.series_instance_uid}
+
+
+@pytest.mark.parametrize("kind", ["match", "echo", "capture"])
+def test_pre_grouping_mr_keeps_its_uid_when_other_groups_arrive(tmp_path, kind):
+    from isotome_core.dicom_scanner import _build_series_record
+    paths = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    for n, path in enumerate(paths):
+        ds = pydicom.dcmread(path)
+        ds.Modality = "MR"
+        ds.EchoTime = 50 if n < 2 or kind != "echo" else 10
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = (
+            pydicom.uid.SecondaryCaptureImageStorage if n == 2 and kind == "capture"
+            else pydicom.uid.MRImageStorage)
+        ds.save_as(path, enforce_file_format=True)
+    prior = _build_series_record(scan(paths[:2]).series[0].instances)
+    uid = prior.series_instance_uid
+    current = {uid: prior}
+    for _ in range(2):
+        result = merge_import_snapshot(scan(paths[2:]), current)
+        current.update({s.series_instance_uid: s for s in result.series})
+        assert [i.path for i in current[uid].instances] == (paths if kind == "match" else paths[:2])
+        assert sorted(i.path for s in current.values() for i in s.instances) == paths
+        assert result.incoming_series_uids == ({uid} if kind == "match" else set(current) - {uid})
+
+
+def test_previously_hashed_classic_group_keeps_its_saved_id_on_supplement(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+    paths = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    classic, = scan(paths[:2]).series
+    # This is the exact ID produced by earlier mixed classic/enhanced scans.
+    key = (str(CTImageStorage), (), (), False)
+    digest = sha256((classic.series_instance_uid + repr(key)).encode()).digest()[:16]
+    saved = "2.25." + str(int.from_bytes(digest, "big"))
+    snapshot = merge_import_snapshot(scan(paths[2:]), {saved: replace(classic, series_instance_uid=saved)})
+    assert snapshot.incoming_series_uids == {saved}
+    result, = snapshot.series
+    assert result.series_instance_uid == saved
+    assert [i.path for i in result.instances] == paths
+    assert {i.series_instance_uid for i in result.instances} == {classic.series_instance_uid}
+
+
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_unambiguous_and_anonymous_series_remain_readable(tmp_path, anonymous):
     files = [write_ct(tmp_path / str(z), z, patient='' if anonymous else 'A') for z in range(3)]

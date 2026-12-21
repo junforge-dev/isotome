@@ -308,6 +308,26 @@ def ct_view_error(series, view):
     return ct_series_error(series)
 
 
+def _ct_group_key(item):
+    return (item.sop_class_uid, item.ct_frame_group, item.ct_dimension_indices, bool(item.ct_support_error))
+
+
+def _ct_group_uid(uid, key):
+    digest = sha256((uid + repr(key)).encode()).digest()[:16]
+    return "2.25." + str(int.from_bytes(digest, "big"))
+
+
+def legacy_classic_ct_uid(series):
+    """Recognize classic CT IDs saved by earlier mixed classic/enhanced scans."""
+    from pydicom.uid import CTImageStorage
+    if series.modality.upper() != "CT" or not series.instances:
+        return None
+    first = series.instances[0]
+    if first.sop_class_uid != CTImageStorage or first.frame_index is not None or first.image_facts:
+        return None
+    return _ct_group_uid(first.series_instance_uid, _ct_group_key(first))
+
+
 def split_ct_series(instances, build):
     if not instances:
         return []
@@ -315,13 +335,16 @@ def split_ct_series(instances, build):
         return [build(instances)]
     groups = defaultdict(list)
     for item in instances:
-        key = (item.sop_class_uid, item.ct_frame_group, item.ct_dimension_indices,
-               bool(item.ct_support_error))
+        # A classic stack can already be visible when the first enhanced
+        # object arrives. Only the enhanced groups need derived display IDs.
+        key = _ct_group_key(item) if item.sop_class_uid in ENHANCED_CT_CLASSES else None
         groups[key].append(item)
     records = []
     for key, members in groups.items():
         record = build(members)
-        digest = sha256((record.series_instance_uid + repr(key)).encode()).digest()[:16]
+        if key is None:
+            records.append(record)
+            continue
         values = dict(members[0].ct_frame_group)
         parts = []
         for name, label in (("StackID", "stack"), ("TemporalPositionIdentifier", "t"),
@@ -333,6 +356,6 @@ def split_ct_series(instances, build):
         if members[0].ct_dimension_indices:
             parts.append("dim=" + "/".join(str(v[-1]) for v in members[0].ct_dimension_indices))
         description = record.series_description + (" [" + " · ".join(parts) + "]" if parts else "")
-        records.append(replace(record, series_instance_uid="2.25." + str(int.from_bytes(digest, "big")),
+        records.append(replace(record, series_instance_uid=_ct_group_uid(record.series_instance_uid, key),
                                series_description=description))
     return records

@@ -589,7 +589,11 @@ def _build_series_record(
             first.modality.upper() == "PT" and not pet_support_error
         ),
         pet_2d_support_error=pet_support_error,
-        frame_of_reference_uid=first.frame_of_reference_uid,
+        # Keep individual frames browsable without authorizing a spatial
+        # link on the strength of a single slice's Frame of Reference UID.
+        frame_of_reference_uid=(first.frame_of_reference_uid
+                                if all(i.frame_of_reference_uid == first.frame_of_reference_uid
+                                       for i in ordered) else ""),
     )
 
 
@@ -1078,27 +1082,59 @@ def series_gaps(group, unreadable, evidence, instances=()):
     return tuple(sorted(missing)), tuple(sorted(observations))
 
 
+def _has_display_group(instance):
+    """Only these sources already have a distinct ID in a separate scan."""
+    from isotome_core.enhanced_frames import ENHANCED_CT_CLASSES
+    modality = instance.modality.upper()
+    return not instance.image_facts and (modality == "MR" or
+            (modality == "CT" and instance.sop_class_uid in ENHANCED_CT_CLASSES))
+
+
+def is_legacy_capture_stack(instances):
+    """Older workspaces kept these distinct groups in one 2D-only stack."""
+    return (bool(instances) and instances[0].modality.upper() in ("MR", "CT")
+            and any(i.image_facts for i in instances)
+            and any(_has_display_group(i) for i in instances))
+
+
+def _display_records(instances, legacy_capture_uids, *, link_ct):
+    from isotome_core.mr import split_mr_series
+    from isotome_core.ct import split_ct_series
+
+    modality = instances[0].modality.upper()
+    if any(i.image_facts for i in instances):
+        # Preserve the presentation stack's original UID without swallowing
+        # stable MR echo or enhanced CT groups seen in a separate scan.
+        if modality not in ("CT", "MR") or instances[0].series_instance_uid in legacy_capture_uids:
+            yield _build_series_record(instances)
+            return
+        raw, grouped = [], []
+        for item in instances:
+            (grouped if _has_display_group(item) else raw).append(item)
+        yield _build_series_record(raw)
+        if not grouped:
+            return
+        instances = grouped
+    if modality == "CT":
+        records = split_ct_series(instances, _build_series_record)
+        yield from _link_internal_ct(records) if link_ct else records
+    else:
+        yield from split_mr_series(instances, _build_series_record)
+
+
 def _build_series_from_map(
     series_map: dict[tuple[str, str], list[DicomInstanceMeta]],
     *,
-    link_cross_series: bool = True, saved_ct_phases=(), unreadable=None, evidence=None,
+    link_cross_series: bool = True, saved_ct_phases=(), legacy_capture_uids=(),
+    unreadable=None, evidence=None,
 ) -> list[DicomSeriesRecord]:
-    from isotome_core.mr import split_mr_series
-    from isotome_core.ct import split_ct_series
     require_unique_series_studies(series_map)
     for instances in series_map.values():
         require_consistent_series(instances)
     series = []
     for group, instances in series_map.items():
         missing, observations = series_gaps(group, unreadable, evidence, instances)
-        if any(i.image_facts for i in instances):
-            records = [_build_series_record(instances)]
-        elif instances[0].modality.upper() == "CT":
-            records = split_ct_series(instances, _build_series_record)
-            if link_cross_series and not missing:
-                records = _link_internal_ct(records)
-        else:
-            records = split_mr_series(instances, _build_series_record)
+        records = _display_records(instances, legacy_capture_uids, link_ct=link_cross_series and not missing)
         if missing:
             # Never infer a temporal peer or reconstruct through a known gap.
             series.extend(replace(s, unreadable_instances=missing, unreadable_evidence=observations,

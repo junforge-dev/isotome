@@ -301,6 +301,21 @@ def format_mr_parameters(parameters):
     return '\n'.join(' · '.join(entries[index:index + 2]) for index in range(0, len(entries), 2))
 
 
+def mr_group_key(item):
+    return item.mr_parameters, item.mr_dimension_indices, bool(item.mr_support_error)
+
+
+def mr_capture_uid(series):
+    """Alternate ID only when a pre-grouping MR workspace owns the source UID."""
+    from hashlib import sha256
+    if (series.modality.upper() != "MR" or not series.instances
+            or not all(item.image_facts for item in series.instances)):
+        return None
+    source = series.instances[0].series_instance_uid
+    digest = sha256(("MR capture:" + source).encode()).digest()[:16]
+    return "2.25." + str(int.from_bytes(digest, "big"))
+
+
 def split_mr_series(instances, build):
     """Stable display groups; the source Series/SOP UIDs and files stay intact.
 
@@ -314,7 +329,7 @@ def split_mr_series(instances, build):
     if not instances or instances[0].modality.upper() != "MR":
         return [build(instances)]
     for item in instances:
-        groups[(item.mr_parameters, item.mr_dimension_indices, bool(item.mr_support_error))].append(item)
+        groups[mr_group_key(item)].append(item)
     records = []
     for key, members in groups.items():
         record = build(members)

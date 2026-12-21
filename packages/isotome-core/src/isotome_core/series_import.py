@@ -2,8 +2,12 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from isotome_core.dicom_scanner import _build_series_from_map, series_gaps
+from isotome_core.ct import legacy_classic_ct_uid
+from isotome_core.dicom_scanner import (
+    _build_series_from_map, _build_series_record, is_legacy_capture_stack, series_gaps,
+)
 from isotome_core.header_recovery import coalesce_observations, matches_header
+from isotome_core.mr import mr_capture_uid, mr_group_key
 from isotome_core.source_identity import SourceFrameIndex, require_unique_series_studies
 
 
@@ -108,6 +112,48 @@ def _preserve_series_phase_identifiers(rebuilt, previous_series):
     return stable
 
 
+def _restore_display_ids(rebuilt, affected, incoming):
+    """Keep old workspace tabs attached to their original source frames."""
+    aliases, mr_groups = {}, {}
+    for previous in affected:
+        if not previous.instances:
+            continue
+        uid = previous.series_instance_uid
+        source = previous.instances[0].series_instance_uid
+        if uid != source:
+            if uid == legacy_classic_ct_uid(previous) or uid == mr_capture_uid(previous):
+                aliases[source] = uid
+        elif previous.modality.upper() == "MR" and not any(i.image_facts for i in previous.instances):
+            mr_groups[source] = {mr_group_key(i) for i in previous.instances}
+    if not aliases and not mr_groups:
+        return rebuilt, incoming
+
+    # Older MR tabs used the source UID before echoes had their own display
+    # IDs. Extend only the echo groups already in that tab. A later capture
+    # needs a different ID even though it has the same source Series UID.
+    stacks, result = {}, []
+    for record in rebuilt:
+        uid = record.series_instance_uid
+        first = record.instances[0]
+        source = first.series_instance_uid
+        if source in mr_groups:
+            capture = mr_capture_uid(record)
+            if capture:
+                aliases[uid] = capture
+            elif mr_group_key(first) in mr_groups[source]:
+                aliases[uid] = source
+                stacks.setdefault(source, []).append(record)
+                continue
+        result.append(replace(record, series_instance_uid=aliases[uid]) if uid in aliases else record)
+    for echoes in stacks.values():
+        # Each group just received the same source-level evidence. Rebuilding
+        # only from the readable frames would discard it on a legacy MR tab.
+        stack = _build_series_record([i for echo in echoes for i in echo.instances])
+        result.append(replace(stack, unreadable_instances=echoes[0].unreadable_instances,
+                              unreadable_evidence=echoes[0].unreadable_evidence))
+    return result, {aliases.get(uid, uid) for uid in incoming}
+
+
 def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     incoming_uids = {s.series_instance_uid for s in result.series}
     incoming_studies = {s.study_instance_uid for s in result.series}
@@ -202,10 +248,21 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
                     groups[group][index] = replace(instance, repaired_observation=by_pair[pair])
         evidence[group].update(entry for entry in previous_evidence[group] if entry[:2] in gaps)
         unreadable.setdefault(group, set()).update(gaps)
-    # An enhanced object is an existing file only if every incoming frame existed.
-    rebuilt = _build_series_from_map(groups, unreadable=unreadable, evidence=evidence, saved_ct_phases=(
-        s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
+    # Restored 2D stacks must not lose frames or silently become quantitative
+    # when the user adds another object to the same source series.
+    legacy = {s.series_instance_uid for s in affected
+              if s.instances and s.instances[0].series_instance_uid == s.series_instance_uid
+              and is_legacy_capture_stack(s.instances)}
+    if legacy:
+        incoming_uids = {s.instances[0].series_instance_uid
+                         if s.instances and s.instances[0].series_instance_uid in legacy
+                         else s.series_instance_uid for s in result.series}
+    rebuilt = _build_series_from_map(
+        groups, legacy_capture_uids=legacy, unreadable=unreadable, evidence=evidence,
+        saved_ct_phases=(s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
+    rebuilt, incoming_uids = _restore_display_ids(rebuilt, affected, incoming_uids)
     stable = _preserve_series_phase_identifiers(rebuilt, reference)
+    # An enhanced object is an existing file only if every incoming frame existed.
     return replace(result, series=[series for series in stable
         if series.series_instance_uid in incoming_uids
         or series != base_series.get(series.series_instance_uid)],

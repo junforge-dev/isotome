@@ -103,6 +103,48 @@ def test_incomplete_pacs_transfer_is_still_atomic(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("layout", ["mr", "enhanced", "old-echo", "old-combined"])
+def test_display_group_changes_cannot_drop_or_reassign_a_source_gap(tmp_path, layout):
+    from isotome_core.series_import import SeriesImportIndex
+
+    mr = layout != "enhanced"
+    slices = [write_ct(tmp_path / str(z), z) for z in range(3)]
+    capture = write_ct(tmp_path / "capture", 3)
+    for path in [*slices, capture]:
+        ds = pydicom.dcmread(path)
+        ds.Modality = "MR" if mr else "CT"
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = (
+            pydicom.uid.SecondaryCaptureImageStorage if path == capture
+            else pydicom.uid.MRImageStorage if mr else pydicom.uid.EnhancedCTImageStorage)
+        if mr:
+            ds.EchoTime = 50
+        ds.save_as(path, enforce_file_format=True)
+    broken = damage(shutil.copyfile(slices[1], tmp_path / "broken"), "vr")
+    original = [slices[0], slices[2]]
+    if layout == "old-combined":
+        original.append(capture)
+    before = scan(original)
+    index = SeriesImportIndex()
+    if layout.startswith("old-"):
+        old = dicom_scanner._build_series_record([i for r in before.series for i in r.instances])
+        index[old.series_instance_uid] = old
+    else:
+        index.accept(before)
+
+    update = scan([capture, broken])
+    index.accept(merge_import_snapshot(update, index))
+    assert len(index) == (1 if layout == "old-combined" else 2)
+    for record in index.values():
+        assert len(record.unreadable_instances) == len(record.unreadable_evidence) == 1
+        assert not record.phases
+    index.accept(merge_import_snapshot(scan([capture]), index))
+    assert all(r.unreadable_instances and r.unreadable_evidence for r in index.values())
+    index.accept(merge_import_snapshot(scan([slices[1]]), index))
+    index.accept(merge_import_snapshot(scan([broken]), index))
+    assert not any(r.unreadable_instances or r.unreadable_evidence for r in index.values())
+    assert sorted(i.path for r in index.values() for i in r.instances) == [*slices, capture]
+
+
 def test_evenly_spaced_survivors_never_become_a_complete_volume(tmp_path):
     from dataclasses import replace
     from isotome_core.volume_manager import VolumeBuildError, VolumeManager
