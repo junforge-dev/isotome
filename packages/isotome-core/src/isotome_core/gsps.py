@@ -208,6 +208,9 @@ def build_gsps_dicom_bytes(
     for attribute in (
         "PatientName",
         "PatientID",
+        "TypeOfPatientID",
+        "IssuerOfPatientID",
+        "IssuerOfPatientIDQualifiersSequence",
         "PatientBirthDate",
         "PatientSex",
         "StudyID",
@@ -219,7 +222,7 @@ def build_gsps_dicom_bytes(
     ):
         value = getattr(reference_dataset, attribute, None)
         if value not in (None, ""):
-            setattr(dataset, attribute, value)
+            setattr(dataset, attribute, deepcopy(value))
 
     dataset.SpecificCharacterSet = "ISO_IR 192"
     dataset.SOPClassUID = GrayscaleSoftcopyPresentationStateStorage

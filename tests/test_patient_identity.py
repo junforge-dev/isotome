@@ -1,0 +1,224 @@
+"""Synthetic identifiers, malformed headers and study-wide pseudonyms."""
+import pydicom
+import pytest
+
+from isotome_core.deidentify import deidentify_dataset
+from isotome_core.dicom_anonymizer import Anonymizer
+from isotome_core.dicom_results import PlanarResult, source_headers, write_results
+from isotome_core.errors import IsotomeValueError
+from isotome_core.model import ImagePoint
+from isotome_core.model.measure import LengthMeasurement
+from isotome_core.patient_identity import patient_id_scope
+from isotome_core.series_import import SeriesImportIndex, merge_import_snapshot
+from tests.test_scan_recovery import damage
+from tests.test_source_integrity import scan, write_ct
+
+
+def stamp(path, z, site="2.25.81", **kwargs):
+    ds = pydicom.dcmread(write_ct(path, z, **kwargs))
+    if site:
+        q = pydicom.Dataset()
+        q.UniversalEntityID, q.UniversalEntityIDType = site, "ISO"
+        q.IdentifierTypeCode = "TEST_CODE_001"
+        ds.IssuerOfPatientIDQualifiersSequence = [q]
+    ds.save_as(path, enforce_file_format=True)
+    return ds
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_missing_authority_cannot_bridge_two_sites(tmp_path, incremental):
+    paths = [tmp_path / str(z) for z in range(3)]
+    for z, site in enumerate((None, "2.25.81", "2.25.82")):
+        stamp(paths[z], z, site)
+    partial, = scan(paths[:2]).series
+    assert partial.patient_id_scope is None
+    assert "2.25.81" not in repr(partial)
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        if incremental:
+            merge_import_snapshot(scan(paths[2:]), {partial.series_instance_uid: partial})
+        else:
+            scan(paths[::-1])
+
+
+@pytest.mark.parametrize("invalid", ["issuer", "code", "universal", "identifier"])
+def test_invalid_qualifier_vr_or_multiplicity_cannot_be_an_automatic_match(tmp_path, invalid):
+    ds = stamp(tmp_path / "src", 0)
+    row = ds.IssuerOfPatientIDQualifiersSequence[0]
+    if invalid == "issuer":
+        ds.add_new(0x00100024, "LO", "x")
+    elif invalid == "code":
+        row.add_new(0x00400039, "LO", "x")
+    elif invalid == "universal":
+        row.UniversalEntityID = ["2.25.1", "2.25.2"]
+    else:
+        row.IdentifierTypeCode = ["MR", "PI"]
+    assert patient_id_scope(ds) is None
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        Anonymizer().apply(ds)
+
+
+def test_patient_id_type_defaults_to_text_and_must_agree_within_a_series(tmp_path):
+    files = [tmp_path / str(z) for z in range(2)]
+    stamp(files[0], 0)
+    image = stamp(files[1], 1)
+    image.TypeOfPatientID = "RFID"
+    image.save_as(files[1], enforce_file_format=True)
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        scan(files)
+
+
+@pytest.mark.parametrize("missing", [None, 0, 1])
+@pytest.mark.parametrize("other", [False, True])
+def test_incomplete_or_mixed_authority_never_forms_a_4d_cycle(tmp_path, missing, other):
+    paths = []
+    for phase in (1, 2, 3):
+        for z in range(2):
+            site = "2.25.82" if other and phase == 2 else "2.25.81"
+            paths.append(tmp_path / f"{phase}-{z}")
+            stamp(paths[-1], z, None if missing == z else site,
+                  series=f"2.25.{15+phase}", description=f"CT Phase {phase}")
+    assert [s.phase_count for s in scan(paths).series] == [0 if other or missing is not None else 3] * 3
+
+
+@pytest.mark.parametrize("field", ["AssigningJurisdictionCodeSequence", "AssigningAgencyOrDepartmentCodeSequence"])
+def test_scope_uses_coded_identity_not_labels_or_facility(tmp_path, field):
+    ds = stamp(tmp_path / "a", 0)
+    q = ds.IssuerOfPatientIDQualifiersSequence[0]
+    code = pydicom.Dataset()
+    code.CodeValue, code.CodingSchemeDesignator, code.CodeMeaning = "A", "99TEST", "First"
+    setattr(q, field, [code])
+    initial = patient_id_scope(ds)
+    q.AssigningFacilitySequence = [pydicom.Dataset()]
+    code.CodeMeaning = "Translated"
+    ds.TypeOfPatientID = "TEXT"
+    assert patient_id_scope(ds) == initial
+    code.CodeValue = "B"
+    assert patient_id_scope(ds) != initial
+    code.CodeValue = "A"
+    ds.TypeOfPatientID = "RFID"
+    assert patient_id_scope(ds) != initial
+    setattr(q, field, [code, code])
+    assert patient_id_scope(ds) is None
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+@pytest.mark.parametrize("field", ["PatientID", "IssuerOfPatientID", "IssuerOfPatientIDQualifiersSequence"])
+def test_one_anonymous_id_per_partial_study(tmp_path, missing, field):
+    mapper = Anonymizer()
+    aliases = []
+    for z in range(3):
+        ds = stamp(tmp_path / str(z), z)
+        if z == missing:
+            delattr(ds, field)
+        aliases.append(mapper.apply(ds).PatientID)
+    assert len(set(aliases)) == 1
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_batch_scope_is_order_independent_and_partial_study_cannot_link_two_others(tmp_path, reverse):
+    mapper = Anonymizer()
+    inputs = [stamp(tmp_path / str(z), z, site, study=f"2.25.{study}", series=f"2.25.{study + 10}")
+              for z, (study, site) in enumerate(((1, None), (2, None), (2, "2.25.81"),
+                                                (3, "2.25.81"), (4, "2.25.81"), (5, "2.25.82")))]
+    for ds in reversed(inputs) if reverse else inputs:
+        mapper.register_patient(ds)
+    ids = [mapper.apply(ds).PatientID for ds in inputs]
+    assert ids[1] == ids[2] and ids[3] == ids[4]
+    assert len(set(ids)) == 4
+
+
+def test_streaming_anonymizer_rejects_late_collision_after_two_studies_shared_an_id(tmp_path):
+    mapper = Anonymizer()
+    for z in (1, 2):
+        mapper.apply(stamp(tmp_path / str(z), z, study=f"2.25.{z}"))
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        mapper.apply(stamp(tmp_path / "later", 3, None, study="2.25.2"))
+
+
+@pytest.mark.parametrize("mode", ["batch", "attributes"])
+def test_patient_identity_cleanup_includes_nested_qualifiers(tmp_path, mode):
+    ds = stamp(tmp_path / "file", 0)
+    ds.TypeOfPatientID = "RFID"
+    nested = pydicom.Dataset()
+    nested.IssuerOfPatientIDQualifiersSequence = ds.IssuerOfPatientIDQualifiersSequence
+    ds.ReferencedImageSequence = [nested]
+    if mode == "batch":
+        Anonymizer().apply(ds)
+    else:
+        deidentify_dataset(ds, field_keys=["patientIdentity"], patient_token="ANON")
+    target = tmp_path / "anonymous"
+    ds.save_as(target, enforce_file_format=True)
+    assert b"TEST_CODE_001" not in target.read_bytes()
+    assert not ds.get("TypeOfPatientID")
+    assert not ds.get("IssuerOfPatientIDQualifiersSequence")
+
+
+@pytest.mark.parametrize("scenario", ["same", "wrong", "removed", "malformed", "multiple"])
+def test_qualified_repair_requires_the_right_authority_even_without_a_good_sibling(tmp_path, scenario):
+    path = tmp_path / "source"
+    ds = stamp(path, 1)
+    q = ds.IssuerOfPatientIDQualifiersSequence[0]
+    if scenario == "malformed":
+        del q.UniversalEntityIDType
+    elif scenario == "multiple":
+        ds.IssuerOfPatientIDQualifiersSequence = [q, q]
+    broken = tmp_path / "broken"
+    ds.save_as(broken, enforce_file_format=True)
+    index = SeriesImportIndex()
+    index.accept(scan([damage(broken, "vr")]))
+    assert "2.25.81" not in str(index.pending_evidence)
+    if scenario in ("wrong", "removed"):
+        q.UniversalEntityID = "2.25.82"
+        if scenario == "removed":
+            del ds.IssuerOfPatientIDQualifiersSequence
+        ds.save_as(path, enforce_file_format=True)
+    index.accept(merge_import_snapshot(scan([path]), index))
+    assert bool(index["2.25.15"].unreadable_instances) == (scenario != "same")
+
+
+def test_result_evidence_does_not_mix_distinct_authorities(tmp_path):
+    paths = [tmp_path / str(z) for z in (0, 1)]
+    for z, path in enumerate(paths):
+        stamp(path, z, f"2.25.{81+z}", series=f"2.25.{15+z}")
+    a, b = scan(paths).series
+    with pytest.raises(ValueError):
+        source_headers(a.instances + b.instances, {})
+
+
+def _length(instance, identifier):
+    spacing = instance.pixel_spacing
+    pose = (spacing.row, spacing.column, *instance.image_position_patient, *instance.image_orientation_patient)
+    frame = (instance.series_instance_uid, instance.sop_instance_uid, 0, instance.rows, instance.columns, pose)
+    item = LengthMeasurement(identifier, *frame[:3], (ImagePoint(0, 0), ImagePoint(2, 0)), 2 * spacing.column)
+    return PlanarResult(item, frame, (instance,))
+
+
+@pytest.mark.parametrize("case", ["same-image", "two-images", "mixed", "collision", "collision-other-site",
+                                   "collision-other-study", "two-studies"])
+def test_report_never_loses_an_image_when_sop_uids_collide(tmp_path, case):
+    a, b = tmp_path / "a", tmp_path / "b"
+    first = stamp(a, 0)
+    other = stamp(b, 0, "2.25.82" if case in ("mixed", "collision-other-site") else "2.25.81",
+                  series="2.25.72", study="2.25.73" if case in ("collision-other-study", "two-studies") else "2.25.12")
+    if case.startswith("collision"):
+        other.SOPInstanceUID = first.SOPInstanceUID
+        other.save_as(b, enforce_file_format=True)
+    sources = [s.instances[0] for s in scan([a, b]).series]
+    if case == "same-image":
+        sources[1] = sources[0]
+    rows = [_length(image, f"m{index}") for index, image in enumerate(sources)]
+    target = tmp_path / "reports"
+    target.mkdir()
+    if case.startswith("collision") or case == "mixed":
+        with pytest.raises(ValueError):
+            write_results(target, planar=rows)
+        assert list(target.iterdir()) == []
+        return
+    folder, count = write_results(target, planar=rows)
+    assert count == (2 if case == "two-studies" else 1)
+    docs = [pydicom.dcmread(path) for path in folder.glob("SR-*.dcm")]
+    refs = [str(item.ReferencedSOPInstanceUID) for doc in docs
+            for study in doc.CurrentRequestedProcedureEvidenceSequence
+            for series in study.ReferencedSeriesSequence for item in series.ReferencedSOPSequence]
+    assert sorted(refs) == sorted({i.sop_instance_uid for i in sources})
+    assert sum(el.keyword == "NumericValue" for doc in docs for el in doc.iterall()) == 2

@@ -33,6 +33,8 @@ _FIELDS = (
     ("PatientID", "patient_id", _text),
     ("IssuerOfPatientID", "patient_id_issuer", _text),
 )
+# Append the optional qualifier without renumbering any v1 field bits.
+_SCOPE = 1 << len(_FIELDS)
 _DIGEST = re.compile("[0-9a-f]{64}")
 _OBSERVATION = re.compile(r"[0-9a-f]{64}:1:([0-9a-f]{4}):[0-9a-f]{64}")
 
@@ -47,7 +49,7 @@ def valid_observation(value, *, require_header=False):
     if not match:
         return False
     mask = int(match[1], 16)
-    return mask < 1 << len(_FIELDS) and bool(mask & 3)
+    return mask < 2 * _SCOPE and bool(mask & 3)
 
 
 def _stamp(key, mask, fields):
@@ -56,7 +58,9 @@ def _stamp(key, mask, fields):
     return f"{key}:1:{mask:04x}:{sha256(payload.encode()).hexdigest()}"
 
 
-def observe_header(key, read):
+def observe_header(key, read, *, scope=()):
+    if scope is None:
+        return key  # Malformed authority cannot authorize a replacement.
     fields = []
     mask = 0
     for index, (keyword, _, parse) in enumerate(_FIELDS):
@@ -68,6 +72,9 @@ def observe_header(key, read):
         if value is not None:
             fields.append(value)
             mask |= 1 << index
+    if scope:
+        fields.append(scope)
+        mask |= _SCOPE
     # Orientation or a frame of reference alone identifies no particular slice.
     return _stamp(key, mask, fields) if mask & 3 else key
 
@@ -82,6 +89,11 @@ def matches_header(instance, observation):
         if mask & (1 << index):
             raw = getattr(instance, attr) if attr else instance.phase_value(keyword)
             fields.append(parse(raw))
+    scope = instance.patient_id_scope
+    if scope is None or bool(mask & _SCOPE) != bool(scope):
+        return False
+    if scope:
+        fields.append(scope)
     return _stamp(key, mask, fields) == observation
 
 

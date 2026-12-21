@@ -12,6 +12,8 @@ from pydicom.tag import Tag
 DEIDENTIFY_CLEAR_TAGS_BY_FIELD: dict[str, set[int]] = {
     "patientIdentity": {
         0x00100021,  # Issuer of Patient ID
+        0x00100022,  # Type of Patient ID
+        0x00100024,  # Issuer of Patient ID Qualifiers Sequence
         0x00101000,  # Other Patient IDs
         0x00101001,  # Other Patient Names
         0x00101005,  # Patient's Birth Name
@@ -108,7 +110,7 @@ def remove_private_tags(dataset: Dataset) -> None:
 
 def _clear_if_present(dataset: Dataset, tag: Tag) -> None:
     if tag in dataset:
-        dataset[tag].value = ""
+        dataset[tag].value = [] if dataset[tag].VR == "SQ" else ""
 
 
 def _replace_if_present(dataset: Dataset, tag: Tag, value: str) -> None:

@@ -11,6 +11,7 @@ from isotome_core.dicom_results import source_headers, segment_display_color
 from isotome_core.dicom_scanner import DicomFolderScanner, stack_phase_key
 from isotome_core.model import DicomInstanceMeta, DicomSeriesRecord, DicomVolume
 from isotome_core.source_identity import file_revision
+from isotome_core.patient_identity import patient_id_scope
 from isotome_core.volume_manager import VolumeManager
 from isotome_core.segmentation_masks import mask_record, native_mask_mapping
 from isotome_core.utils import MAX_MASK_VOXELS
@@ -173,6 +174,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
             for s in sources
         )
         or str(ds.get("PatientID", "")) != str(first.PatientID)
+        or patient_id_scope(ds) != patient_id_scope(first)
         or str(ds.get("IssuerOfPatientID", ""))
         != str(first.get("IssuerOfPatientID", ""))
     ):

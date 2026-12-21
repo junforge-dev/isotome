@@ -14,6 +14,8 @@ from pydicom.uid import UID, PYDICOM_IMPLEMENTATION_UID, generate_uid
 
 from isotome_core.confidentiality_profile import BASIC_PROFILE_ACTIONS
 from isotome_core.image_facts import pixel_identity_flag
+from isotome_core.errors import IsotomeValueError
+from isotome_core.patient_identity import PatientEvidence, patient_id_scope
 
 
 # Plane layout attributes in repeating groups, including retired plane
@@ -48,6 +50,7 @@ def check_pixel_identity(dataset):
 
 
 _REMOVE = {
+    "IssuerOfPatientID", "IssuerOfPatientIDQualifiersSequence", "TypeOfPatientID",
     "OriginalAttributesSequence", "EncryptedAttributesSequence", "DigitalSignaturesSequence",
     "MACParametersSequence", "IconImageSequence", "DataSetTrailingPadding",
     "ReferencedPatientPhotoSequence", "DeidentificationMethodCodeSequence",
@@ -123,6 +126,14 @@ def _short_id(mapping, value, prefix):
     return mapping[value]
 
 
+def _study_key(study, series, sop):
+    if study:
+        return "study", str(study)
+    if series:
+        return "series", str(series)
+    return "instance", str(sop or generate_uid())
+
+
 class Anonymizer:
     """One mapping per export preserves all in-series instance references."""
 
@@ -134,26 +145,63 @@ class Anonymizer:
         self._lut_labels = {}
         self._codes = {}
         self._patients = {}
+        self._study_owners = {}
+        self._study_ids = {}
+        self._shared_ids = set()
         self.patient_id = self._new_patient_id()
 
     @staticmethod
     def _new_patient_id():
         return "ANON-" + generate_uid().split(".")[-1][-16:]
 
+    def _observe(self, study, pid, issuer, scope, name):
+        if scope is None:
+            raise IsotomeValueError("import.conflictingSeries")
+        if study not in self._study_owners:
+            self._study_owners[study] = PatientEvidence()
+        owner = self._study_owners[study]
+        owner.add(pid, issuer, scope, name)
+        return owner
+
+    def register_instance(self, instance):
+        """Preflight a scanned batch before assigning any pseudonyms."""
+        study = _study_key(instance.study_instance_uid, instance.series_instance_uid, instance.sop_instance_uid)
+        self._observe(study, instance.patient_id, instance.patient_id_issuer,
+                      instance.patient_id_scope, instance.patient_name)
+
+    def register_patient(self, dataset):
+        """Preflight a header. No source dataset is retained or modified."""
+        study = _study_key(dataset.get("StudyInstanceUID"), dataset.get("SeriesInstanceUID"),
+                           dataset.get("SOPInstanceUID"))
+        owner = self._observe(study, str(dataset.get("PatientID") or ""),
+                              str(dataset.get("IssuerOfPatientID") or ""), patient_id_scope(dataset),
+                              str(dataset.get("PatientName") or ""))
+        return study, owner
+
     def _anonymous_patient(self, dataset):
-        # Keep one UID map for the batch (including cross-object references).
-        # Missing patient IDs cannot establish continuity across studies.
-        pid = str(dataset.get("PatientID") or "").strip()
-        issuer = str(dataset.get("IssuerOfPatientID") or "").strip()
-        if pid:
-            key = ("patient", issuer, pid)
+        # A study has one patient. Only complete, matching evidence can link
+        # two studies. Missing values must never bridge different authorities.
+        study, owner = self.register_patient(dataset)
+        key = owner.identity
+        if study in self._study_ids:
+            alias = self._study_ids[study]
+            if not owner.complete and self._patients.get(key) == alias:
+                # Streaming users may not have preflighted the batch. Do not
+                # silently change an identity already assigned across studies.
+                if alias in self._shared_ids:
+                    raise IsotomeValueError("import.conflictingSeries")
+                del self._patients[key]
+            return alias
+        link = owner.complete and bool(key[0]) and study[0] == "study"
+        if link and key in self._patients:
+            alias = self._patients[key]
+            self._shared_ids.add(alias)
         else:
-            scope = (dataset.get("StudyInstanceUID") or dataset.get("SeriesInstanceUID")
-                     or dataset.get("SOPInstanceUID") or generate_uid())
-            key = ("study", issuer, str(scope), str(dataset.get("PatientName") or ""))
-        if key not in self._patients:
-            self._patients[key] = self._new_patient_id() if self._patients else self.patient_id
-        return self._patients[key]
+            alias = self._new_patient_id() if self._study_ids else self.patient_id
+            if link:
+                self._patients[key] = alias
+        self._study_ids[study] = alias
+        return alias
 
     def uid(self, value):
         value = str(value)

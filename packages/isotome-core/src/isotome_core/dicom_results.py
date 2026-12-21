@@ -25,6 +25,7 @@ from pydicom.uid import UID, generate_uid
 from isotome_core.messages import message as _msg
 from isotome_core.segmentation_masks import mask_extent_aligned
 from isotome_core.source_identity import check_frame_identity, file_revision
+from isotome_core.patient_identity import patient_id_scope
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.model.measure import (
     AngleMeasurement,
@@ -68,6 +69,19 @@ class _ExportHeaders(dict):
     def __init__(self):
         super().__init__()
         self.revisions = {}
+        self._sources = {}
+        self._owners = {}
+
+    def register(self, dataset):
+        # Planar and segment groups resolve independently. A later reference
+        # must not replace a different image in the same export's evidence.
+        uid = str(dataset.SOPInstanceUID)
+        if self._sources.setdefault(uid, dataset) is not dataset:
+            raise ValueError(_msg("results.ambiguousFrame"))
+        study = str(dataset.StudyInstanceUID)
+        owner = _patient_key(dataset)
+        if self._owners.setdefault(study, owner) != owner:
+            raise ValueError(_msg("results.mixedPatient"))
 
 
 def _revision(path):
@@ -83,6 +97,17 @@ def _check_revisions(revisions, check=None):
             raise ValueError(_msg("results.changedSource"))
         if check is not None:
             check()
+
+
+def _patient_key(dataset):
+    return (str(dataset.PatientID), str(dataset.PatientName), str(dataset.get("IssuerOfPatientID", "")),
+            patient_id_scope(dataset))
+
+
+def _require_one_patient(datasets):
+    identities = {_patient_key(d) for d in datasets}
+    if len(identities) != 1 or next(iter(identities))[-1] is None:
+        raise ValueError(_msg("results.mixedPatient"))
 
 
 def source_headers(instances, cache):
@@ -117,6 +142,8 @@ def source_headers(instances, cache):
             ):
                 if key not in dataset:
                     setattr(dataset, key, "")
+            if isinstance(cache, _ExportHeaders):
+                cache.register(dataset)
             cache[path] = dataset
         dataset = cache[path]
         if str(dataset.SOPInstanceUID) != instance.sop_instance_uid:
@@ -164,12 +191,7 @@ def source_headers(instances, cache):
         raise ValueError(_msg("results.invalidSource"))
     if len({str(d.StudyInstanceUID) for d in result.values()}) != 1:
         raise ValueError(_msg("results.mixedStudy"))
-    identities = {
-        (str(d.PatientID), str(d.PatientName), str(d.get("IssuerOfPatientID", "")))
-        for d in result.values()
-    }
-    if len(identities) != 1:
-        raise ValueError(_msg("results.mixedPatient"))
+    _require_one_patient(result.values())
     if changed:
         # Preserve the more specific diagnosis for a missing or mixed spatial reference.
         _source_frame_uid(result.values())
@@ -704,7 +726,8 @@ def write_results(
         if group is not None:
             study["groups"].append(group)
         for ds in (*sources, *extra):
-            study["evidence"][str(ds.SOPInstanceUID)] = ds
+            if study["evidence"].setdefault(str(ds.SOPInstanceUID), ds) is not ds:
+                raise ValueError(_msg("results.ambiguousFrame"))
 
     try:
         for index, batch in enumerate(_segment_batches(segments), 1):
@@ -733,16 +756,7 @@ def write_results(
             for index, study in enumerate(studies.values(), 1):
                 check()
                 evidence = list(study["evidence"].values())
-                identities = {
-                    (
-                        str(d.PatientID),
-                        str(d.PatientName),
-                        str(d.get("IssuerOfPatientID", "")),
-                    )
-                    for d in evidence
-                }
-                if len(identities) != 1:
-                    raise ValueError(_msg("results.mixedPatient"))
+                _require_one_patient(evidence)
                 context = hd.sr.ObservationContext(
                     observer_device_context=hd.sr.ObserverContext(
                         codes.DCM.Device,

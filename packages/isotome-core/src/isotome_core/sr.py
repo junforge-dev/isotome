@@ -58,6 +58,9 @@ _STANDARD_UNITS: dict[str, tuple[str, str, str]] = {
 _COPIED_REFERENCE_TAGS = (
     "PatientName",
     "PatientID",
+    "TypeOfPatientID",
+    "IssuerOfPatientID",
+    "IssuerOfPatientIDQualifiersSequence",
     "PatientBirthDate",
     "PatientSex",
     "StudyInstanceUID",
@@ -134,7 +137,7 @@ def build_measurement_sr_bytes(
         for attribute in _COPIED_REFERENCE_TAGS:
             value = getattr(reference_dataset, attribute, None)
             if value not in (None, ""):
-                setattr(dataset, attribute, value)
+                setattr(dataset, attribute, deepcopy(value))
 
     # Type 2 elements are required even when their source values are unknown.
     for attribute in ("PatientName", "PatientID", "PatientBirthDate", "PatientSex",

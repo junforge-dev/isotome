@@ -25,6 +25,7 @@ from isotome_core.model import (
     PixelSpacing,
 )
 from isotome_core.errors import IsotomeValueError
+from isotome_core.patient_identity import patient_id_scope
 from isotome_core.header_recovery import coalesce_observations, matches_header, observe_header
 from isotome_core.source_identity import (
     SourceFrameIndex, file_revision, require_consistent_series, require_unique_series_studies,
@@ -290,6 +291,7 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         study_date=_as_str(read("StudyDate")),
         study_time=_as_str(read("StudyTime")),
         patient_id_issuer=_as_str(read("IssuerOfPatientID")),
+        patient_id_scope=patient_id_scope(dataset),
         sop_class_uid=sop_class_uid,
         invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
         ct_hu_supported=domain == "HU",
@@ -385,7 +387,15 @@ def _header_failure(dataset, errors, *, observation=None):
     media = uid(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID")
     failure = _UnreadableHeader(group, (sop or media, media or sop))
     if observation is not None:
-        failure.observation = observe_header(observation(), lambda name: read(dataset, name))
+        try:
+            scope = patient_id_scope(dataset)
+        except IsotomeValueError:
+            raise
+        except errors as exc:
+            if isinstance(exc, OSError) and _system_failure(exc):
+                raise
+            scope = None
+        failure.observation = observe_header(observation(), lambda name: read(dataset, name), scope=scope)
     return failure
 
 
@@ -563,6 +573,9 @@ def _build_series_record(
 
     pet_starts = {instance.pet_scan_start_candidate for instance in ordered
                   if instance.pet_decay_correction == "START"}
+    # A partial series is viewable but cannot identify another series automatically.
+    same_owner = all(i.patient_id == first.patient_id and i.patient_id_issuer == first.patient_id_issuer
+                     and i.patient_id_scope == first.patient_id_scope for i in ordered)
     return DicomSeriesRecord(
         pet_series_start=pet_starts.pop() if len(pet_starts) == 1 else "",
         patient_name=first.patient_name,
@@ -577,6 +590,7 @@ def _build_series_record(
         study_date=first.study_date,
         study_time=first.study_time,
         patient_id_issuer=first.patient_id_issuer,
+        patient_id_scope=first.patient_id_scope if same_owner else None,
         sop_class_uid=first.sop_class_uid,
         number_of_frames=max(instance.number_of_frames for instance in ordered),
         photometric_interpretation=first.photometric_interpretation,
@@ -685,6 +699,8 @@ def _phase_partition(groups):
 
 def _compatible_ct_phases(candidates, keyword, *, saved_partitions=()):
     from isotome_core.volume_view import validate_volume_series
+    if not _same_phase_owner(candidates):
+        return False
     values = [value for value, _ in candidates]
     if len(set(values)) != len(values) or not _consistent_ct_indices(candidates):
         return False
@@ -892,6 +908,12 @@ def _link_cross_series_phases(
     ]
 
 
+def _same_phase_owner(candidates):
+    owners = {(i.patient_id, i.patient_id_issuer, i.patient_id_scope, "" if i.patient_id else i.patient_name)
+              for _, series in candidates for i in series.instances}
+    return len(owners) == 1 and next(iter(owners))[2] is not None
+
+
 def _apply_cross_series_group(
     *,
     phase_series: list[tuple[int | float | str, DicomSeriesRecord]],
@@ -901,9 +923,7 @@ def _apply_cross_series_group(
 ) -> None:
     # Never join a subset of a conflicting cycle or infer ownership from
     # its first slice. Preserve the separate 2D series for inspection.
-    owners = {(i.patient_id, i.patient_id_issuer, "" if i.patient_id else i.patient_name)
-              for _, series in phase_series for i in series.instances}
-    if len(owners) != 1:
+    if not _same_phase_owner(phase_series):
         return
     series_by_value = {
         phase_value: series

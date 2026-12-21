@@ -1,4 +1,5 @@
 from isotome_core.model.display_mapping import DisplayMappingIntent
+from isotome_core.patient_identity import PatientScope
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -118,6 +119,7 @@ class DicomInstanceMeta:
     # Only the accepted source of a verified repair can account for a later
     # reread of that damaged file. This is not a change to the image itself.
     repaired_observation: str = field(default="", repr=False, compare=False)
+    patient_id_scope: PatientScope = field(default=(), repr=False)
 
     @property
     def file_identity(self) -> tuple[str, ...]:
@@ -186,6 +188,7 @@ class DicomSeriesRecord:
     # Failed file observations distinguish a retry from another file that
     # reuses the same two SOP identifiers. These never authorize a repair.
     unreadable_evidence: tuple[tuple[str, str, str], ...] = ()
+    patient_id_scope: PatientScope = field(default=(), repr=False)
 
     @property
     def dicom_file_count(self) -> int:
@@ -345,6 +348,7 @@ class SeriesDisplayMeta:
     presentation_only: bool = False
     presentation_calibrated: bool = False
     pixel_aspect: float = 1.0
+    patient_id_scope: PatientScope = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)

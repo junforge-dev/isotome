@@ -10,6 +10,7 @@ from struct import unpack_from
 from typing import NamedTuple
 
 from isotome_core.errors import IsotomeValueError
+from isotome_core.patient_identity import PatientEvidence
 from isotome_core.model.ui_models import DicomInstanceMeta
 
 
@@ -165,7 +166,7 @@ def check_frame_identity(instance: DicomInstanceMeta, dataset):
     from isotome_core.dicom_scanner import _read_instance
     actual = _read_instance(instance.path, dataset)
     keys = ("study_instance_uid", "series_instance_uid", "sop_class_uid", "sop_instance_uid",
-            "frame_index", "patient_id", "patient_id_issuer", "patient_name", "modality",
+            "frame_index", "patient_id", "patient_id_issuer", "patient_id_scope", "patient_name", "modality",
             "rows", "columns", "image_position_patient", "image_orientation_patient",
             "pixel_spacing", "frame_of_reference_uid")
     if actual is None or any(getattr(instance, k) != getattr(actual, k) for k in keys):
@@ -174,10 +175,8 @@ def check_frame_identity(instance: DicomInstanceMeta, dataset):
 
 def require_consistent_series(instances):
     """Reject contradictory evidence, including conflicts hidden by a blank first value."""
-    patient_id = issuer = ""
+    evidence = PatientEvidence()
     modality = None
-    names = set()
-    missing_id = False
     for instance in instances:
         # DICOM PS3.3 A.1.2.3. Grouping and calibration depend on modality.
         # A blank must not acquire the code of whichever file sorted first.
@@ -185,17 +184,8 @@ def require_consistent_series(instances):
         if modality is not None and modality != code:
             raise IsotomeValueError("import.conflictingSeries")
         modality = code
-        pid, site = instance.patient_id.strip(), instance.patient_id_issuer.strip()
-        if (pid and patient_id and pid != patient_id) or (site and issuer and site != issuer):
-            raise IsotomeValueError("import.conflictingSeries")
-        patient_id, issuer = pid or patient_id, site or issuer
-        missing_id |= not pid
-        if name := instance.patient_name.strip():
-            names.add(name)
-        # Allow name transliteration for a single known ID. A missing ID
-        # cannot be assumed to belong to a differently named patient.
-        if missing_id and len(names) > 1:
-            raise IsotomeValueError("import.conflictingSeries")
+        evidence.add(instance.patient_id, instance.patient_id_issuer,
+                     instance.patient_id_scope, instance.patient_name)
 
 
 def require_unique_series_studies(keys):
