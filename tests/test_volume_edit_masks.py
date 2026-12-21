@@ -24,14 +24,59 @@ SIZE = (640, 480)
 POLYGON = ((51, 220), (327, 91), (474, 200), (315, 201), (467, 384), (197, 381))
 
 
-def projected_centers(g, state):
+def projected_centers(g, state, polygon=POLYGON):
     camera = camera_parameters(g, state, SIZE)
     ijk = np.indices((g.slice_count, g.rows, g.columns)).reshape(3, -1)
     world = g.voxel_to_patient[:3, :3] @ ijk + g.voxel_to_patient[:3, 3, None]
     xyz = view_basis(state).T @ (world - camera['focal'][:, None])
     x = SIZE[0] / 2 + xyz[0] * SIZE[1] / (2 * camera['scale'])
     y = SIZE[1] / 2 - xyz[1] * SIZE[1] / (2 * camera['scale'])
-    return edits.polygon_contains(x, y, np.asarray(POLYGON)).reshape(g.slice_count, g.rows, g.columns)
+    return edits.polygon_contains(x, y, np.asarray(polygon)).reshape(g.slice_count, g.rows, g.columns)
+
+
+def test_oblique_crop_evaluates_edges_per_scanline_without_rounding_the_selection(monkeypatch):
+    g = replace(geometry(1), slice_count=39, rows=67, columns=153)
+    state = rotate_drag(VolumeViewState(pan=(.04, -.12)), (132, 135), (221, 246), SIZE)
+    expected = projected_centers(g, state)
+    direct = edits.polygon_contains
+    counts = []
+
+    def trace(x, y, polygon):
+        counts.append(x.size)
+        return direct(x, y, polygon)
+
+    monkeypatch.setattr(edits, "polygon_contains", trace)
+    keep = edits.crop_keep_mask(g, state, SIZE, POLYGON, "outside", compact=True)
+    assert keep.flags.c_contiguous and keep.dtype == np.bool_
+    np.testing.assert_array_equal(keep, expected)
+    assert sum(counts) < expected.size // 20
+    prior = keep[:, :, ::-1]
+    prior.flags.writeable = False
+    second = edits.crop_keep_mask(g, state, SIZE, POLYGON, "inside", prior, compact=True)
+    np.testing.assert_array_equal(second, prior & ~expected)
+    np.testing.assert_array_equal(keep, expected)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_oblique_scanlines_preserve_edges_repeated_vertices_and_even_odd_crossings(axis):
+    g = replace(geometry(axis), slice_count=35, rows=61, columns=127)
+    state = rotate_drag(VolumeViewState(), (132, 135), (235, 155), SIZE)
+    # The central voxel projects to (320, 240). Include a segment collinear with
+    # the projected column direction and strokes on both sides of the tolerance.
+    shift = view_basis(state).T @ g.voxel_to_patient[:3, 2]
+    shift = shift[:2] * (1, -1) * 100
+    centre = np.array([320., 240.])
+    outlines = [
+        (*POLYGON[:2], POLYGON[1], (320, 240), *POLYGON[3:]),
+        [(18, 55), (589, 414), (170, 411), (561, 110), (160, 302)],
+        [centre-shift, centre+shift, centre+(-shift[1], shift[0])],
+        *(([320+eps, 0], [600, 0], [600, 480], [320+eps, 480])
+          for eps in (0, 5e-8, 1.5e-7)),
+    ]
+    for polygon in outlines:
+        expected = projected_centers(g, state, polygon)
+        mask = edits.crop_keep_mask(g, state, SIZE, polygon[::-1], "outside")
+        np.testing.assert_array_equal(mask, expected)
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
@@ -75,7 +120,8 @@ def test_compact_crop_reuses_only_coincident_projections(axis, mode, monkeypatch
 def test_cancelled_edit_stops_between_batches(monkeypatch, operation):
     event = Event()
     if operation == "crop":
-        g = replace(geometry(1), slice_count=64, rows=128, columns=128)
+        # Short rows exercise the direct projection path.
+        g = replace(geometry(1), slice_count=128, rows=128, columns=63)
         state = rotate_drag(VolumeViewState(), (93, 161), (241, 134), SIZE)
         def run():
             edits.crop_keep_mask(g, state, SIZE, POLYGON, "outside")
@@ -97,6 +143,29 @@ def test_cancelled_edit_stops_between_batches(monkeypatch, operation):
     with render_cancellation(event), pytest.raises(InterruptedError):
         run()
     assert 0 < len(calls) <= 3
+
+
+def test_cancel_oblique_scan_before_all_rows_are_written(monkeypatch):
+    g = replace(geometry(1), slice_count=301, rows=128, columns=257)
+    state = rotate_drag(VolumeViewState(), (93, 161), (241, 134), SIZE)
+    original = edits.check_render_cancelled
+    event = Event()
+    progress = []
+    result = np.empty((301, 128, 257), np.bool_)
+    raw = result.view(np.uint8)
+    raw.fill(2)
+    monkeypatch.setattr(edits, "empty_voxel_grid", lambda shape, dtype: result)
+
+    def cancel_after_start():
+        if raw.flat[0] != 2:
+            progress.append(raw.flat[-1])
+            event.set()
+        original()
+
+    monkeypatch.setattr(edits, "check_render_cancelled", cancel_after_start)
+    with render_cancellation(event), pytest.raises(InterruptedError):
+        edits.crop_keep_mask(g, state, SIZE, POLYGON, "outside")
+    assert progress == [2]
 
 
 def test_thin_spacing_does_not_require_an_enormous_erosion_buffer(monkeypatch):

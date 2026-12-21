@@ -63,6 +63,95 @@ def polygon_contains(x, y, polygon):
     return inside | boundary
 
 
+def _scan_crop_rows(selected, affine, polygon, remove):
+    """Return False if the original per-centre projection should be used."""
+    depth, rows, cols = selected.shape
+    if cols < 64 or selected.size < 262144 or min(depth, rows) == 1:
+        return False
+    # Bound coordinate roundoff well below the boundary tolerance, even
+    # before cancellation of large origins. polygon_contains also treats very
+    # shallow, nonzero slopes as horizontal in the original screen axes.
+    extent = np.abs(affine) @ (*selected.shape, 1)
+    screen_dy = np.abs(polygon[:, 1] - np.roll(polygon[:, 1], 1))
+    if (not np.all(extent < 1e6) or np.abs(polygon).max() > 1e6
+            or np.any((screen_dy > 0) & (screen_dy <= 1e-12))):
+        return False
+    # In a parallel projection all column runs have the same direction.
+    # Rotate both the screen and the polygon so each run is a horizontal line.
+    step = np.hypot(*affine[:, 2])
+    if step <= _BOUNDARY_PIXELS:
+        return False
+    ux, uy = affine[:, 2] / step
+    axes = np.array([[ux, uy], [-uy, ux]])
+    matrix = axes @ affine
+    vertices = polygon @ axes.T
+    ends = np.roll(vertices, -1, axis=0)
+    guard = 4 * _BOUNDARY_PIXELS
+    flat = selected.reshape(-1, cols)
+    batch = max(1, (4 << 20) // cols)
+    for start in range(0, len(flat), batch):
+        block = flat[start:start+batch]
+        z, r = np.divmod(np.arange(start, start+len(block)), rows)
+        x0, y = (a[0]*z + a[1]*r + a[3] for a in matrix)
+        # Toggle parity on entry and exit. Several edges can toggle the same
+        # cell. An unsigned byte scan preserves the canonical 0 / 1 encoding.
+        changes = block.view(np.uint8)
+        changes.fill(0)
+        changes[:, 0] = remove
+        uncertain = np.zeros(len(block), dtype=bool)
+        for index, (a, b) in enumerate(zip(vertices, ends)):
+            if index % 16 == 0:
+                check_render_cancelled()
+            uncertain |= np.abs(y-a[1]) <= guard
+            # Skip near-horizontal intersections that will be projected
+            # directly. Their slope in the rotated frame can be unbounded.
+            if abs(b[1]-a[1]) <= guard:
+                continue
+            line = np.flatnonzero((a[1] > y) != (b[1] > y))
+            if not line.size:
+                continue
+            dx, dy = b-a
+            cross = ((a[0]-x0[line]) + (y[line]-a[1])*(dx/dy)) / step
+            # Perpendicular distance from the closest centre to the edge.
+            distance = np.abs(cross-np.rint(cross)) * (abs(dy)*step)
+            uncertain[line] |= distance <= guard*np.hypot(dx, dy)
+            column = np.ceil(cross).clip(0, cols-1).astype(np.intp)
+            changes[line, column] ^= cross < cols-1
+        np.bitwise_xor.accumulate(changes, axis=1, dtype=np.uint8, out=changes)
+        # Close to vertices or edges, use exactly the original projection,
+        # operation order and inclusive screen-pixel rule. Bound scratch even
+        # when a whole family of rows coincides with the stroke.
+        ambiguous = np.flatnonzero(uncertain)
+        count = max(1, 262144 // cols)
+        for first in range(0, len(ambiguous), count):
+            lines = ambiguous[first:first+count]
+            j = np.arange(cols)
+            x, y = (a[1]*r[lines, None] + a[2]*j + a[3] + a[0]*z[lines, None] for a in affine)
+            block[lines] = polygon_contains(x, y, polygon) ^ remove
+    return True
+
+
+def _project_crop_points(selected, affine, polygon, remove):
+    shape = selected.shape
+    rows, cols = np.ogrid[:shape[1], :shape[2]]
+    base_x = affine[0, 1]*rows + affine[0, 2]*cols + affine[0, 3]
+    base_y = affine[1, 1]*rows + affine[1, 2]*cols + affine[1, 3]
+    # Do not discard a boundary point a few ULPs outside the bounding box
+    # before polygon_contains can apply its inclusive edge rule.
+    low, high = polygon.min(axis=0) - _BOUNDARY_PIXELS, polygon.max(axis=0) + _BOUNDARY_PIXELS
+    # Batch short rows, keeping coordinate scratch near a single 512² plane.
+    batch = max(1, 262144 // (shape[1] * shape[2]))
+    for start in range(0, shape[0], batch):
+        check_render_cancelled()
+        block = selected[start:start + batch]
+        k = np.arange(start, start + len(block))[:, None, None]
+        x, y = base_x + affine[0, 0]*k, base_y + affine[1, 0]*k
+        candidate = (x >= low[0]) & (x <= high[0]) & (y >= low[1]) & (y <= high[1])
+        block.fill(remove)
+        if candidate.any():
+            block[candidate] = polygon_contains(x[candidate], y[candidate], polygon) ^ remove
+
+
 def crop_keep_mask(geometry, state, size, points, mode, previous=None, *, compact=False):
     """Extrude a screen selection through the volume along the frozen camera ray.
 
@@ -91,25 +180,10 @@ def crop_keep_mask(geometry, state, size, points, mode, previous=None, *, compac
     roundoff = min(8 * np.spacing(float(max(size))), _BOUNDARY_PIXELS / 1000)
     shape = tuple(n if delta > roundoff else 1 for n, delta in zip(full, drift))
     check_render_cancelled()
-    rows, cols = np.ogrid[:shape[1], :shape[2]]
-    base_x = affine[0, 1]*rows + affine[0, 2]*cols + affine[0, 3]
-    base_y = affine[1, 1]*rows + affine[1, 2]*cols + affine[1, 3]
     selected = empty_voxel_grid(shape, dtype=bool)
-    # Do not discard a boundary point a few ULPs outside the bounding box
-    # before polygon_contains can apply its inclusive edge rule.
-    low, high = polygon.min(axis=0) - _BOUNDARY_PIXELS, polygon.max(axis=0) + _BOUNDARY_PIXELS
-    # Batch short rows, keeping coordinate scratch near a single 512² plane.
-    batch = max(1, 262144 // (shape[1] * shape[2]))
     remove = mode == "inside"
-    for start in range(0, shape[0], batch):
-        check_render_cancelled()
-        block = selected[start:start + batch]
-        k = np.arange(start, start + len(block))[:, None, None]
-        x, y = base_x + affine[0, 0]*k, base_y + affine[1, 0]*k
-        candidate = (x >= low[0]) & (x <= high[0]) & (y >= low[1]) & (y <= high[1])
-        block.fill(remove)
-        if candidate.any():
-            block[candidate] = polygon_contains(x[candidate], y[candidate], polygon) ^ remove
+    if not _scan_crop_rows(selected, affine, polygon, remove):
+        _project_crop_points(selected, affine, polygon, remove)
 
     check_render_cancelled()
     if compact and shape != full and (previous is None or all(
