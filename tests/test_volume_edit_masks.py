@@ -105,3 +105,59 @@ def test_thin_spacing_does_not_require_an_enormous_erosion_buffer(monkeypatch):
     monkeypatch.setattr(edits, "_box_filter", lambda *_: pytest.fail("opening cannot fit"))
     with pytest.raises(ValueError):
         edits.bed_keep_mask(volume)
+
+
+@pytest.mark.parametrize("face", list("APLRSI"))
+@pytest.mark.parametrize("extent", [(640, 480), (480, 640)])
+def test_orthogonal_crop_includes_centres_exactly_on_stroke(face, extent):
+    from isotome_core.model.volume_models import VOLUME_DIRECTIONS
+    from isotome_core.volume_view import face_rotation
+
+    n = 33
+    directions = ((0, 0, 1), (0, 1, 0), (1, 0, 0))
+    g = VolumeGeometry(n, n, n, .65, .64, .68, (-130.9, -139.7, -199.1), *directions)
+    d = next(item for item in VOLUME_DIRECTIONS if item.face == face)
+    state = VolumeViewState(rotation=face_rotation(face))
+    screen_right, screen_up = np.cross(d.up, d.normal), np.asarray(d.up)
+    w, h = extent
+    half_planes = (
+        (screen_right, [(w/2, 0), (w, 0), (w, h), (w/2, h)]),
+        (-screen_right, [(0, 0), (w/2, 0), (w/2, h), (0, h)]),
+        (screen_up, [(0, 0), (w, 0), (w, h/2), (0, h/2)]),
+        (-screen_up, [(0, h/2), (w, h/2), (w, h), (0, h)]),
+    )
+    for toward, polygon in half_planes:
+        # An odd, axis-aligned volume has an exact central voxel. Independent
+        # of spacing, origin and quaternion representation, the central plane
+        # belongs to either closed half of the current viewing rectangle.
+        axis = int(np.argmax(np.abs(toward)))
+        keep = (np.ogrid[:n, :n, :n][2 - axis] - n//2) * toward[axis] >= 0
+        expected = np.broadcast_to(keep, (n, n, n))
+        args = g, state, extent, polygon
+        outer = edits.crop_keep_mask(*args, "outside", compact=True)
+        np.testing.assert_array_equal(outer, expected)
+        assert outer.strides[2 - np.argmax(np.abs(d.normal))] == 0
+        np.testing.assert_array_equal(edits.crop_keep_mask(*args, "inside"), ~expected)
+
+
+def test_crop_preserves_true_subpixel_obliquity_across_the_stack():
+    g = VolumeGeometry(5, 1025, 9, 1., 1., 1., (0., 0., 0.),
+                       (0, 0, 1), (0, 1, 0), (1, 0, 0))
+    # The projection advances less than 1e-8 pixel per row, but the entire
+    # viewing ray spans both sides of the selection.
+    state = VolumeViewState(rotation=(1., 0., 2e-11, 0.))
+    polygon = [(320, 0), (640, 0), (640, 480), (320, 480)]
+    keep = edits.crop_keep_mask(g, state, SIZE, polygon, "outside", compact=True)
+    assert keep.strides[1] != 0
+    assert keep[2, 0, 4] != keep[2, -1, 4]
+    assert keep[2, 512, 4]
+
+
+def test_boundary_distance_uses_logical_pixels_independently_of_edge_length():
+    y = np.asarray([-1e-5, -1e-11, 0., 1e-11, 1e-5])
+    for length in (2., 100., 100000.):
+        poly = np.array([[0., 0.], [length, 0.], [length, 3.], [0., 3.]])
+        x = np.full_like(y, length/2)
+        expected = [False, True, True, True, True]
+        np.testing.assert_array_equal(edits.polygon_contains(x, y, poly), expected)
+        np.testing.assert_array_equal(edits.polygon_contains(x, y, poly[::-1]), expected)

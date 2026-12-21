@@ -9,6 +9,10 @@ from isotome_core.volume_storage import empty_voxel_grid
 from isotome_core.volume_view import camera_parameters, view_basis
 
 
+# All edge comparisons must use the same distance in logical screen pixels.
+_BOUNDARY_PIXELS = 1e-7
+
+
 def simplify_polygon(points, tolerance=1.0):
     """Reduce freehand samples without changing the outline by more than a pixel."""
     points = np.asarray(points, dtype=float)
@@ -44,14 +48,16 @@ def polygon_contains(x, y, polygon):
     """Even/odd fill, including the boundary, for concave screen-space polygons."""
     inside = np.zeros(x.shape, dtype=bool)
     boundary = inside.copy()
+    tol = _BOUNDARY_PIXELS
     for index, (a, b) in enumerate(zip(polygon, np.roll(polygon, -1, axis=0))):
         if index % 16 == 0:
             check_render_cancelled()
         dx, dy = b-a
         cross = (x-a[0])*dy - (y-a[1])*dx
-        boundary |= ((np.abs(cross) < 1e-7) & (x >= min(a[0], b[0])-1e-7)
-                     & (x <= max(a[0], b[0])+1e-7) & (y >= min(a[1], b[1])-1e-7)
-                     & (y <= max(a[1], b[1])+1e-7))
+        # The cross product scales with the length of the stroke segment.
+        boundary |= ((np.abs(cross) <= tol * np.hypot(dx, dy)) & (x >= min(a[0], b[0])-tol)
+                     & (x <= max(a[0], b[0])+tol) & (y >= min(a[1], b[1])-tol)
+                     & (y <= max(a[1], b[1])+tol))
         if abs(dy) > 1e-12:
             inside ^= ((a[1] > y) != (b[1] > y)) & (x < a[0]+(y-a[1])*dx/dy)
     return inside | boundary
@@ -78,15 +84,20 @@ def crop_keep_mask(geometry, state, size, points, mode, previous=None, *, compac
     full = (geometry.slice_count, geometry.rows, geometry.columns)
     if previous is not None and previous.shape != full:
         raise ValueError(_msg('text.0018'))
-    # Collapse only exactly coincident projections. An oblique view can move
-    # across the polygon boundary by a fraction of a pixel over a deep stack.
-    shape = tuple(n if affine[:, axis].any() else 1 for axis, n in enumerate(full))
+    # Right-angle quaternions can leave a residual near machine epsilon.
+    # Bound the drift over the WHOLE volume, not a single voxel, so that
+    # a real shallow tilt remains visible. This is far below the edge tolerance.
+    drift = np.max(np.abs(affine[:, :3]), axis=0) * (np.asarray(full) - 1)
+    roundoff = min(8 * np.spacing(float(max(size))), _BOUNDARY_PIXELS / 1000)
+    shape = tuple(n if delta > roundoff else 1 for n, delta in zip(full, drift))
     check_render_cancelled()
     rows, cols = np.ogrid[:shape[1], :shape[2]]
     base_x = affine[0, 1]*rows + affine[0, 2]*cols + affine[0, 3]
     base_y = affine[1, 1]*rows + affine[1, 2]*cols + affine[1, 3]
     selected = empty_voxel_grid(shape, dtype=bool)
-    low, high = polygon.min(axis=0), polygon.max(axis=0)
+    # Do not discard a boundary point a few ULPs outside the bounding box
+    # before polygon_contains can apply its inclusive edge rule.
+    low, high = polygon.min(axis=0) - _BOUNDARY_PIXELS, polygon.max(axis=0) + _BOUNDARY_PIXELS
     # Batch short rows, keeping coordinate scratch near a single 512² plane.
     batch = max(1, 262144 // (shape[1] * shape[2]))
     remove = mode == "inside"
