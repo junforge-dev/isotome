@@ -2,7 +2,8 @@
 from dataclasses import replace
 
 from isotome_core.ct import legacy_classic_ct_uid
-from isotome_core.dicom_scanner import _build_series_from_map, is_legacy_capture_stack
+from isotome_core.dicom_scanner import _build_series_from_map, _build_series_record, is_legacy_capture_stack
+from isotome_core.mr import mr_capture_uid, mr_group_key
 from isotome_core.source_identity import SourceFrameIndex, require_unique_series_studies
 
 
@@ -71,6 +72,43 @@ def _preserve_series_phase_identifiers(rebuilt, previous_series):
     return stable
 
 
+def _restore_display_ids(rebuilt, affected, incoming):
+    """Keep old workspace tabs attached to their original source frames."""
+    aliases, mr_groups = {}, {}
+    for previous in affected:
+        if not previous.instances:
+            continue
+        uid = previous.series_instance_uid
+        source = previous.instances[0].series_instance_uid
+        if uid != source:
+            if uid == legacy_classic_ct_uid(previous) or uid == mr_capture_uid(previous):
+                aliases[source] = uid
+        elif previous.modality.upper() == "MR" and not any(i.image_facts for i in previous.instances):
+            mr_groups[source] = {mr_group_key(i) for i in previous.instances}
+    if not aliases and not mr_groups:
+        return rebuilt, incoming
+
+    # Older MR tabs used the source UID before echoes had their own display
+    # IDs. Extend only the echo groups already in that tab. A later capture
+    # needs a different ID even though it has the same source Series UID.
+    stacks, result = {}, []
+    for record in rebuilt:
+        uid = record.series_instance_uid
+        first = record.instances[0]
+        source = first.series_instance_uid
+        if source in mr_groups:
+            capture = mr_capture_uid(record)
+            if capture:
+                aliases[uid] = capture
+            elif mr_group_key(first) in mr_groups[source]:
+                aliases[uid] = source
+                stacks.setdefault(source, []).extend(record.instances)
+                continue
+        result.append(replace(record, series_instance_uid=aliases[uid]) if uid in aliases else record)
+    result.extend(_build_series_record(items) for items in stacks.values())
+    return result, {aliases.get(uid, uid) for uid in incoming}
+
+
 def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
     incoming_uids = {s.series_instance_uid for s in result.series}
     incoming_studies = {s.study_instance_uid for s in result.series}
@@ -118,15 +156,7 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
                          else s.series_instance_uid for s in result.series}
     rebuilt = _build_series_from_map(sources.series_map(), legacy_capture_uids=legacy,
         saved_ct_phases=(s.phases for s in affected if s.modality.upper() == "CT" and s.phases))
-    # Keep tabs and measurements in a restored workspace bound to the
-    # previous display ID. The source SeriesInstanceUID is never rewritten.
-    aliases = {s.instances[0].series_instance_uid: s.series_instance_uid for s in affected
-               if s.instances and s.instances[0].series_instance_uid != s.series_instance_uid
-               and s.series_instance_uid == legacy_classic_ct_uid(s)}
-    if aliases:
-        incoming_uids = {aliases.get(uid, uid) for uid in incoming_uids}
-        rebuilt = [replace(s, series_instance_uid=aliases[s.series_instance_uid])
-                   if s.series_instance_uid in aliases else s for s in rebuilt]
+    rebuilt, incoming_uids = _restore_display_ids(rebuilt, affected, incoming_uids)
     stable = _preserve_series_phase_identifiers(rebuilt, reference)
     return replace(result, series=[series for series in stable
         if series.series_instance_uid in incoming_uids

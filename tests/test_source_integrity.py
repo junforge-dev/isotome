@@ -163,6 +163,29 @@ def test_capture_with_same_modality_never_hides_or_duplicates_source_group(
     assert merged.incoming_series_uids == {old.series_instance_uid}
 
 
+@pytest.mark.parametrize("kind", ["match", "echo", "capture"])
+def test_pre_grouping_mr_keeps_its_uid_when_other_groups_arrive(tmp_path, kind):
+    from isotome_core.dicom_scanner import _build_series_record
+    paths = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    for n, path in enumerate(paths):
+        ds = pydicom.dcmread(path)
+        ds.Modality = "MR"
+        ds.EchoTime = 50 if n < 2 or kind != "echo" else 10
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = (
+            pydicom.uid.SecondaryCaptureImageStorage if n == 2 and kind == "capture"
+            else pydicom.uid.MRImageStorage)
+        ds.save_as(path, enforce_file_format=True)
+    prior = _build_series_record(scan(paths[:2]).series[0].instances)
+    uid = prior.series_instance_uid
+    current = {uid: prior}
+    for _ in range(2):
+        result = merge_import_snapshot(scan(paths[2:]), current)
+        current.update({s.series_instance_uid: s for s in result.series})
+        assert [i.path for i in current[uid].instances] == (paths if kind == "match" else paths[:2])
+        assert sorted(i.path for s in current.values() for i in s.instances) == paths
+        assert result.incoming_series_uids == ({uid} if kind == "match" else set(current) - {uid})
+
+
 def test_previously_hashed_classic_group_keeps_its_saved_id_on_supplement(tmp_path):
     from dataclasses import replace
     from hashlib import sha256
