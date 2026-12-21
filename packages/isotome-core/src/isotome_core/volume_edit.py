@@ -1,7 +1,11 @@
 """Non-destructive 3D selection and table suppression masks."""
-from isotome_core.messages import message as _msg
+from bisect import bisect_left
+
 import numpy as np
 
+from isotome_core.messages import message as _msg
+from isotome_core.render_cancellation import check_render_cancelled
+from isotome_core.volume_storage import empty_voxel_grid
 from isotome_core.volume_view import camera_parameters, view_basis
 
 
@@ -40,7 +44,9 @@ def polygon_contains(x, y, polygon):
     """Even/odd fill, including the boundary, for concave screen-space polygons."""
     inside = np.zeros(x.shape, dtype=bool)
     boundary = inside.copy()
-    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+    for index, (a, b) in enumerate(zip(polygon, np.roll(polygon, -1, axis=0))):
+        if index % 16 == 0:
+            check_render_cancelled()
         dx, dy = b-a
         cross = (x-a[0])*dy - (y-a[1])*dx
         boundary |= ((np.abs(cross) < 1e-7) & (x >= min(a[0], b[0])-1e-7)
@@ -51,12 +57,13 @@ def polygon_contains(x, y, polygon):
     return inside | boundary
 
 
-def crop_keep_mask(geometry, state, size, points, mode, previous=None):
+def crop_keep_mask(geometry, state, size, points, mode, previous=None, *, compact=False):
     """Extrude a screen selection through the volume along the frozen camera ray.
 
     Coordinates are logical Qt pixels, matching camera_parameters (including
-    pan/zoom and portrait aspect ratios). Evaluate a slice at a time so there
-    is no full-volume float coordinate grid. True means visible.
+    pan/zoom and portrait aspect ratios). True means visible. A caller that
+    treats the result as immutable can opt into a broadcast view when all
+    points along an axis project to the same coordinates.
     """
     polygon = np.asarray(points, dtype=float)
     if mode not in ("inside", "outside") or polygon_area(polygon) < 9:
@@ -68,19 +75,50 @@ def crop_keep_mask(geometry, state, size, points, mode, previous=None):
     projection = np.stack((basis[:, 0], -basis[:, 1])) * size[1]/(2*p["scale"])
     affine = projection @ geometry.voxel_to_patient[:3]
     affine[:, 3] += np.asarray(size)/2 - projection @ p["focal"]
-    rows, cols = np.ogrid[:geometry.rows, :geometry.columns]
+    full = (geometry.slice_count, geometry.rows, geometry.columns)
+    if previous is not None and previous.shape != full:
+        raise ValueError(_msg('text.0018'))
+    # Collapse only exactly coincident projections. An oblique view can move
+    # across the polygon boundary by a fraction of a pixel over a deep stack.
+    shape = tuple(n if affine[:, axis].any() else 1 for axis, n in enumerate(full))
+    check_render_cancelled()
+    rows, cols = np.ogrid[:shape[1], :shape[2]]
     base_x = affine[0, 1]*rows + affine[0, 2]*cols + affine[0, 3]
     base_y = affine[1, 1]*rows + affine[1, 2]*cols + affine[1, 3]
-    result = np.empty((geometry.slice_count, geometry.rows, geometry.columns), dtype=bool)
+    selected = empty_voxel_grid(shape, dtype=bool)
     low, high = polygon.min(axis=0), polygon.max(axis=0)
-    for k in range(geometry.slice_count):
+    # Batch short rows, keeping coordinate scratch near a single 512² plane.
+    batch = max(1, 262144 // (shape[1] * shape[2]))
+    remove = mode == "inside"
+    for start in range(0, shape[0], batch):
+        check_render_cancelled()
+        block = selected[start:start + batch]
+        k = np.arange(start, start + len(block))[:, None, None]
         x, y = base_x + affine[0, 0]*k, base_y + affine[1, 0]*k
         candidate = (x >= low[0]) & (x <= high[0]) & (y >= low[1]) & (y <= high[1])
-        selected = np.zeros(candidate.shape, dtype=bool)
-        selected[candidate] = polygon_contains(x[candidate], y[candidate], polygon)
-        result[k] = ~selected if mode == "inside" else selected
+        block.fill(remove)
+        if candidate.any():
+            block[candidate] = polygon_contains(x[candidate], y[candidate], polygon) ^ remove
+
+    check_render_cancelled()
+    if compact and shape != full and (previous is None or all(
+            n == full[i] or previous.strides[i] == 0 for i, n in enumerate(shape))):
         if previous is not None:
-            result[k] &= previous[k]
+            selected &= previous[tuple(slice(n) for n in shape)]
+        return np.broadcast_to(selected, full)
+    if shape == full and previous is None:
+        return selected
+    # A prior crop may vary along the current viewing direction.
+    result = selected if shape == full else empty_voxel_grid(full, dtype=bool)
+    source = np.broadcast_to(selected, full)
+    batch = max(1, (4 << 20) // (full[1] * full[2]))
+    for start in range(0, full[0], batch):
+        check_render_cancelled()
+        sl = slice(start, start + batch)
+        if previous is None:
+            result[sl] = source[sl]
+        else:
+            np.logical_and(source[sl], previous[sl], out=result[sl])
     return result
 
 
@@ -127,15 +165,24 @@ def bed_keep_mask(volume):
     in_plane = np.delete(spacings, axis)
     radii = tuple(max(1, int(np.ceil(5/s))) for s in in_plane)
     planes = np.moveaxis(volume.modality_pixels, axis, 0)
-    masks = np.ones(planes.shape, dtype=bool)
+    # Constant-false erosion cannot keep a component if even the opening
+    # kernel cannot fit. Avoid padding a tiny, finely spaced scan to that size.
+    if any(2*r + 1 > n for r, n in zip(radii, planes.shape[1:])):
+        raise ValueError(_msg('text.0131'))
+    check_render_cancelled()
+    result = empty_voxel_grid(volume.modality_pixels.shape, dtype=bool)
+    masks = np.moveaxis(result, axis, 0)
     found = []
     for index, plane in enumerate(planes):
+        check_render_cancelled()
         tissue = plane > -500
         # Fill lungs before erosion, otherwise a thin thoracic wall may vanish.
         envelope = _fill_holes(tissue)
+        check_render_cancelled()
         labels = _labels(_box_filter(envelope, radii, False))
         components = []
         for label in np.unique(labels):
+            check_render_cancelled()
             if label == 0:
                 continue
             coords = np.nonzero(labels == label)
@@ -154,6 +201,8 @@ def bed_keep_mask(volume):
     # At the ends of a scan the body can be too small to survive opening.
     # Use the nearest valid envelope to avoid restoring the table on those slices.
     for index in set(range(len(planes))) - set(found):
-        nearest = min(found, key=lambda other: abs(other-index))
+        check_render_cancelled()
+        pos = bisect_left(found, index)
+        nearest = min(found[max(0, pos-1):pos+1], key=lambda other: abs(other-index))
         masks[index] = masks[nearest]
-    return np.ascontiguousarray(np.moveaxis(masks, 0, axis))
+    return result
