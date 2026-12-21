@@ -93,9 +93,16 @@ def check_frame_identity(instance: DicomInstanceMeta, dataset):
 def require_consistent_series(instances):
     """Reject contradictory evidence, including conflicts hidden by a blank first value."""
     patient_id = issuer = ""
+    modality = None
     names = set()
     missing_id = False
     for instance in instances:
+        # DICOM PS3.3 A.1.2.3. Grouping and calibration depend on modality.
+        # A blank must not acquire the code of whichever file sorted first.
+        code = instance.modality.strip().upper()
+        if modality is not None and modality != code:
+            raise IsotomeValueError("import.conflictingSeries")
+        modality = code
         pid, site = instance.patient_id.strip(), instance.patient_id_issuer.strip()
         if (pid and patient_id and pid != patient_id) or (site and issuer and site != issuer):
             raise IsotomeValueError("import.conflictingSeries")

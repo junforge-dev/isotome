@@ -463,7 +463,11 @@ def _build_series_record(
             first.modality.upper() == "PT" and not pet_support_error
         ),
         pet_2d_support_error=pet_support_error,
-        frame_of_reference_uid=first.frame_of_reference_uid,
+        # Keep individual frames browsable without authorizing a spatial
+        # link on the strength of a single slice's Frame of Reference UID.
+        frame_of_reference_uid=(first.frame_of_reference_uid
+                                if all(i.frame_of_reference_uid == first.frame_of_reference_uid
+                                       for i in ordered) else ""),
     )
 
 

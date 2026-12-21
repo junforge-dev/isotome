@@ -62,6 +62,52 @@ def test_missing_id_does_not_bridge_two_different_ids(tmp_path):
         scan(files)
 
 
+@pytest.mark.parametrize("modality, sop", [
+    ("MR", pydicom.uid.MRImageStorage), ("PT", pydicom.uid.PositronEmissionTomographyImageStorage),
+    ("OT", pydicom.uid.SecondaryCaptureImageStorage), ("", CTImageStorage),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("incremental", [False, True])
+def test_series_cannot_change_modality_with_read_order(tmp_path, modality, sop, reverse, incremental):
+    paths = [write_ct(tmp_path / "classic", 0), write_ct(tmp_path / "other", 1)]
+    ds = pydicom.dcmread(paths[1])
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = sop
+    ds.Modality = modality
+    ds.save_as(paths[1], enforce_file_format=True)
+    if reverse:
+        paths.reverse()
+    first, = scan(paths[:1]).series
+    base = {first.series_instance_uid: first}
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        if incremental:
+            merge_import_snapshot(scan(paths[1:]), base)
+        else:
+            scan(paths)
+    assert base[first.series_instance_uid] is first and len(first.instances) == 1
+
+
+def test_different_modalities_remain_available_as_separate_series_in_one_study(tmp_path):
+    a = write_ct(tmp_path / "ct", 0)
+    b = write_ct(tmp_path / "mr", 1, series="2.25.17")
+    ds = pydicom.dcmread(b)
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = pydicom.uid.MRImageStorage
+    ds.Modality = "MR"
+    ds.save_as(b, enforce_file_format=True)
+    assert {r.modality for r in scan([a, b]).series} == {"CT", "MR"}
+
+
+@pytest.mark.parametrize("other", ["", "2.25.72"])
+def test_conflicting_spatial_references_do_not_inherit_the_first_slice_for_linking(tmp_path, other):
+    files = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    ds = pydicom.dcmread(files[1])
+    ds.FrameOfReferenceUID = other
+    ds.save_as(files[1], enforce_file_format=True)
+    series, = scan(files[::-1]).series
+    assert [i.frame_of_reference_uid for i in series.instances] == ["2.25.10", other, "2.25.10"]
+    assert not series.frame_of_reference_uid
+    assert scan(files[::2]).series[0].frame_of_reference_uid == "2.25.10"
+
+
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_unambiguous_and_anonymous_series_remain_readable(tmp_path, anonymous):
     files = [write_ct(tmp_path / str(z), z, patient='' if anonymous else 'A') for z in range(3)]
