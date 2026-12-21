@@ -290,6 +290,40 @@ def test_unversioned_volume_cannot_use_replaced_patient_or_geometry(tmp_path):
         VolumeManager().get_or_build(record)
 
 
+@pytest.mark.parametrize("with_revision", [False, True])
+@pytest.mark.parametrize("field", ["PatientID", "PatientName", "StudyInstanceUID",
+                                   "IssuerOfPatientID", "IssuerOfPatientIDQualifiersSequence"])
+def test_volume_cache_does_not_lend_a_newer_decode_to_a_stale_request(tmp_path, field, with_revision):
+    from dataclasses import replace
+    from isotome_core.dicom_scanner import _read_instance, _build_series_record
+    from isotome_core.volume_manager import VolumeManager, VolumeBuildError
+
+    paths = [write_ct(tmp_path / str(z), z) for z in range(3)]
+    stale = _build_series_record([_read_instance(p) for p in paths])
+    assert all(i.source_revision is None for i in stale.instances)
+    for path in paths:
+        ds = pydicom.dcmread(path)
+        if field == "IssuerOfPatientIDQualifiersSequence":
+            item = pydicom.Dataset()
+            item.UniversalEntityID, item.UniversalEntityIDType = "2.25.89", "ISO"
+            ds.IssuerOfPatientIDQualifiersSequence = [item]
+        else:
+            setattr(ds, field, "2.25.89" if field == "StudyInstanceUID" else "B")
+        ds.PixelData = np.full((4, 4), 923, "<i2").tobytes()
+        ds.save_as(path, enforce_file_format=True)
+
+    current = (scan(paths).series[0] if with_revision else
+               _build_series_record([_read_instance(p) for p in paths]))
+    manager = VolumeManager()
+    fresh = manager.get_or_build(current)
+    assert fresh.modality_pixels[0, 0, 0] == 923
+    equivalent = replace(current, instances=tuple(replace(i) for i in current.instances))
+    assert manager.get_or_build(equivalent) is fresh
+    with pytest.raises((VolumeBuildError, IsotomeValueError), match="changedSource"):
+        manager.get_or_build(stale)
+    assert manager.get_or_build(current) is fresh
+
+
 @pytest.mark.parametrize('patient,issuer,same', [('A', 'SITE', True), ('B', 'SITE', False),
                                                  ('A', 'OTHER', False), ('', 'SITE', False)])
 def test_anonymous_batch_separates_owners_and_preserves_references(tmp_path, patient, issuer, same):

@@ -575,7 +575,8 @@ def _build_series_record(
                   if instance.pet_decay_correction == "START"}
     # A partial series is viewable but cannot identify another series automatically.
     same_owner = all(i.patient_id == first.patient_id and i.patient_id_issuer == first.patient_id_issuer
-                     and i.patient_id_scope == first.patient_id_scope for i in ordered)
+                     and i.patient_id_scope == first.patient_id_scope and i.patient_name == first.patient_name
+                     for i in ordered)
     return DicomSeriesRecord(
         pet_series_start=pet_starts.pop() if len(pet_starts) == 1 else "",
         patient_name=first.patient_name,
@@ -909,7 +910,7 @@ def _link_cross_series_phases(
 
 
 def _same_phase_owner(candidates):
-    owners = {(i.patient_id, i.patient_id_issuer, i.patient_id_scope, "" if i.patient_id else i.patient_name)
+    owners = {(i.patient_id, i.patient_id_issuer, i.patient_id_scope, i.patient_name)
               for _, series in candidates for i in series.instances}
     return len(owners) == 1 and next(iter(owners))[2] is not None
 

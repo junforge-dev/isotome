@@ -174,6 +174,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
             for s in sources
         )
         or str(ds.get("PatientID", "")) != str(first.PatientID)
+        or (ds.get("PatientName") and first.PatientName and str(ds.PatientName) != str(first.PatientName))
         or patient_id_scope(ds) != patient_id_scope(first)
         or str(ds.get("IssuerOfPatientID", ""))
         != str(first.get("IssuerOfPatientID", ""))

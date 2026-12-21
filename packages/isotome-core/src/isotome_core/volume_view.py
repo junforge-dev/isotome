@@ -157,6 +157,10 @@ def validate_volume_series(series: DicomSeriesRecord) -> None:
 def regular_slice_grid(series: DicomSeriesRecord) -> tuple[np.ndarray, float]:
     """Return the exact slice order and normal spacing used for validation."""
     instances = series.instances
+    # A missing optional tag can coexist with a known issuer. A malformed
+    # per-frame identifier cannot be checked against its neighbors.
+    if any(i.patient_id_scope is None for i in instances):
+        raise ValueError(_msg("import.invalidPatientAuthority"))
     if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR" for i in instances):
         raise ValueError(_msg("viewer.colorVolumeUnsupported"))
     if len(instances) < 2:

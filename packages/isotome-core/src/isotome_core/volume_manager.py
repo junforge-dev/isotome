@@ -197,7 +197,11 @@ class VolumeManager:
             return cached
 
         fingerprint = series_fingerprint(replace(series, instances=instances), verify_sources=True)
-        if cached is not None and cached.fingerprint == fingerprint:
+        # The fingerprint describes the files *now*. An unversioned caller
+        # may expect another patient at the same paths and SOP identifiers.
+        # Only reuse a decode that also checked the same frame metadata.
+        if (cached is not None and cached.fingerprint == fingerprint
+                and source is not None and source.instances == instances):
             self._sources[key] = _VolumeSources.capture(series, instances)
             return cached
 
@@ -295,6 +299,8 @@ class VolumeManager:
                                            first.pixel_spacing.row, first.pixel_spacing.column, orientation)
         if allow_resampled_pet and series.modality.upper() == "PT":
             from isotome_core.pet import validate_pet_2d_series
+            if any(i.patient_id_scope is None for i in series.instances):
+                raise VolumeBuildError(_msg("import.invalidPatientAuthority"))
             validate_pet_2d_series(series)
             grid = plan_pet_grid(orientation, [item.image_position_patient for item in series.instances])
             return grid.order, grid.slice_spacing, grid

@@ -31,7 +31,7 @@ def _qualifiers(dataset):
 
     parts = []
     kind = _text(dataset, "TypeOfPatientID").upper()
-    if kind and kind != "TEXT":
+    if kind:
         parts.append(("TypeOfPatientID", kind))
     qualifiers = dataset.get("IssuerOfPatientIDQualifiersSequence")
     if not qualifiers:
@@ -74,19 +74,20 @@ class PatientEvidence:
 
     def add(self, patient_id, issuer, scope, name):
         pid, issuer = patient_id.strip(), issuer.strip()
+        # PS3.3 C.7.1.1 makes the type optional. An absent type cannot
+        # contradict an explicit one, or confirm the type of another study.
+        identity = (pid, issuer, scope, name.strip())
         if self.identity is None:
-            self.identity = (pid, issuer, scope)
-        if scope is None or self.identity != (pid, issuer, scope):
+            self.identity = identity
+        if scope is None or self.identity != identity:
             self.complete = False
-        if pid and scope is not None and (not scope or scope[0][0] != "TypeOfPatientID"):
-            # PS3.3 C.7.1.1 defines TEXT as the default when a Patient ID is present.
-            scope = (("TypeOfPatientID", "TEXT"), *scope)
         for key, value in (("PatientID", pid), ("IssuerOfPatientID", issuer), *(scope or ())):
             if value and self._values.setdefault(key, value) != value:
                 raise IsotomeValueError("import.conflictingSeries")
         self._missing_id |= not pid
         if name.strip():
             self._names.add(name.strip())
-        # Transliteration is allowed only for a single known ID.
+        # Permit spelling changes within a known ID, but do not automatically
+        # join such a study with another patient's images.
         if self._missing_id and len(self._names) > 1:
             raise IsotomeValueError("import.conflictingSeries")

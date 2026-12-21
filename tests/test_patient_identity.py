@@ -57,14 +57,46 @@ def test_invalid_qualifier_vr_or_multiplicity_cannot_be_an_automatic_match(tmp_p
         Anonymizer().apply(ds)
 
 
-def test_patient_id_type_defaults_to_text_and_must_agree_within_a_series(tmp_path):
-    files = [tmp_path / str(z) for z in range(2)]
-    stamp(files[0], 0)
-    image = stamp(files[1], 1)
-    image.TypeOfPatientID = "RFID"
-    image.save_as(files[1], enforce_file_format=True)
+@pytest.mark.parametrize("kind", ["TEXT", "RFID", "BARCODE"])
+def test_unspecified_id_type_is_neither_a_match_nor_a_conflict(tmp_path, kind):
+    files = [tmp_path / str(z) for z in range(3)]
+    first = stamp(files[0], 0)
+    for z in (1, 2):
+        image = stamp(files[z], z)
+        image.TypeOfPatientID = kind
+        image.save_as(files[z], enforce_file_format=True)
+    series, = scan(files).series
+    assert series.patient_id_scope is None
+    assert patient_id_scope(first) != patient_id_scope(image)
+    assert patient_id_scope(image) == scan(files[1:]).series[0].patient_id_scope
+    image.TypeOfPatientID = "RFID" if kind != "RFID" else "TEXT"
+    image.save_as(files[2], enforce_file_format=True)
     with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
         scan(files)
+
+
+@pytest.mark.parametrize("variation", ["other", "later", "same"])
+def test_names_can_veto_automatic_grouping_even_if_local_numbers_match(tmp_path, variation):
+    files = []
+    mapper = Anonymizer()
+    aliases = []
+    for phase in range(1, 4):
+        for z in range(2):
+            files.append(tmp_path / f"{phase}-{z}")
+            ds = stamp(files[-1], z, None, issuer="", study="2.25.41",
+                       series=f"2.25.{15 + phase}", description=f"CT Phase {phase}")
+            other = phase == 2 and (variation == "other" or (variation == "later" and z == 1))
+            ds.PatientName = "Example^B" if other else "Example^A"
+            ds.save_as(files[-1], enforce_file_format=True)
+            if phase == 2:
+                # Same local ID in independent studies. A different name must
+                # not be hidden behind a single anonymous identifier.
+                ds.StudyInstanceUID = f"2.25.{60+z}"
+                aliases.append(mapper.apply(ds).PatientID)
+    assert (aliases[0] == aliases[1]) == (variation != "later")
+    rows = scan(files).series
+    assert [s.phase_count for s in rows] == [3 if variation == "same" else 0] * 3
+    assert sum(s.patient_id_scope is None for s in rows) == int(variation == "later")
 
 
 @pytest.mark.parametrize("missing", [None, 0, 1])
@@ -80,6 +112,31 @@ def test_incomplete_or_mixed_authority_never_forms_a_4d_cycle(tmp_path, missing,
     assert [s.phase_count for s in scan(paths).series] == [0 if other or missing is not None else 3] * 3
 
 
+@pytest.mark.parametrize("last", ["malformed", "absent", "same"])
+def test_reconstruction_distinguishes_malformed_and_missing_issuer_types(tmp_path, last):
+    from isotome_core.errors import error_code
+    from isotome_core.volume_manager import VolumeBuildError, VolumeManager
+    from isotome_core.volume_view import validate_volume_series
+
+    files = [tmp_path / str(z) for z in range(3)]
+    for z, path in enumerate(files):
+        ds = stamp(path, z)
+    if last == "malformed":
+        del ds.IssuerOfPatientIDQualifiersSequence[0].UniversalEntityIDType
+    elif last == "absent":
+        del ds.IssuerOfPatientIDQualifiersSequence
+    ds.save_as(files[-1], enforce_file_format=True)
+    series, = scan(files).series
+    assert len(series.instances) == 3
+    for call in (validate_volume_series, VolumeManager.validate_reconstruction_grid, VolumeManager().get_or_build):
+        if last != "malformed":
+            call(series)
+        else:
+            with pytest.raises((ValueError, VolumeBuildError)) as caught:
+                call(series)
+            assert error_code(caught.value) == "import.invalidPatientAuthority"
+
+
 @pytest.mark.parametrize("field", ["AssigningJurisdictionCodeSequence", "AssigningAgencyOrDepartmentCodeSequence"])
 def test_scope_uses_coded_identity_not_labels_or_facility(tmp_path, field):
     ds = stamp(tmp_path / "a", 0)
@@ -87,10 +144,10 @@ def test_scope_uses_coded_identity_not_labels_or_facility(tmp_path, field):
     code = pydicom.Dataset()
     code.CodeValue, code.CodingSchemeDesignator, code.CodeMeaning = "A", "99TEST", "First"
     setattr(q, field, [code])
+    ds.TypeOfPatientID = "TEXT"
     initial = patient_id_scope(ds)
     q.AssigningFacilitySequence = [pydicom.Dataset()]
     code.CodeMeaning = "Translated"
-    ds.TypeOfPatientID = "TEXT"
     assert patient_id_scope(ds) == initial
     code.CodeValue = "B"
     assert patient_id_scope(ds) != initial
