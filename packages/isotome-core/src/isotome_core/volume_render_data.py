@@ -135,14 +135,59 @@ def _replace_padding(pixels, finite, fill, mask=None):
     return output
 
 
-def _fusion_blocks(pixels, finite):
-    """Keep range checks interruptible even across long runs of padding."""
-    flat, valid = pixels.reshape(-1), finite.reshape(-1)
+def fusion_padding_parameters(pixels, padding, *, finite=None):
+    """Return the source CT range and fusion fill (None for an unpadded grid).
+
+    Input is a contiguous float32 grid. A native texture can reuse its finite
+    mask. A reduced preview needs only one block of scratch space. Both paths
+    ignore nonfinite voxels, including infinities, for the CT range.
+    """
+    flat = pixels.reshape(-1)
+    known = finite.reshape(-1) if finite is not None else None
+    low, high = np.float32(np.inf), np.float32(-np.inf)
+    found = padded = False
     for start in range(0, flat.size, _CHECK_BLOCK):
         check_render_cancelled()
-        block = slice(start, start + _CHECK_BLOCK)
-        if valid[block].any():
-            yield flat[block], valid[block]
+        sl = slice(start, start + _CHECK_BLOCK)
+        block = flat[sl]
+        if padding == "pet":
+            valid = known[sl] if known is not None else np.isfinite(block)
+            found = found or valid.any()
+            padded = padded or not valid.all()
+            if padded and found:
+                return None, 0.
+            continue
+
+        a, b = block.min(), block.max()
+        if np.isfinite(a) and np.isfinite(b):
+            low, high = min(low, a), max(high, b)
+            continue
+        padded = True
+        # DICOM padding is NaN. Unmasked reductions avoid two slow masked
+        # passes on every such block. Infinities must still be excluded.
+        a = np.fmin.reduce(block, initial=low)
+        b = np.fmax.reduce(block, initial=high)
+        if np.isfinite(a) and np.isfinite(b):
+            low, high = a, b
+        else:
+            valid = known[sl] if known is not None else np.isfinite(block)
+            low = np.min(block, where=valid, initial=low)
+            high = np.max(block, where=valid, initial=high)
+    if padding == "pet" and found:
+        return None, None
+    if not np.isfinite(low):
+        raise ValueError(_msg('text.0017'))
+    bounds = float(low), float(high)
+    if not padded:
+        return bounds, None
+    # Fusion has no independent mask input for each layer. Reserve a distinct
+    # scalar below every real CT value, even after float32 rounding.
+    if low == np.finfo(np.float32).min:
+        raise ValueError(_msg('text.0017'))
+    fill = np.float32(min(-4096., float(low)-1))
+    if fill >= low:
+        fill = np.nextafter(low, np.float32(-np.inf))
+    return bounds, fill
 
 
 def prepare_volume_data(volume, padding="mr", *, masked=False):
@@ -157,27 +202,8 @@ def prepare_volume_data(volume, padding="mr", *, masked=False):
     if finite is None:
         return PreparedVolumeData(pixels)
     if padding in ("ct", "pet") and not masked:
-        blocks = _fusion_blocks(pixels, finite)
-        if padding == "pet":
-            if next(blocks, None) is None:
-                raise ValueError(_msg('text.0017'))
-            return PreparedVolumeData(_replace_padding(pixels, finite, 0.))
-        # Fusion has no independent mask input for each layer. Reserve one
-        # distinct scalar below all real CT values, even after float32 rounding.
-        low, high = np.float32(np.inf), np.float32(-np.inf)
-        for block, valid in blocks:
-            if valid.all():
-                low, high = min(low, block.min()), max(high, block.max())
-            else:
-                low = np.min(block, where=valid, initial=low)
-                high = np.max(block, where=valid, initial=high)
-        if not np.isfinite(low) or low == np.finfo(np.float32).min:
-            raise ValueError(_msg('text.0017'))
-        fill = np.float32(min(-4096., float(low)-1))
-        if fill >= low:
-            fill = np.nextafter(low, np.float32(-np.inf))
-        pixels = _replace_padding(pixels, finite, fill)
-        return PreparedVolumeData(pixels, valid_range=(float(low), float(high)))
+        bounds, fill = fusion_padding_parameters(pixels, padding, finite=finite)
+        return PreparedVolumeData(_replace_padding(pixels, finite, fill), valid_range=bounds)
     low, high, fill = masked_padding_parameters(volume, pixels, padding)
     mask = empty_voxel_grid(finite.shape, dtype=np.uint8)
     pixels = _replace_padding(pixels, finite, fill, mask)
