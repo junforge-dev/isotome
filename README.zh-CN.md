@@ -63,6 +63,10 @@ DIMSE C-GET 为经典 CT、MR 分别保留常规传输语法和三种独立的 H
 
 每项检查分别核对患者编号、本地签发机构及可用的[机构限定信息](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.15.html)。任一侧缺少患者编号时，姓名明确冲突也会中止导入。缺失字段无法证明身份。请在内存中保留选中记录，避免将患者信息写入日志。
 
+## 匿名 DICOM 副本
+
+[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) 会在更改标签前核对未压缩像素的长度、RLE 各段、帧索引和 JPEG 系列的附加信息。遇到 `export.pixelLength` 或 `export.compressedMetadata` 时，调用方应停止发布并丢弃本批暂存副本。旧文件的全零补齐可保留。该检查无法识别像素内的文字或人物特征，分享前仍需人工核对。[测试](tests/test_anonymous_pixel_bounds.py)
+
 ## 安装与集成
 
 0.2.1 工作区包括 HTJ2K 解码、全体有效像素参与的 MR 自动调窗和 Stack 灰阶查找表契约。下方安装示例使用已有的 v0.1.0 标签。发布前验证 0.2.1 时，把三个包的 `tag` 同时换成 `rev` 并填写同一份经过验证的 Git 提交。使用 pip 时也将 URL 中的 `v0.1.0` 替换为该提交。

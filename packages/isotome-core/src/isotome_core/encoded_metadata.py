@@ -1,15 +1,18 @@
-"""Reject side metadata before copying encoded pixels into a de-identified DICOM.
+"""Reject side metadata before copying pixels into a de-identified DICOM.
 
-This is a marker check, not a decoder or detection of text in the image. It
-does not run when rendering pixels to a new image without the original stream.
+Check the declared native extent, RLE planes and JPEG markers. This does
+not detect text in the image. Rendering into a new image does not copy
+the original stream.
 """
 from __future__ import annotations
 
 import re
-from struct import error as StructError
+from itertools import pairwise
+from struct import Struct, error as StructError
 
 from pydicom import uid
-from pydicom.encaps import generate_frames
+from pydicom.encaps import generate_fragmented_frames
+from pydicom.pixels.utils import get_expected_length
 
 from isotome_core.errors import IsotomeValueError
 
@@ -109,28 +112,136 @@ def _jpeg2000(data: bytes) -> bool:
     return False
 
 
+def _native(dataset, syntax) -> bool:
+    # PS3.5 8.1.1: frame bits are concatenated before padding the field.
+    # The pydicom calculation also handles subsampled YBR_FULL_422.
+    if "ExtendedOffsetTable" in dataset or "ExtendedOffsetTableLengths" in dataset:
+        return False
+    data = dataset.PixelData
+    size = get_expected_length(dataset)
+    if size <= 0 or len(data) < size:
+        return False
+    if len(data) == size:
+        return True
+    # Big endian OW pairs put the last 8-bit sample after the pad byte.
+    if size % 2 and syntax == uid.ExplicitVRBigEndian and dataset["PixelData"].VR == "OW":
+        if data[size - 1]:
+            return False
+        size += 1
+    # Accept old zero-filled buffers. Never copy an unverified tail, or
+    # silently reinterpret it as a frame by modifying NumberOfFrames.
+    return data.count(b"\0", size) == len(data) - size
+
+
+_RLE_HEADER = Struct("<16I")
+
+
+def _rle(data: bytes, samples: int, segments: int) -> bool:
+    # PS3.5 G.5: one 64-byte header, followed by a segment per byte plane.
+    offsets = _RLE_HEADER.unpack_from(data)
+    if (not 1 <= segments <= 15 or offsets[0] != segments or offsets[1] != _RLE_HEADER.size
+            or any(offsets[segments + 1:]) or samples <= 0):
+        return False
+    starts = offsets[1:segments + 1] + (len(data),)
+    for pos, end in pairwise(starts):
+        if end <= pos or end > len(data) or end % 2:
+            return False
+        # G.3: count the output of literal and repeat runs without allocating
+        # decoded pixels. A decoder may stop after the last expected sample.
+        remaining = samples
+        while pos < end and remaining > 0:
+            prefix = data[pos]
+            if prefix < 128:
+                remaining -= prefix + 1
+                pos += prefix + 2
+            elif prefix > 128:
+                remaining -= 257 - prefix
+                pos += 2
+            else:
+                return False
+        if remaining or pos > end:
+            return False
+        if pos < end and (end - pos != 1 or data[pos] != 0):
+            return False
+    return True
+
+
+_U32 = Struct("<I")
+_U64 = Struct("<Q")
+
+
+def _frames(dataset, expected: int):
+    # Decoders need not read every offset. The exported object retains the
+    # tables, so account for every byte against the actual fragment layout.
+    # PS3.5 A.4 and PS3.3 C.7.6.3.1.8.
+    data = dataset.PixelData
+    basic_size, = _U32.unpack_from(data, 4)
+    if expected < 1 or basic_size not in (0, 4 * expected):
+        raise ValueError
+    extended = "ExtendedOffsetTable" in dataset or "ExtendedOffsetTableLengths" in dataset
+    if extended:
+        offsets = dataset.ExtendedOffsetTable
+        lengths = dataset.ExtendedOffsetTableLengths
+        if basic_size or len(offsets) != expected * 8 or len(lengths) != expected * 8:
+            raise ValueError
+
+    base = 8 + basic_size
+    pos = base
+    frames = generate_fragmented_frames(data, number_of_frames=expected)
+    for i, fragments in enumerate(frames):
+        if not fragments or i >= expected:
+            raise ValueError
+        if basic_size and _U32.unpack_from(data, 8 + 4 * i)[0] != pos - base:
+            raise ValueError
+        if extended:
+            if len(fragments) != 1 or _U64.unpack_from(offsets, 8 * i)[0] != pos - base:
+                raise ValueError
+            length, = _U64.unpack_from(lengths, 8 * i)
+            if length + length % 2 != len(fragments[0]):
+                raise ValueError
+        for fragment in fragments:
+            size = len(fragment)
+            if size < 2 or size % 2 or size != _U32.unpack_from(data, pos + 4)[0]:
+                raise ValueError
+            pos += 8 + size
+        yield b"".join(fragments)
+    if pos != len(data):
+        raise ValueError
+
+
 def check_encoded_metadata(dataset) -> None:
     if "PixelData" not in dataset:
         return
     syntax = dataset.file_meta.TransferSyntaxUID
-    if syntax in uid.UncompressedTransferSyntaxes or syntax == uid.RLELossless:
-        return
-    if syntax in uid.JPEGTransferSyntaxes or syntax in uid.JPEGLSTransferSyntaxes:
-        check = _jpeg
-    elif syntax in uid.JPEG2000TransferSyntaxes:
-        check = _jpeg2000
-    else:
-        raise IsotomeValueError("export.compressedMetadata")
+    if syntax in uid.UncompressedTransferSyntaxes:
+        try:
+            if _native(dataset, syntax):
+                return
+        except (AttributeError, ValueError, TypeError, IndexError, OverflowError):
+            pass
+        raise IsotomeValueError("export.pixelLength")
     try:
+        if syntax == uid.RLELossless:
+            samples = int(dataset.Rows) * int(dataset.Columns)
+            segments = int(dataset.SamplesPerPixel) * (int(dataset.BitsAllocated) // 8)
+
+            def check(frame):
+                return _rle(frame, samples, segments)
+        elif syntax in uid.JPEGTransferSyntaxes or syntax in uid.JPEGLSTransferSyntaxes:
+            check = _jpeg
+        elif syntax in uid.JPEG2000TransferSyntaxes:
+            check = _jpeg2000
+        else:
+            raise ValueError
         expected = int(dataset.get("NumberOfFrames", 1))
         count = 0
         # Traverse all fragments, including frames beyond a malformed index.
-        for frame in generate_frames(dataset.PixelData, number_of_frames=expected):
+        for frame in _frames(dataset, expected):
             count += 1
-            if count > expected or not check(frame):
+            if not check(frame):
                 raise ValueError
-        if count == expected and count:
+        if count == expected:
             return
-    except (ValueError, TypeError, IndexError, OverflowError, StructError):
+    except (AttributeError, ValueError, TypeError, IndexError, OverflowError, StructError):
         pass
     raise IsotomeValueError("export.compressedMetadata")

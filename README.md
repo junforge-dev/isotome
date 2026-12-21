@@ -63,6 +63,10 @@ Pass the row selected from `client.studies(...)` as `selected_study` to [import_
 
 Patient ID, local issuer and available [issuer qualifiers](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.15.html) are checked per study. If either patient ID is missing, a conflicting name can stop the transfer. Absent fields cannot verify identity. Keep the selected record in memory and avoid logging patient data.
 
+## Anonymous DICOM copies
+
+[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) checks the native pixel length, RLE segments, frame indexes and JPEG metadata before changing any tags. If it raises `export.pixelLength` or `export.compressedMetadata`, stop the export and discard the staged batch. Legacy zero padding is accepted. Review the pixels for visible text and recognizable features before sharing. [Tests](tests/test_anonymous_pixel_bounds.py)
+
 ## Installation
 
 The 0.2.1 workspace includes HTJ2K decoding, exact MR automatic windows and the Stack grayscale LUT contract. The examples below reference the existing v0.1.0 tag. To test 0.2.1 before publication, replace each `tag` with `rev` and the same verified Git commit for all three packages. In the pip URL replace `v0.1.0` with that commit.
