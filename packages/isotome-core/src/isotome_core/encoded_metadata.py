@@ -112,15 +112,25 @@ def _jpeg2000(data: bytes) -> bool:
     return False
 
 
-def _native(dataset, syntax) -> bool:
+_FLOAT_BITS = {"FloatPixelData": 32, "DoubleFloatPixelData": 64}
+
+
+def _native(dataset, syntax, field) -> bool:
     # PS3.5 8.1.1: frame bits are concatenated before padding the field.
     # The pydicom calculation also handles subsampled YBR_FULL_422.
-    if "ExtendedOffsetTable" in dataset or "ExtendedOffsetTableLengths" in dataset:
+    if ("ExtendedOffsetTable" in dataset or "ExtendedOffsetTableLengths" in dataset
+            or int(dataset.get("NumberOfFrames", 1)) < 1):
         return False
-    data = dataset.PixelData
+    data = dataset[field].value
     size = get_expected_length(dataset)
     if size <= 0 or len(data) < size:
         return False
+    if field in _FLOAT_BITS:
+        # OF and OD are already word-aligned. No spare bytes or integer
+        # layout fields are needed to represent these native samples.
+        return (dataset.BitsAllocated == _FLOAT_BITS[field] and dataset.SamplesPerPixel == 1
+                and len(data) == size
+                and not any(key in dataset for key in ("BitsStored", "HighBit", "PixelRepresentation")))
     if len(data) == size:
         return True
     # Big endian OW pairs put the last 8-bit sample after the pad byte.
@@ -210,12 +220,15 @@ def _frames(dataset, expected: int):
 
 
 def check_encoded_metadata(dataset) -> None:
-    if "PixelData" not in dataset:
+    fields = [key for key in ("PixelData", *_FLOAT_BITS) if key in dataset]
+    if not fields:
         return
     syntax = dataset.file_meta.TransferSyntaxUID
+    if len(fields) > 1 or (fields[0] in _FLOAT_BITS and syntax not in uid.UncompressedTransferSyntaxes):
+        raise IsotomeValueError("export.pixelLength")
     if syntax in uid.UncompressedTransferSyntaxes:
         try:
-            if _native(dataset, syntax):
+            if _native(dataset, syntax, fields[0]):
                 return
         except (AttributeError, ValueError, TypeError, IndexError, OverflowError):
             pass

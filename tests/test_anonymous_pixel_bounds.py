@@ -142,3 +142,34 @@ def test_encapsulated_frame_index_is_also_copied_to_output(tmp_path, case):
         else:
             ds.ExtendedOffsetTable += _MARKER
     _reject(ds)
+
+
+@pytest.mark.parametrize("keyword,bits", [("FloatPixelData", 32), ("DoubleFloatPixelData", 64)])
+@pytest.mark.parametrize("case", ["tail", "mixed", "both_float", "wrong_bits", "compressed", "valid"])
+def test_floating_point_payload_must_be_the_only_complete_native_image(tmp_path, keyword, bits, case):
+    ds = pydicom.dcmread(write_ct(tmp_path / "float", 0))
+    if case != "mixed":
+        del ds.PixelData
+        ds.BitsAllocated = bits if case != "wrong_bits" else 16
+        for key in ("PixelRepresentation", "BitsStored", "HighBit"):
+            del ds[key]
+    samples = np.arange(16, dtype="<f4" if bits == 32 else "<f8")
+    data = samples.tobytes()
+    if case in ("tail", "mixed"):
+        data += _MARKER
+    if case == "both_float":
+        second = "DoubleFloatPixelData" if bits == 32 else "FloatPixelData"
+        setattr(ds, second, _MARKER)
+    if case == "compressed":
+        ds.file_meta.TransferSyntaxUID = uid.RLELossless
+    setattr(ds, keyword, data)
+    if case == "valid":
+        output = Anonymizer().apply(ds)
+        assert getattr(output, keyword) == data
+        np.testing.assert_array_equal(output.pixel_array, samples.reshape(4, 4))
+        return
+    owner = ds.PatientID
+    with pytest.raises(IsotomeValueError) as exc:
+        Anonymizer().apply(ds)
+    assert exc.value.code == "export.pixelLength" and _MARKER.decode() not in str(exc.value)
+    assert "PatientIdentityRemoved" not in ds and ds.PatientID == owner and getattr(ds, keyword) == data
