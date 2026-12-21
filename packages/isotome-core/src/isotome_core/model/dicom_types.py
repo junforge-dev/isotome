@@ -130,6 +130,9 @@ class InstanceDisplayMeta:
     voi_lut_function: str = "LINEAR_EXACT"
     continuous_width_limit: float | None = None
     voi_lut: VoiLut | None = None
+    # A positive (0028,2110) declaration on a contributing source object.
+    # False does not prove the pixels have always been lossless.
+    lossy_history: bool = False
 
     def grayscale_inverted(self, manual: bool = False) -> bool:
         """Combine source grayscale polarity and the user's display inversion once."""

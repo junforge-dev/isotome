@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 _HEADER_ONLY_BYTES = 4 * 1024 * 1024
 
 
+def has_lossy_history(dataset) -> bool:
+    """PS3.3 C.7.6.1.1.5 applies to the whole instance, even after transcoding."""
+    return getattr(dataset, "LossyImageCompression", None) == "01"
+
+
 def _first_value(value: Any) -> Any:
     from pydicom.multival import MultiValue
     if isinstance(value, (MultiValue, list, tuple)):
@@ -1034,6 +1039,7 @@ class DicomLoader:
         if str(getattr(dataset, "Modality", "")).upper() == "PT":
             window, function = None, "LINEAR_EXACT"
         return InstanceDisplayMeta(
+            lossy_history=has_lossy_history(dataset),
             voi_lut_function=function,
             voi_lut=source_voi_lut(dataset),
             continuous_width_limit=_continuous_width_limit(dataset, window),

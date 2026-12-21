@@ -12,7 +12,7 @@ import numpy as np
 
 from isotome_core.ct import ct_volume_domain, volume_domain
 from isotome_core.pixel_calibration import invalid_pet_mr_rescale
-from isotome_core.dicom_loader import DicomLoader, source_voi
+from isotome_core.dicom_loader import DicomLoader, has_lossy_history, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.source_identity import FileRevision, check_source_revision, file_revision
 from isotome_core.pet_grid import PetGridPlan, plan_pet_grid, resample_pet_planes
@@ -519,11 +519,13 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     nonempty_pet_metas: list[PixelValueMeta] = []
     unit_windows = None
     representative_meta: InstanceDisplayMeta | None = None
+    lossy_history = False
 
     for index, instance in enumerate(instances):
         check_render_cancelled()
         dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index,
                                                      expected_instance=instance)
+        lossy_history = lossy_history or has_lossy_history(dataset)
 
         if invalid_pet_mr_rescale(dataset):
             raise VolumeBuildError(_msg("pixel.invalidRescale"))
@@ -677,6 +679,8 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
         default_window = automatic_mr_window(volume_pixels)
     if default_window is None or representative_meta is None:
         raise VolumeBuildError("Could not determine the volume display metadata")
+    if lossy_history and not representative_meta.lossy_history:
+        representative_meta = replace(representative_meta, lossy_history=True)
     return _VolumeFrames(volume_pixels, source_pixels, value_meta, source_meta,
                          default_window, representative_meta, unit_windows, mr_windows)
 

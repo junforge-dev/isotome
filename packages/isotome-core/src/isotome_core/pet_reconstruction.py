@@ -183,7 +183,8 @@ class PetReconstructor:
                 image = self._cached(content_key, lambda: pet_gray if request.pet_color_map == "grayscale" else pet_rgb(pet_gray, request.pet_color_map))
             frames.append(MprRenderResult(response_id=request.request_id, viewport_id=viewport_id,
                 series_uid=volume.series_uid, view_type=plane, image=image, modality_pixel=pixels,
-                frame_meta=self._meta(volume, ref_slice, window, request.ct_inverted if role == "ct" else False), mpr_frame=state.frame,
+                frame_meta=self._meta(volume, ref_slice, window, request.ct_inverted if role == "ct" else False,
+                                      fusion_ct=ct if role == "fusion" else None), mpr_frame=state.frame,
                 plane_geometry=geometry, mpr_view_grids=state.view_grids, content_key=content_key,
                 volume=ct if role == "ct" else transformed_pet))
         return PetBatchRenderResult(response_id=request.request_id, viewport_id=request.viewport_id,
@@ -192,11 +193,13 @@ class PetReconstructor:
             ct_samples=ct_samples, warning=warning, request=request)
 
     @staticmethod
-    def _meta(volume, sampled, window, inverted=False):
+    def _meta(volume, sampled, window, inverted=False, *, fusion_ct=None):
         g = sampled.geometry
         spacing = PixelSpacing(g.row_spacing, g.column_spacing)
         # A reformatted plane or MIP has no single source instance or frame.
         instance = replace(volume.representative_instance_meta, sop_instance_uid=None,
+                           lossy_history=(volume.representative_instance_meta.lossy_history or
+                                          (fusion_ct is not None and fusion_ct.representative_instance_meta.lossy_history)),
                            instance_number=None, frame_index=None, slice_location=None,
                            rows=g.rows, columns=g.columns, pixel_spacing=(g.row_spacing, g.column_spacing),
                            image_position=g.image_origin_patient)

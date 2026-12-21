@@ -14,9 +14,39 @@ from isotome_core import pixel_codecs as codecs
 from isotome_core.codec_check import htj2k_sample
 from isotome_core.dicom_loader import DicomLoader
 from isotome_pacs.dicomweb import render_dicom_thumbnail_array
+from tests.test_source_integrity import scan, write_ct
 
 DATA = Path(__file__).parent / "htj2k"
 RAMP = np.arange(4096, dtype=np.uint16).reshape(64, 64)
+
+
+@pytest.mark.parametrize("syntax,flag,expected", [
+    (HTJ2K, "01", True), (HTJ2K, "00", False), (HTJ2K, None, False),
+    (HTJ2KLossless, "01", True), (HTJ2KLosslessRPCL, "01", True),
+])
+def test_lossy_history_is_explicit_and_independent_of_transfer_syntax(syntax, flag, expected):
+    ds = htj2k_sample(syntax)
+    if flag is None:
+        del ds.LossyImageCompression
+    else:
+        ds.LossyImageCompression = flag
+    assert DicomLoader.extract_instance_meta(ds).lossy_history is expected
+    ds.decompress(generate_instance_uid=False)
+    assert DicomLoader.extract_instance_meta(ds).lossy_history is expected
+
+
+@pytest.mark.parametrize("marked", [None, 0, 1, 2])
+def test_volume_history_covers_all_contributors_not_only_the_window_source(tmp_path, marked):
+    from isotome_core.volume_manager import VolumeManager
+    files = [write_ct(tmp_path / f"{z}.dcm", z) for z in range(3)]
+    for z, path in enumerate(files):
+        ds = pydicom.dcmread(path)
+        ds.LossyImageCompression = "01" if z == marked else "00"
+        ds.WindowCenter, ds.WindowWidth = 40, 400
+        ds.save_as(path, enforce_file_format=True)
+    volume = VolumeManager().get_or_build(scan(files).series[0])
+    assert volume.representative_instance_meta.lossy_history is (marked is not None)
+    np.testing.assert_array_equal(volume.modality_pixels, 123)
 
 
 @pytest.mark.parametrize("syntax", (HTJ2KLossless, HTJ2KLosslessRPCL, HTJ2K))
