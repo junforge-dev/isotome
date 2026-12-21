@@ -25,6 +25,7 @@ from isotome_core.model import (
     PixelSpacing,
 )
 from isotome_core.errors import IsotomeValueError
+from isotome_core.header_recovery import coalesce_observations, matches_header, observe_header
 from isotome_core.source_identity import (
     SourceFrameIndex, file_revision, require_consistent_series, require_unique_series_studies,
 )
@@ -356,16 +357,21 @@ def _failed_source_key(path, revision):
     return sha256(repr(revision).encode()).hexdigest()
 
 
-def _header_failure(dataset, errors):
+def _header_failure(dataset, errors, *, observation=None):
     # Only re-read individual identity fields from the in-memory header. A
     # broken tag must not leak its payload, name or path into an error message.
-    def uid(source, name):
+    def read(source, name):
         try:
-            value = source.get(name) if source is not None else None
+            return source.get(name) if source is not None else None
+        except IsotomeValueError:
+            raise
         except errors as exc:
             if isinstance(exc, OSError) and _system_failure(exc):
                 raise
-            return ""
+            return None
+
+    def uid(source, name):
+        value = read(source, name)
         if not isinstance(value, str) or len(value) > 128:
             return ""
         value = value.strip()
@@ -377,7 +383,10 @@ def _header_failure(dataset, errors):
     group = uid(dataset, "StudyInstanceUID"), series
     sop = uid(dataset, "SOPInstanceUID")
     media = uid(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID")
-    return _UnreadableHeader(group, (sop or media, media or sop))
+    failure = _UnreadableHeader(group, (sop or media, media or sop))
+    if observation is not None:
+        failure.observation = observe_header(observation(), lambda name: read(dataset, name))
+    return failure
 
 
 def _system_failure(exc):
@@ -431,9 +440,8 @@ def _read_frames(file_path, *, validate_payload=None):
         if isinstance(exc, OSError) and _system_failure(exc):
             raise
         # A concurrent rewrite can also present as a malformed header.
-        failure = _header_failure(dataset, errors)
-        if failure.group and validate_payload is None:
-            failure.observation = _failed_source_key(file_path, revision)
+        observation = (lambda: _failed_source_key(file_path, revision)) if validate_payload is None else None
+        failure = _header_failure(dataset, errors, observation=observation)
         _verify_scan_revision(file_path, revision)
         raise failure from exc
 
@@ -1028,7 +1036,7 @@ def _matches_expected_phase_count(
     )
 
 
-def series_gaps(group, unreadable, evidence):
+def series_gaps(group, unreadable, evidence, instances=()):
     """Resolve damaged siblings for one original series, including a lost study UID."""
     if not unreadable:
         return (), ()
@@ -1037,6 +1045,7 @@ def series_gaps(group, unreadable, evidence):
     if not missing:
         return (), ()
     observations = {entry for key in groups for entry in evidence.get(key, ())} if evidence else set()
+    observations = coalesce_observations(observations)
     # Split display series and retries can repeat one observation. Different
     # observations under one UID pair must survive a single-file replacement.
     if len({(a, b) for a, b, _ in observations}) < len(observations):
@@ -1045,6 +1054,27 @@ def series_gaps(group, unreadable, evidence):
         # This series requires a fresh scan anyway. Do not accumulate a
         # growing history of failures on further retries.
         observations.clear()
+    elif observations:
+        # A verified replacement may coexist with the same damaged member in
+        # a retained ZIP. A different failure, even at the same position, stays.
+        for instance in instances:
+            if not (stamp := instance.repaired_observation):
+                continue
+            pair = instance.file_identity[:2]
+            entry = (*pair, stamp)
+            if entry not in observations or not matches_header(instance, stamp):
+                continue
+            # The replacement may have disappeared or been overwritten with
+            # the original damage since its approval. Check only exact retries.
+            try:
+                if instance.source_revision != file_revision(instance.path):
+                    continue
+            except OSError as exc:
+                if _system_failure(exc):
+                    raise
+                continue
+            missing.discard(pair)
+            observations.remove(entry)
     return tuple(sorted(missing)), tuple(sorted(observations))
 
 
@@ -1060,7 +1090,7 @@ def _build_series_from_map(
         require_consistent_series(instances)
     series = []
     for group, instances in series_map.items():
-        missing, observations = series_gaps(group, unreadable, evidence)
+        missing, observations = series_gaps(group, unreadable, evidence, instances)
         if any(i.image_facts for i in instances):
             records = [_build_series_record(instances)]
         elif instances[0].modality.upper() == "CT":
@@ -1146,7 +1176,8 @@ class DicomFolderScanner:
                 unreadable_file_count += 1
                 if failure.group:
                     identities = unreadable[failure.group]
-                    if failure.identity in identities:
+                    if failure.identity in identities and (not failure.observation
+                            or (*failure.identity, failure.observation) not in evidence[failure.group]):
                         # Two damaged sources can reuse both UIDs. No subsequent
                         # single file can prove both gaps were repaired.
                         identities.add(("", ""))

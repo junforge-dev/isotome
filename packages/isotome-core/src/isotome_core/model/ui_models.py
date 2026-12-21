@@ -115,6 +115,9 @@ class DicomInstanceMeta:
     # CT, MR and PT that do not use the presentation-only ImageFacts model.
     burned_in_annotation: str = ""
     recognizable_visual_features: bool = False
+    # Only the accepted source of a verified repair can account for a later
+    # reread of that damaged file. This is not a change to the image itself.
+    repaired_observation: str = field(default="", repr=False, compare=False)
 
     @property
     def file_identity(self) -> tuple[str, ...]:

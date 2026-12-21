@@ -254,6 +254,110 @@ def test_two_damaged_sources_with_identical_uids_are_not_repaired_by_one_file(tm
     assert fixed.unreadable_instances
 
 
+@pytest.mark.parametrize("changed", [
+    {"ImagePositionPatient": [0, 0, 4]}, {"InstanceNumber": 3},
+    {"ImageOrientationPatient": [0, 1, 0, -1, 0, 0]}, {"FrameOfReferenceUID": "2.25.999"},
+    {"TemporalPositionIdentifier": 2}, {"InstanceNumber": None},
+])
+def test_reused_uids_cannot_override_a_readable_field_of_a_broken_header(tmp_path, changed):
+    from isotome_core.volume_manager import VolumeBuildError, VolumeManager
+
+    # A wrong slice at z=4 would produce a regular volume at double spacing.
+    outer = [write_ct(tmp_path / str(z), z) for z in (0, 4)]
+    missing = write_ct(tmp_path / "damaged", 1)
+    ds = pydicom.dcmread(missing)
+    ds.TemporalPositionIdentifier = 1
+    ds.save_as(missing, enforce_file_format=True)
+    damage(missing, "vr")
+    base, = scan([*outer, missing]).series
+    other = tmp_path / "reused"
+    ds.update(changed)
+    ds.save_as(other, enforce_file_format=True)
+    updated, = merge_import_snapshot(scan([other]), {base.series_instance_uid: base}).series
+    assert updated.unreadable_instances == base.unreadable_instances
+    with pytest.raises(VolumeBuildError) as error:
+        VolumeManager().get_or_build(updated)
+    assert error.value.args[0].key == "import.incompleteSeries"
+
+
+def test_two_identical_broken_copies_repair_once_but_still_count_two_failures(tmp_path):
+    good = write_ct(tmp_path / "good", 0)
+    original = write_ct(tmp_path / "original", 1)
+    damaged = damage(shutil.copyfile(original, tmp_path / "first"), "vr")
+    duplicate = shutil.copyfile(damaged, tmp_path / "second")
+    batch = scan([good, damaged, duplicate])
+    assert batch.unreadable_file_count == 2
+    base, = batch.series
+    repaired, = merge_import_snapshot(scan([original]), {base.series_instance_uid: base}).series
+    assert not repaired.unreadable_instances
+    # Another scan of the exact original damage must not invalidate its verified replacement.
+    retry = merge_import_snapshot(scan([good, damaged]), {base.series_instance_uid: repaired})
+    assert not retry.series[0].unreadable_instances
+    # A different damaged file with the same UIDs and geometry remains a gap.
+    duplicate.write_bytes(damaged.read_bytes() + b"\x00\x00")
+    changed = merge_import_snapshot(scan([duplicate]), {base.series_instance_uid: repaired})
+    assert changed.series[0].unreadable_instances
+
+
+def test_good_and_damaged_in_one_scan_do_not_prove_a_repair(tmp_path):
+    good = write_ct(tmp_path / "good", 1)
+    damaged = damage(shutil.copyfile(good, tmp_path / "failed"), "vr")
+    base, = scan([good, damaged]).series
+    assert base.unreadable_instances
+    repeated, = merge_import_snapshot(scan([good]), {base.series_instance_uid: base}).series
+    assert repeated.unreadable_instances
+
+
+def test_two_new_readable_candidates_with_same_uid_cannot_repair_by_position_alone(tmp_path):
+    original = write_ct(tmp_path / "original", 1)
+    damaged = damage(shutil.copyfile(original, tmp_path / "failed"), "vr")
+    base, = scan([write_ct(tmp_path / "first", 0), damaged]).series
+    duplicate = tmp_path / "other"
+    ds = pydicom.dcmread(original)
+    ds.ImagePositionPatient = [0, 0, 4]
+    ds.save_as(duplicate, enforce_file_format=True)
+    merged, = merge_import_snapshot(scan([original, duplicate]), {base.series_instance_uid: base}).series
+    assert len(merged.instances) == 3 and merged.unreadable_instances
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_retried_damage_requires_the_replacement_to_still_exist_unchanged(tmp_path, missing):
+    first = write_ct(tmp_path / "first", 0)
+    repaired = write_ct(tmp_path / "repaired", 1)
+    damaged = damage(shutil.copyfile(repaired, tmp_path / "broken"), "vr")
+    base, = scan([first, damaged]).series
+    fixed, = merge_import_snapshot(scan([repaired]), {base.series_instance_uid: base}).series
+    assert not fixed.unreadable_instances
+    if missing:
+        repaired.unlink()
+    else:
+        repaired.write_bytes(damaged.read_bytes())
+    retried = merge_import_snapshot(scan([damaged]), {base.series_instance_uid: fixed})
+    assert retried.series and retried.series[0].unreadable_instances
+
+
+@pytest.mark.parametrize("mode", ["same-position", "no-locator", "other-patient"])
+def test_independent_recovery_requires_consistent_position_and_owner(tmp_path, mode):
+    from isotome_core.series_import import SeriesImportIndex
+
+    path = write_ct(tmp_path / "original", 1)
+    ds = pydicom.dcmread(path)
+    del ds.InstanceNumber
+    if mode == "no-locator":
+        del ds.ImagePositionPatient
+    ds.save_as(path, enforce_file_format=True)
+    damaged = damage(shutil.copyfile(path, tmp_path / "damaged"), "vr")
+    index = SeriesImportIndex()
+    index.accept(scan([damaged]))
+    if mode == "other-patient":
+        ds.PatientID = "B"
+    elif mode == "same-position":
+        ds.ImagePositionPatient = ["-0", "0.00", "2.00"]
+    ds.save_as(path, enforce_file_format=True)
+    index.accept(merge_import_snapshot(scan([path]), index))
+    assert bool(index["2.25.15"].unreadable_instances) == (mode != "same-position")
+
+
 @pytest.mark.parametrize('append', [False, True])
 def test_damaged_study_uid_still_limits_only_the_matching_source_series(tmp_path, append):
     paths = [write_ct(tmp_path / f'slice-{z}', z) for z in range(5)]

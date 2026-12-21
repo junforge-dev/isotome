@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import replace
 
 from isotome_core.dicom_scanner import _build_series_from_map, series_gaps
+from isotome_core.header_recovery import coalesce_observations, matches_header
 from isotome_core.source_identity import SourceFrameIndex, require_unique_series_studies
 
 
@@ -37,9 +38,9 @@ class SeriesImportIndex(dict):
         self.pending_sources = frozenset(
             entry for entry in self.pending_sources | snapshot.unreadable_sources
             if entry[:2] not in represented)
-        self.pending_evidence = frozenset(
+        self.pending_evidence = coalesce_observations(frozenset(
             entry for entry in self.pending_evidence | snapshot.unreadable_evidence
-            if entry[:2] not in represented)
+            if entry[:2] not in represented))
 
 
 def _phase_sources(phase):
@@ -188,8 +189,17 @@ def merge_import_snapshot(result, base_series, *, phase_reference_series=None):
         # Only a newly accepted source with an unambiguous identity can repair
         # an earlier failure. A duplicate, UID collision or same-batch failure
         # must not silently clear a missing slice.
-        gaps.difference_update(i.file_identity[:2] for i in groups.get(group, ())
-                               if i.path in new_files and not i.content_digest)
+        stamps = coalesce_observations(previous_evidence[group])
+        by_pair = {(sop, media): stamp for sop, media, stamp in stamps}
+        if ("", "") not in gaps and len(stamps) == len(by_pair):
+            for index, instance in enumerate(groups.get(group, ())):
+                pair = instance.file_identity[:2]
+                if (pair in gaps and instance.path in new_files and not instance.content_digest
+                        and pair not in unreadable.get(group, ())
+                        and pair not in unreadable.get(("", group[1]), ())
+                        and matches_header(instance, by_pair.get(pair))):
+                    gaps.remove(pair)
+                    groups[group][index] = replace(instance, repaired_observation=by_pair[pair])
         evidence[group].update(entry for entry in previous_evidence[group] if entry[:2] in gaps)
         unreadable.setdefault(group, set()).update(gaps)
     # An enhanced object is an existing file only if every incoming frame existed.

@@ -294,6 +294,10 @@ class SourceFrameIndex:
             digest_paths[digest] = path
         frames = files.setdefault(path, {})
         is_new = instance.frame_index not in frames
+        if refresh and not is_new:
+            old = frames[instance.frame_index]
+            if old.repaired_observation and old == instance:
+                instance = replace(instance, repaired_observation=old.repaired_observation)
         if refresh or is_new:
             frames[instance.frame_index] = instance
         return is_new
