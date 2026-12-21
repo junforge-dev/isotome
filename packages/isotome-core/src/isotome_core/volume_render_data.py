@@ -1,5 +1,6 @@
 """CPU-only preparation of native 3D buffers; source voxel values stay intact."""
 from dataclasses import dataclass, field
+from weakref import ref
 
 import numpy as np
 
@@ -17,8 +18,32 @@ class PreparedVolumeData:
     valid_range: tuple[float, float] | None = field(default=None, kw_only=True)
 
 
+class _PixelIdentity:
+    """Identity of a live immutable grid, without retaining the source voxels."""
+
+    __slots__ = ("_ref", "_address")
+
+    def __init__(self, pixels):
+        self._ref = ref(pixels)
+        self._address = id(pixels)
+
+    def __hash__(self):
+        return self._address
+
+    def __eq__(self, other):
+        if self is other:
+            return True
+        if not isinstance(other, _PixelIdentity):
+            return NotImplemented
+        # Padding replacement and downsampling can outlive the input. Its
+        # address may be recycled, and ndarray equality compares voxel values.
+        pixels = self._ref()
+        return pixels is not None and pixels is other._ref()
+
+
 def volume_data_key(volume):
-    return (id(volume.modality_pixels), volume.geometry,
+    """Return a process-local cache key for the prepared texture."""
+    return (_PixelIdentity(volume.modality_pixels), volume.geometry,
             volume.representative_instance_meta.photometric_interpretation,
             volume.representative_instance_meta.mr_parameters is not None)
 
