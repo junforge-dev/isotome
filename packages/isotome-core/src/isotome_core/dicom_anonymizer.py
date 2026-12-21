@@ -13,6 +13,7 @@ from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import UID, PYDICOM_IMPLEMENTATION_UID, generate_uid
 
 from isotome_core.confidentiality_profile import BASIC_PROFILE_ACTIONS
+from isotome_core.encoded_metadata import check_encoded_metadata
 from isotome_core.image_facts import pixel_identity_flag
 from isotome_core.errors import IsotomeValueError
 from isotome_core.patient_identity import PatientEvidence, patient_id_scope
@@ -314,6 +315,7 @@ class Anonymizer:
 
     def apply(self, dataset):
         check_pixel_identity(dataset)
+        check_encoded_metadata(dataset)
         patient_id = self._anonymous_patient(dataset)
         transfer_syntax = dataset.file_meta.TransferSyntaxUID
         self._clean(dataset)
