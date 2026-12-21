@@ -135,8 +135,36 @@ def test_cancelled_restore_can_retry_without_partially_published_data(temporal, 
             packed.expand()
     np.testing.assert_array_equal(packed.expand().modality_pixels, pixels)
 
-    def no_space(*args):
+    def no_space(*args, **kwargs):
         raise MemoryError
 
     monkeypatch.setattr("isotome_core.volume_manager._allocate_volume", no_space)
     assert _CompactCTPhase.try_pack(large, 10, 6*pixels.nbytes) is None
+
+
+def test_compact_grid_storage_survives_only_while_referenced(temporal):
+    import mmap
+    import sys
+    from isotome_core.volume_manager import _CompactCTPhase
+
+    manager = VolumeManager(maximum_cache_bytes=6 * 3 * 16 * 4, compact_ct_phases=True)
+    full = manager.get_or_build(temporal, 1)
+    entry = manager._volumes_by_series_uid[temporal.series_instance_uid, 1]
+    assert isinstance(entry, _CompactCTPhase)
+    for grid in (entry.stored.modality_pixels, entry.expand().modality_pixels):
+        # Many small phase buffers together can consume a whole study budget.
+        # Ordinary single volumes keep their current allocation threshold.
+        if sys.platform == "darwin":
+            assert isinstance(grid.base, mmap.mmap)
+        else:
+            assert grid.flags.owndata
+    assert full.modality_pixels.flags.owndata
+    plane = entry.stored.modality_pixels[:, 1]
+    stored = weakref.ref(entry.stored.modality_pixels)
+    manager.clear_cache()
+    del entry
+    gc.collect()
+    assert stored() is not None and plane[-1, 1] == -81
+    del plane
+    gc.collect()
+    assert stored() is None

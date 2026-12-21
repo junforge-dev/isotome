@@ -73,7 +73,7 @@ class _CompactCTPhase:
     stored: DicomVolume
 
     @classmethod
-    def try_pack(cls, volume, phase_count, budget):
+    def try_pack(cls, volume: DicomVolume, phase_count: int, budget: int) -> _CompactCTPhase | None:
         pixels = volume.modality_pixels
         # Only spend time packing when this can turn a cyclic stream of
         # evictions into a complete study plus one active float32 grid.
@@ -82,7 +82,7 @@ class _CompactCTPhase:
                 or not pixels.nbytes * (phase_count + 2) // 2 <= budget < pixels.nbytes * phase_count):
             return None
         try:
-            packed = _allocate_volume(pixels.shape, np.int16)
+            packed = _allocate_volume(pixels.shape, np.int16, prefer_mapping=True)
             with np.errstate(invalid="ignore", over="ignore"):
                 for a, b in cls._blocks(pixels, packed):
                     b[:] = a
@@ -97,14 +97,14 @@ class _CompactCTPhase:
     @staticmethod
     def _blocks(source, destination):
         a, b = source.reshape(-1), destination.reshape(-1)
-        step = 1 << 20
+        step = 1 << 18  # Check up to one MiB of float32 data at a time.
         for start in range(0, a.size, step):
             check_render_cancelled()
             yield a[start:start + step], b[start:start + step]
 
-    def expand(self):
+    def expand(self) -> DicomVolume:
         stored = self.stored.modality_pixels
-        pixels = _allocate_volume(stored.shape)
+        pixels = _allocate_volume(stored.shape, prefer_mapping=True)
         for a, b in self._blocks(stored, pixels):
             b[:] = a
         return replace(self.stored, modality_pixels=pixels)
