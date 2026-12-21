@@ -311,3 +311,57 @@ def test_fusion_extrema_cover_sparse_and_empty_blocks_without_infinities(monkeyp
     pet = prepare_volume_data(volume(data), "pet")
     np.testing.assert_array_equal(pet.pixels, np.where(np.isfinite(data), data, 0.))
     np.testing.assert_array_equal(data, before)
+
+
+@pytest.mark.parametrize("padding", ["ct", "pet"])
+def test_fusion_preview_checks_range_without_a_full_validity_grid(monkeypatch, padding):
+    import isotome_core.volume_render_data as module
+
+    pixels = np.full((19, 3, 5), -4096., np.float32)
+    pixels[1, 2, 2] = -50000000.
+    pixels[-2, 2, 3] = 6932.
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 17)
+    sizes = []
+    original = np.isfinite
+
+    def measure(data, *args, **kwargs):
+        if isinstance(data, np.ndarray):
+            sizes.append(data.size)
+        return original(data, *args, **kwargs)
+
+    bounds = (-50000000., 6932.) if padding == "ct" else None
+    fill = np.nextafter(np.float32(-50000000), np.float32(-np.inf)) if padding == "ct" else 0.
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "isfinite", measure)
+        assert module.fusion_padding_parameters(pixels, padding) == (bounds, None)
+        pixels.flat[13] = np.inf
+        pixels.flat[47] = -np.inf
+        pixels[-2, 2, 2] = np.nan
+        pixels.flags.writeable = False
+        assert module.fusion_padding_parameters(pixels, padding) == (bounds, fill)
+        assert sizes and max(sizes) <= 17
+    with pytest.raises(ValueError):
+        module.fusion_padding_parameters(np.full_like(pixels, np.nan), padding)
+    if padding == "ct":
+        valid = np.full_like(pixels, np.finfo(np.float32).min)
+        assert module.fusion_padding_parameters(valid, padding)[1] is None
+        valid[-1] = np.nan
+        with pytest.raises(ValueError):
+            module.fusion_padding_parameters(valid, padding)
+
+
+def test_fusion_preview_checks_cancellation_before_each_block(monkeypatch):
+    import isotome_core.volume_render_data as module
+
+    data = np.zeros((3, 5, 4), dtype=np.float32)
+    monkeypatch.setattr(module, "_CHECK_BLOCK", 10)
+    checks = []
+
+    def cancel():
+        checks.append(True)
+        if len(checks) == 4:
+            raise InterruptedError
+
+    monkeypatch.setattr(module, "check_render_cancelled", cancel)
+    with pytest.raises(InterruptedError):
+        module.fusion_padding_parameters(data, "ct")
