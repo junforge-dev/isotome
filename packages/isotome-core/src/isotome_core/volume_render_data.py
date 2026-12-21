@@ -62,11 +62,17 @@ def _finite_mask(pixels: np.ndarray) -> np.ndarray | None:
         check_render_cancelled()
         if np.isfinite(flat[start:start + _CHECK_BLOCK]).all():
             continue
-        # Previous blocks passed. Fill the rest directly into the output mask.
+        # An invalid voxel near either end must not turn the rest of the
+        # scan (or filling the prefix) into one uncancellable operation.
         valid = empty_voxel_grid(pixels.shape, dtype=np.bool_)
         out = valid.reshape(-1)
-        out[:start] = True
-        np.isfinite(flat[start:], out=out[start:])
+        for offset in range(0, flat.size, _CHECK_BLOCK):
+            check_render_cancelled()
+            block = slice(offset, offset + _CHECK_BLOCK)
+            if offset < start:
+                out[block] = True
+            else:
+                np.isfinite(flat[block], out=out[block])
         return valid
     return None
 
@@ -78,6 +84,65 @@ def validate_render_grid(geometry, shape):
     spacing = (geometry.column_spacing, geometry.row_spacing, geometry.slice_spacing)
     if not all(np.isfinite(v) and v > 0 for v in spacing):
         raise ValueError(_msg('text.0016'))
+
+
+def masked_padding_parameters(volume, pixels, padding):
+    """Return the source range and fill before any masked display resampling.
+
+    The caller has already identified padding in a C-order float32 grid. A
+    preview needs the extrema of the entire grid, including skipped planes.
+    """
+    flat = pixels.reshape(-1)
+    low, high = np.inf, -np.inf
+    for start in range(0, flat.size, _CHECK_BLOCK):
+        check_render_cancelled()
+        block = flat[start:start + _CHECK_BLOCK]
+        # Ignore NaNs but retain infinities so invalid inputs fail even if a
+        # preview would have skipped the offending slice.
+        low = float(np.fmin.reduce(block, initial=low))
+        high = float(np.fmax.reduce(block, initial=high))
+    if not (np.isfinite(low) and np.isfinite(high)):
+        raise ValueError(_msg('text.0017'))
+    check_render_cancelled()
+    if padding == "ct":
+        fill = min(-4096., low - 1)
+    elif padding == "pet":
+        fill = 0.
+    elif volume.representative_instance_meta.mr_parameters is not None:
+        fill = high if volume.representative_instance_meta.photometric_interpretation == "MONOCHROME1" else low
+    else:
+        raise ValueError(_msg('text.0017'))
+    return low, high, fill
+
+
+def _replace_padding(pixels, finite, fill, mask=None):
+    """Fill the display copy and optional VTK mask with bounded scratch space."""
+    check_render_cancelled()
+    if pixels.size <= _CHECK_BLOCK:
+        if mask is not None:
+            np.multiply(finite, np.uint8(255), out=mask)
+        return np.where(finite, pixels, np.float32(fill))
+    output = empty_voxel_grid(pixels.shape, dtype=np.float32)
+    data, valid, out = (a.reshape(-1) for a in (pixels, finite, output))
+    encoded = mask.reshape(-1) if mask is not None else None
+    for start in range(0, data.size, _CHECK_BLOCK):
+        check_render_cancelled()
+        block = slice(start, start + _CHECK_BLOCK)
+        out[block] = data[block]
+        np.copyto(out[block], fill, where=~valid[block])
+        if encoded is not None:
+            np.multiply(valid[block], np.uint8(255), out=encoded[block])
+    return output
+
+
+def _fusion_blocks(pixels, finite):
+    """Keep range checks interruptible even across long runs of padding."""
+    flat, valid = pixels.reshape(-1), finite.reshape(-1)
+    for start in range(0, flat.size, _CHECK_BLOCK):
+        check_render_cancelled()
+        block = slice(start, start + _CHECK_BLOCK)
+        if valid[block].any():
+            yield flat[block], valid[block]
 
 
 def prepare_volume_data(volume, padding="mr", *, masked=False):
@@ -92,39 +157,30 @@ def prepare_volume_data(volume, padding="mr", *, masked=False):
     if finite is None:
         return PreparedVolumeData(pixels)
     if padding in ("ct", "pet") and not masked:
+        blocks = _fusion_blocks(pixels, finite)
         if padding == "pet":
-            if not finite.any():
+            if next(blocks, None) is None:
                 raise ValueError(_msg('text.0017'))
-            return PreparedVolumeData(np.where(finite, pixels, np.float32(0)))
+            return PreparedVolumeData(_replace_padding(pixels, finite, 0.))
         # Fusion has no independent mask input for each layer. Reserve one
         # distinct scalar below all real CT values, even after float32 rounding.
-        low = np.min(pixels, where=finite, initial=np.inf)
+        low, high = np.float32(np.inf), np.float32(-np.inf)
+        for block, valid in blocks:
+            if valid.all():
+                low, high = min(low, block.min()), max(high, block.max())
+            else:
+                low = np.min(block, where=valid, initial=low)
+                high = np.max(block, where=valid, initial=high)
         if not np.isfinite(low) or low == np.finfo(np.float32).min:
             raise ValueError(_msg('text.0017'))
         fill = np.float32(min(-4096., float(low)-1))
         if fill >= low:
             fill = np.nextafter(low, np.float32(-np.inf))
-        check_render_cancelled()
-        pixels = np.where(finite, pixels, fill)
-        return PreparedVolumeData(pixels, valid_range=(float(low), float(pixels.max())))
-    # Ignore NaN padding but reject either infinity and all-padding volumes.
-    # Reductions avoid allocating a volume-sized isinf temporary.
-    low = float(np.fmin.reduce(pixels, axis=None, initial=np.inf))
-    high = float(np.fmax.reduce(pixels, axis=None, initial=-np.inf))
-    if not (np.isfinite(low) and np.isfinite(high)):
-        raise ValueError(_msg('text.0017'))
-    check_render_cancelled()
-    if padding == "ct":
-        fill = min(-4096., low - 1)
-    elif padding == "pet":
-        fill = 0.
-    elif volume.representative_instance_meta.mr_parameters is not None:
-        fill = high if volume.representative_instance_meta.photometric_interpretation == "MONOCHROME1" else low
-    else:
-        raise ValueError(_msg('text.0017'))
-    pixels = np.where(finite, pixels, fill).astype(np.float32, copy=False)
+        pixels = _replace_padding(pixels, finite, fill)
+        return PreparedVolumeData(pixels, valid_range=(float(low), float(high)))
+    low, high, fill = masked_padding_parameters(volume, pixels, padding)
     mask = empty_voxel_grid(finite.shape, dtype=np.uint8)
-    np.multiply(finite, np.uint8(255), out=mask)
+    pixels = _replace_padding(pixels, finite, fill, mask)
     return PreparedVolumeData(pixels, finite, mask, valid_range=(low, high))
 
 
