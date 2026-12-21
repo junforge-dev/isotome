@@ -246,3 +246,110 @@ def test_retained_nested_frame_reopens_from_outer_archive(tmp_path):
     assert len(files) == 1 and files[0].read_bytes() == b"kept"
     assert store.source_for(files[0]) == outer.resolve()
     assert store.accepted_archives == (outer.resolve(),)
+
+
+def _sample_7z(path, *, blocks=1, method="lzma2"):
+    import py7zr
+    import random
+
+    rng = random.Random(722)
+    files = {f"images/series-{index:03}.dcm": rng.randbytes(128 * 1024 + index)
+             for index in range(24)}
+    filters = [{"id": py7zr.FILTER_LZMA2, "preset": 0}] if method == "lzma2" else [{"id": py7zr.FILTER_COPY}]
+    for block in range(blocks):
+        with py7zr.SevenZipFile(path, "a" if block else "w", filters=filters) as out:
+            for name, data in list(files.items())[block * 24 // blocks:(block + 1) * 24 // blocks]:
+                out.writestr(data, name)
+    return files
+
+
+@pytest.mark.parametrize(("blocks", "method"), [(1, "lzma2"), (2, "lzma2"), (1, "copy")])
+def test_seven_zip_delivers_early_members_without_reading_the_whole_solid_stream(
+        tmp_path, monkeypatch, blocks, method):
+    import py7zr
+
+    path = tmp_path / "volume.7z"
+    expected = _sample_7z(path, blocks=blocks, method=method)
+    extract = py7zr.SevenZipFile.extract
+    positions = []
+    def trace(reader, *args, **kwargs):
+        assert reader.archiveinfo().blocks == blocks
+        factory = kwargs["factory"]
+        create = factory.create
+        def open_member(name):
+            positions.append(reader.fp.tell())
+            return create(name)
+        factory.create = open_member
+        return extract(reader, *args, **kwargs)
+
+    monkeypatch.setattr(py7zr.SevenZipFile, "extract", trace)
+    store = LocalImportStore(tmp_path / "work")
+    try:
+        files = store.prepare([path])
+        assert len(files) == len(expected)
+        assert [p.name for p in files] == [name.split("/")[-1] for name in expected]
+        for file, data in zip(files, expected.values()):
+            assert store.source_for(file) == path.resolve()
+            assert file.read_bytes() == data
+        if blocks == 1 and method == "lzma2":
+            # Four complete slices should require only about 512 KiB of input.
+            assert 0 < positions[4] < path.stat().st_size // 2
+    finally:
+        store.cleanup()
+
+
+@pytest.mark.parametrize("reason", ["damaged", "cancelled", "limit"])
+def test_solid_seven_zip_rolls_back_every_member_on_failure(tmp_path, monkeypatch, reason):
+    path = tmp_path / "volume.7z"
+    _sample_7z(path)
+    limits = ImportLimits(max_total_bytes=1024**2) if reason == "limit" else ImportLimits()
+    if reason == "damaged":
+        with path.open("r+b") as stream:
+            stream.seek(2*1024**2+311)
+            value = stream.read(1)[0]
+            stream.seek(-1, 1)
+            stream.write(bytes([value ^ 1]))
+    cancel = Event()
+    account = _Preparation.account
+    def track(self, *args):
+        account(self, *args)
+        if reason == "cancelled":
+            cancel.set()
+
+    monkeypatch.setattr(_Preparation, "account", track)
+    store = LocalImportStore(tmp_path / "work", limits)
+    with pytest.raises(ImportCancelled if reason == "cancelled" else ImportErrorDetail):
+        store.prepare([path], cancelled=cancel.is_set)
+    assert not list(store.root.iterdir()) and not store.accepted_archives
+
+
+@pytest.mark.parametrize("codec", ["lzma", "lzma2"])
+def test_bounded_seven_zip_payload_preserves_unnamed_nested_zip_and_large_header(tmp_path, codec):
+    import io
+    import random
+    import py7zr
+
+    rng = random.Random(14)
+    inner = io.BytesIO()
+    payload = rng.randbytes(81 * 1024)
+    with zipfile.ZipFile(inner, "w") as zipped:
+        zipped.writestr("frame.dcm", payload)
+    path = tmp_path / "outer.7z"
+    method = py7zr.FILTER_LZMA if codec == "lzma" else py7zr.FILTER_LZMA2
+    with py7zr.SevenZipFile(path, "w", filters=[{"id": method, "preset": 0}]) as writer:
+        writer.set_encoded_header_mode(False)
+        for i in range(540):
+            writer.writestr(b"fixture", f"{i:03d}-" + "x" * 60)
+        writer.writestr(inner.getvalue(), "nested")
+    # A large uncompressed member table must still be read in full.
+    with path.open("rb") as stream:
+        stream.seek(20)
+        assert int.from_bytes(stream.read(8), "little") > 64 * 1024
+    store = LocalImportStore(tmp_path / "work")
+    files = store.prepare([path])
+    assert len(files) == 541
+    assert all(f.read_bytes() == b"fixture" for f in files[:-1])
+    assert files[-1].name == "frame.dcm" and files[-1].read_bytes() == payload
+    assert store.source_for(files[-1]) == path.resolve()
+    with pytest.raises(ImportErrorDetail):
+        LocalImportStore(tmp_path / "shallow", ImportLimits(max_depth=1)).prepare([path])
