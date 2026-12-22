@@ -256,6 +256,11 @@ class Anonymizer:
             dataset.CodeMeaning = "Anonymized code"
 
     def _clean(self, dataset):
+        # (0028,2000) is opaque to ordinary DICOM text cleaning. An ICC
+        # description may identify its source, while dropping the profile can
+        # change the colors. Check every retained item, not discarded icons.
+        if "ICCProfile" in dataset and not dataset["ICCProfile"].is_empty:
+            raise IsotomeValueError("export.colorProfile")
         self._clean_code(dataset)
         for element in list(dataset):
             tag, keyword = element.tag, element.keyword

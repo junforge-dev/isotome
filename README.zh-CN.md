@@ -65,7 +65,11 @@ DIMSE C-GET 为经典 CT、MR 分别保留常规传输语法和三种独立的 H
 
 ## 匿名 DICOM 副本
 
-[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) 会在更改标签前核对未压缩像素布局、RLE 各段、帧索引和 JPEG 系列的附加信息。遇到 `export.pixelLength`、`export.compressedMetadata` 或 `export.unusedBits` 时，调用方应停止导出并丢弃本批暂存副本。
+[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) 会在更改标签前核对未压缩像素布局、RLE 各段、帧索引和 JPEG 系列的附加信息。遇到 `export.pixelLength`、`export.compressedMetadata`、`export.unusedBits` 或 `export.colorProfile` 时，调用方应停止导出并丢弃本批暂存副本。
+
+[ICC 色彩配置 (0028,2000)](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.15.html) 的描述等字段可能包含身份信息，直接移除又可能改变颜色。要保留的内容中只要有非空配置，程序就会停止匿名 DICOM 导出。检查覆盖保留的序列项。随图标一同丢弃的配置不影响导出。
+
+`DicomLoader()` 默认返回源色彩空间的 8 位 RGB(A)，不执行 ICC 转换。需要色彩管理时，传入 `color_renderer=render`。回调接收解码数组和 DICOM 头，返回 8 位 RGB(A)。转换前可用 `color_pixels(pixels, header, output_bits=16)` 保留较高精度。灰度影像不经过此回调。
 
 复制 JPEG 系列影像时，逐帧核对压缩数据和影像头声明的尺寸、分量数和精度。JPEG 2000 与 HTJ2K 还核对各分量的符号。读取单通道压缩影像时，若样本超出声明范围，会在灰度换算前返回 `codec.sampleRange`。
 

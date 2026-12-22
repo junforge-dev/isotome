@@ -65,7 +65,11 @@ Patient ID, local issuer and available [issuer qualifiers](https://dicom.nema.or
 
 ## Anonymous DICOM copies
 
-[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) checks the native pixel layout, RLE segments, frame indexes and JPEG metadata before changing any tags. On `export.pixelLength`, `export.compressedMetadata` or `export.unusedBits`, stop the export and discard the staged batch.
+[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) checks the native pixel layout, RLE segments, frame indexes and JPEG metadata before changing any tags. Stop the export and discard the staged batch on `export.pixelLength`, `export.compressedMetadata`, `export.unusedBits` or `export.colorProfile`.
+
+A retained [ICC Profile (0028,2000)](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.15.html) can contain descriptions and other identifying text. Removing it could change color reproduction. Anonymous DICOM export therefore stops on nonempty profiles, including those inside retained sequence items. A profile in a discarded icon is removed with the icon.
+
+For display, `DicomLoader()` returns 8-bit source RGB(A) by default, without an ICC transform. Pass `color_renderer=render` to convert decoded color frames for your display. The callback receives the decoded array and DICOM header and returns 8-bit RGB(A). Use `color_pixels(pixels, header, output_bits=16)` to keep extra precision through the transform. Grayscale frames bypass this callback.
 
 For JPEG-family copies the compressed frame dimensions, component count and precision must agree with the image header. JPEG 2000 and HTJ2K also encode the sign of each component. During reading, a decoded monochrome sample outside the declared range stops the frame with `codec.sampleRange` before rescaling.
 

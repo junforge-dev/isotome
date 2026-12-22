@@ -19,6 +19,37 @@ _PRIVATE = b"TEST-NAME-000042"
 _HT = (uid.HTJ2KLossless, uid.HTJ2KLosslessRPCL, uid.HTJ2K)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_retained_icc_profile_cannot_be_copied_as_anonymous(tmp_path, nested):
+    ds = pydicom.dcmread(write_ct(tmp_path / "input", 0))
+    ds.PatientID = "TEST-42"
+    if nested:
+        ds.OpticalPathSequence = [pydicom.Dataset(), pydicom.Dataset()]
+        source = ds.OpticalPathSequence[-1]
+    else:
+        source = ds
+    # The binary profile can contain localized descriptions. Its internal
+    # encoding and the optional color space label do not make it safe to copy.
+    ds.ColorSpace = "SRGB"
+    source.ICCProfile = _PRIVATE
+    pixels = ds.PixelData
+    with pytest.raises(IsotomeValueError) as caught:
+        Anonymizer().apply(ds)
+    assert caught.value.code == "export.colorProfile"
+    assert _PRIVATE.decode() not in str(caught.value)
+    assert ds.PixelData == pixels and "PatientIdentityRemoved" not in ds
+
+
+def test_discarded_icon_profile_does_not_block_image_export(tmp_path):
+    ds = pydicom.dcmread(write_ct(tmp_path / "input", 0))
+    ds.IconImageSequence = [pydicom.Dataset()]
+    ds.IconImageSequence[0].ICCProfile = _PRIVATE
+    pixels = ds.PixelData
+    result = Anonymizer().apply(ds)
+    assert "IconImageSequence" not in result
+    assert result.PatientIdentityRemoved == "YES" and result.PixelData == pixels
+
+
 def _sample(tmp_path, syntax):
     if syntax in _HT:
         ds = htj2k_sample(syntax)

@@ -314,7 +314,11 @@ def _linear_pixels(stored, slope, intercept):
 
 class DicomLoader:
     def __init__(self, *, maximum_cache_bytes: int = 64 * 1024 * 1024,
-                 maximum_cache_frames: int = 12):
+                 maximum_cache_frames: int = 12,
+                 color_renderer: Callable[[np.ndarray, FileDataset], np.ndarray] | None = None):
+        # A client may transform decoded color using the source profile before
+        # quantizing to 8-bit RGB(A). Never pass scalar image data to this hook.
+        self._color_renderer = color_renderer
         self._decoded = OrderedDict()
         self._headers = OrderedDict()
         self._maximum_cache_bytes = max(0, int(maximum_cache_bytes))
@@ -494,8 +498,9 @@ class DicomLoader:
             if modality_pixels is None:
                 from isotome_core.pixel_codecs import decode_pixels
                 modality_pixels = decode_pixels(dataset, index=0)
+            render = self._color_renderer if self._color_renderer is not None else color_pixels
             return DicomLoadResult(window=WindowLevel(127.5, 255), inverted=False,
-                image=color_pixels(modality_pixels, dataset), modality_pixel=None,
+                image=render(modality_pixels, dataset), modality_pixel=None,
                 instance_meta=self.extract_instance_meta(dataset),
                 pixel_value_meta=PixelValueMeta(quantification="color", unit_id="color"))
         validate_ct_dataset(dataset)
