@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 from isotome_core.ct import classic_ct_value_meta, ct_rescale, ct_uses_stored_values, validate_ct_dataset
@@ -27,10 +27,19 @@ from isotome_core.model import (
 )
 
 if TYPE_CHECKING:
-    from pydicom import FileDataset
+    from pydicom import Dataset, FileDataset
 
 
 _HEADER_ONLY_BYTES = 4 * 1024 * 1024
+_HEADER_CACHE_BYTES = 128 * 1024 * 1024
+_PIXEL_TAGS = (0x7FE00010, 0x7FE00008, 0x7FE00009)
+
+
+class _FrameSource(NamedTuple):
+    header: FileDataset
+    native_rgb: tuple | None
+    inflated: Dataset | None
+    payload_bytes: int
 
 
 def has_lossy_history(dataset) -> bool:
@@ -341,9 +350,22 @@ class DicomLoader:
 
     @property
     def cache_bytes(self) -> int:
-        """Decoded pixel storage only; encoded Enhanced headers have a separate budget."""
+        """Decoded pixels only. Enhanced and Deflated source data have a separate budget."""
         return sum(pixels.nbytes + getattr(getattr(header, "_isotome_ct_stored", None), "nbytes", 0)
                    for header, pixels in self._decoded.values())
+
+    def _cache_frame_source(self, source, header, native_rgb, inflated):
+        if source in self._headers:
+            self._headers.move_to_end(source)
+            return
+        data = inflated if inflated is not None else header
+        size = sum(len(data[tag].value or b"") for tag in _PIXEL_TAGS if tag in data)
+        if size > _HEADER_CACHE_BYTES:
+            return
+        self._headers[source] = _FrameSource(header, native_rgb, inflated, size)
+        while (len(self._headers) > 4
+               or sum(entry.payload_bytes for entry in self._headers.values()) > _HEADER_CACHE_BYTES):
+            self._headers.popitem(last=False)
 
     def _trim_decoded_cache(self):
         # Keep the current frame even if it exceeds the budget, so adjusting
@@ -399,7 +421,7 @@ class DicomLoader:
     def _read_frame(self, instance_path, frame_index, expected_instance, stream):
         import pydicom
         from isotome_core.enhanced_frames import frame_metadata, is_enhanced_image
-        from isotome_core.pixel_codecs import decode_pixels, native_rgb_layout
+        from isotome_core.pixel_codecs import decode_pixels, native_rgb_layout, read_pixel_source
         from isotome_core.source_identity import check_frame_identity, check_source_revision, file_revision
 
         source = file_revision(instance_path, stream=stream)
@@ -411,18 +433,21 @@ class DicomLoader:
         key = (*source, frame_index)
         if key not in self._decoded:
             from isotome_core.color_image import is_color
-            header, native_rgb = self._headers.get(source, (None, None))
+            cached = self._headers.get(source)
             read_from = stream if stream is not None else instance_path
-            new_header = header is None
             header_only = source.size > _HEADER_ONLY_BYTES
-            if new_header:
+            if cached is None:
                 # Ordinary CT and MR slices fit in a single read. Probe only the
                 # header of larger objects so multiframe decoding stays bounded.
-                header = pydicom.dcmread(read_from, stop_before_pixels=header_only)
+                native_rgb = None
+                header, inflated = read_pixel_source(read_from, stop_before_pixels=header_only)
                 check_render_cancelled()
-                if header_only and is_enhanced_image(header) and source.size <= 64 * 1024 * 1024:
+            else:
+                header, native_rgb, inflated = cached.header, cached.native_rgb, cached.inflated
+            enhanced = is_enhanced_image(header)
+            if enhanced:
+                if cached is None and inflated is None and header_only and source.size <= 64 * 1024 * 1024:
                     header = pydicom.dcmread(instance_path)
-            if is_enhanced_image(header):
                 dataset = frame_metadata(header, frame_index)
                 pixels = self.rescale_pixels(decode_pixels(header if "PixelData" in header else instance_path,
                                                         header=header,
@@ -432,8 +457,15 @@ class DicomLoader:
                 from isotome_core.image_facts import check_presentation
                 facts = check_presentation(header, frame_index=frame_index)
                 check_frame_index(header, frame_index, facts=facts)
+                if inflated is not None:
+                    if cached is None and frame_index is not None:
+                        # Copy the mapping, not the pixels, so detached metadata
+                        # cannot keep an evicted multi-frame source alive.
+                        inflated = header[:]
+                        inflated.file_meta = header.file_meta
+                    read_from = inflated
                 if is_color(header):
-                    if stream is not None and new_header and header_only and facts:
+                    if stream is not None and cached is None and header_only and facts and inflated is None:
                         native_rgb = native_rgb_layout(stream, header, source.size)
                     check_render_cancelled()
                     pixels = decode_pixels(read_from, header=header, native_rgb=native_rgb if stream else None,
@@ -449,8 +481,8 @@ class DicomLoader:
                             header._isotome_ct_stored = full._isotome_ct_stored
                         if hasattr(full, "_isotome_pet_stored_range"):
                             header._isotome_pet_stored_range = full._isotome_pet_stored_range
-                # No raw pixel payload may outlive the decode for classic images.
-                for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009):
+                # Frame metadata must never pin the source pixel payload.
+                for tag in _PIXEL_TAGS:
                     if tag in header:
                         del header[tag]
                 dataset = header
@@ -464,12 +496,8 @@ class DicomLoader:
             if file_revision(instance_path, stream=stream) != source:
                 raise ValueError(_msg("results.changedSource"))
             check_render_cancelled()
-            if is_enhanced_image(header) or frame_index is not None:
-                self._headers[source] = header, native_rgb
-                self._headers.move_to_end(source)
-                while (len(self._headers) > 4 or sum(len(getattr(d, "PixelData", b""))
-                       for d, _ in self._headers.values()) > 128 * 1024 * 1024):
-                    self._headers.popitem(last=False)
+            if enhanced or frame_index is not None:
+                self._cache_frame_source(source, header, native_rgb, inflated)
             self._decoded[key] = (dataset, pixels)
             self._trim_decoded_cache()
         self._decoded.move_to_end(key)

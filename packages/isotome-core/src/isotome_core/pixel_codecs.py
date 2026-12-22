@@ -46,29 +46,55 @@ def decoder_options(header):
     return {"decoding_plugin": plugin}, uid
 
 
-def _header(source, header):
+def read_pixel_source(source, *, stop_before_pixels=True):
+    """Return the header and, only for dataset deflation, an in-memory pixel source."""
+    ds = pydicom.dcmread(source, stop_before_pixels=stop_before_pixels)
+    if getattr(ds.file_meta, "TransferSyntaxUID", None) != pydicom.uid.DeflatedExplicitVRLittleEndian:
+        return ds, None
+    # For this syntax pydicom 3.0 inflates the *whole* dataset even for a
+    # header probe. Its in-memory reader is parked at the first pixel tag.
+    # No values are deferred, so drop that second copy after parsing the tail.
+    if stop_before_pixels:
+        if isinstance(getattr(ds, "buffer", None), pydicom.filebase.DicomBytesIO):
+            ds.update(pydicom.filereader.read_dataset(
+                ds.buffer, is_implicit_VR=False, is_little_endian=True,
+                parent_encoding=ds.original_character_set,
+            ))
+        else:
+            if hasattr(source, "seek"):
+                source.seek(0)
+            ds = pydicom.dcmread(source)
+    ds.buffer = None
+    return ds, ds
+
+
+def _decoder_inputs(source, header):
+    # Only reuse data acquired here. A caller-supplied header may come from
+    # a different file or an earlier version of the same path.
     if header is not None:
-        return header
+        return header, None
     if isinstance(source, Dataset):
-        return source
+        return source, None
     if hasattr(source, "seek"):
         source.seek(0)
         try:
-            return pydicom.dcmread(source, stop_before_pixels=True)
+            return read_pixel_source(source)
         finally:
             source.seek(0)
-    return pydicom.dcmread(Path(source), stop_before_pixels=True)
+    return read_pixel_source(Path(source))
 
 
-def _pixel_source(source, uid, kwargs):
+def _pixel_source(source, uid, kwargs, inflated):
     # Deflated Explicit VR compresses the entire dataset. The file-based
     # pydicom pixel APIs expect a readable sequence of *elements*, so let
     # dcmread inflate this syntax and still decode only the requested frames.
     if isinstance(source, Dataset) or not uid.is_deflated:
         return source
-    if hasattr(source, "seek"):
-        source.seek(0)
-    dataset = pydicom.dcmread(source)
+    dataset = inflated
+    if dataset is None:
+        if hasattr(source, "seek"):
+            source.seek(0)
+        dataset, _ = read_pixel_source(source, stop_before_pixels=False)
     target = kwargs.get("ds_out")
     if isinstance(target, Dataset):
         target.file_meta = dataset.file_meta
@@ -159,7 +185,7 @@ def _check_samples(values, header, uid):
 
 
 def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
-    header = _header(source, header)
+    header, inflated = _decoder_inputs(source, header)
     options, uid = decoder_options(header)
     try:
         if native_rgb is not None:
@@ -167,7 +193,7 @@ def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
             source.seek(offset)
             # Use the same decoder, validation and planar handling as pixel_array.
             return get_decoder(uid).as_array(source, validate=True, **pixel_options, **kwargs)[0]
-        source = _pixel_source(source, uid, kwargs)
+        source = _pixel_source(source, uid, kwargs, inflated)
         try:
             values = pixel_array(source, **options, **kwargs)
         except ValueError:
@@ -183,11 +209,11 @@ def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
 
 
 def iter_decoded_pixels(source, *, header=None, **kwargs):
-    header = _header(source, header)
+    header, inflated = _decoder_inputs(source, header)
     options, uid = decoder_options(header)
     yielded = False
     try:
-        source = _pixel_source(source, uid, kwargs)
+        source = _pixel_source(source, uid, kwargs, inflated)
         try:
             for frame in iter_pixels(source, **options, **kwargs):
                 yielded = True
