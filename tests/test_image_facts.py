@@ -41,7 +41,7 @@ def test_photo_scan_skips_absent_optional_tags_without_losing_risk_or_aspect(mon
 
 
 @pytest.mark.parametrize("keyword", ["BurnedInAnnotation", "RecognizableVisualFeatures"])
-@pytest.mark.parametrize("value", [" YES", ["NO", " YES"]])
+@pytest.mark.parametrize("value", [" YES", ["NO", " YES"], "\x00YES", ["YES\x00", "NO"]])
 def test_pixel_risk_blocks_reidentifiable_export_after_dicom_round_trip(tmp_path, keyword, value):
     from pydicom import dcmread
     from isotome_core.dicom_anonymizer import Anonymizer, check_pixel_identity
@@ -59,6 +59,14 @@ def test_pixel_risk_blocks_reidentifiable_export_after_dicom_round_trip(tmp_path
     with pytest.raises(ValueError):
         Anonymizer().apply(full)
     assert "PatientIdentityRemoved" not in full
+
+
+def test_malformed_negative_declaration_is_not_explicit_clearance():
+    from isotome_core.image_facts import pixel_identity_flag
+
+    ds = Dataset()
+    ds.BurnedInAnnotation = "\x00NO"
+    assert pixel_identity_flag(ds, "BurnedInAnnotation") == ""
 
 
 @pytest.mark.parametrize("group,bits,position,overlay", [

@@ -255,7 +255,11 @@ class Anonymizer:
             dataset.CodingSchemeDesignator = "99VOXPLANE"
             dataset.CodeMeaning = "Anonymized code"
 
-    def _clean(self, dataset):
+    def _clean(self, dataset, *, root=False):
+        # Only the root pixels passed the source checks. A retained reference
+        # must not carry an unchecked image. Discarded icons never reach here.
+        if not root and any(tag in dataset for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009)):
+            raise IsotomeValueError("export.pixelLength")
         # (0028,2000) is opaque to ordinary DICOM text cleaning. An ICC
         # description may identify its source, while dropping the profile can
         # change the colors. Check every retained item, not discarded icons.
@@ -323,7 +327,7 @@ class Anonymizer:
         check_encoded_metadata(dataset)
         patient_id = self._anonymous_patient(dataset)
         transfer_syntax = dataset.file_meta.TransferSyntaxUID
-        self._clean(dataset)
+        self._clean(dataset, root=True)
         dataset.PatientName = "ANONYMOUS"
         dataset.PatientID = patient_id
         dataset.PatientIdentityRemoved = "YES"

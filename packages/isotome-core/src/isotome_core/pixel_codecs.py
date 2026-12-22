@@ -60,6 +60,28 @@ def _header(source, header):
     return pydicom.dcmread(Path(source), stop_before_pixels=True)
 
 
+def _pixel_source(source, uid, kwargs):
+    # Deflated Explicit VR compresses the entire dataset. The file-based
+    # pydicom pixel APIs expect a readable sequence of *elements*, so let
+    # dcmread inflate this syntax and still decode only the requested frames.
+    if isinstance(source, Dataset) or not uid.is_deflated:
+        return source
+    if hasattr(source, "seek"):
+        source.seek(0)
+    dataset = pydicom.dcmread(source)
+    target = kwargs.get("ds_out")
+    if isinstance(target, Dataset):
+        target.file_meta = dataset.file_meta
+        target.set_original_encoding(*dataset.original_encoding)
+        extra = set(kwargs.get("specific_tags") or ())
+        for tag in dataset.keys():
+            if tag in (0x7FE00008, 0x7FE00009, 0x7FE00010):
+                continue
+            if tag.group == 0x0028 or tag in (0x00080005, 0x7FE00001, 0x7FE00002) or tag in extra:
+                target.add(dataset[tag])
+    return dataset
+
+
 def _dataset_fallback(source, kwargs):
     # Some legacy files mix explicit and implicit VR within the same dataset.
     # The streaming pixel reader may misread their Pixel Data element, while
@@ -145,6 +167,7 @@ def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
             source.seek(offset)
             # Use the same decoder, validation and planar handling as pixel_array.
             return get_decoder(uid).as_array(source, validate=True, **pixel_options, **kwargs)[0]
+        source = _pixel_source(source, uid, kwargs)
         try:
             values = pixel_array(source, **options, **kwargs)
         except ValueError:
@@ -164,6 +187,7 @@ def iter_decoded_pixels(source, *, header=None, **kwargs):
     options, uid = decoder_options(header)
     yielded = False
     try:
+        source = _pixel_source(source, uid, kwargs)
         try:
             for frame in iter_pixels(source, **options, **kwargs):
                 yielded = True

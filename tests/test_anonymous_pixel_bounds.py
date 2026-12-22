@@ -16,6 +16,42 @@ from tests.test_source_integrity import write_ct
 _MARKER = b"SYNTHETIC-000001"
 
 
+@pytest.mark.parametrize("keyword", ["PixelData", "FloatPixelData", "DoubleFloatPixelData"])
+@pytest.mark.parametrize("container", ["ReferencedImageSequence", "SourceImageSequence",
+                                      "IconImageSequence", "OriginalAttributesSequence"])
+def test_only_top_level_pixel_data_can_survive_anonymous_copy(tmp_path, keyword, container):
+    ds = pydicom.dcmread(write_ct(tmp_path / "study", 0))
+    ds.BurnedInAnnotation = "NO"
+    pixels = ds.PixelData
+    ref = pydicom.Dataset()
+    ref.ReferencedSOPClassUID = ds.SOPClassUID
+    ref.ReferencedSOPInstanceUID = "2.25.7734"
+    ref.BurnedInAnnotation = "YES"
+    setattr(ref, keyword, _MARKER)
+    setattr(ds, container, [ref])
+    if container in ("IconImageSequence", "OriginalAttributesSequence"):
+        cleaned = Anonymizer().apply(ds)
+        assert container not in cleaned and cleaned.PixelData == pixels
+    else:
+        with pytest.raises(IsotomeValueError) as exc:
+            Anonymizer().apply(ds)
+        assert exc.value.code == "export.pixelLength"
+        assert "PatientIdentityRemoved" not in ds and ds.PixelData == pixels
+
+
+def test_anonymous_copy_keeps_ordinary_nested_references(tmp_path):
+    ds = pydicom.dcmread(write_ct(tmp_path / "study", 0))
+    pixels = ds.PixelData
+    ref = pydicom.Dataset()
+    ref.ReferencedSOPClassUID = ds.SOPClassUID
+    ref.ReferencedSOPInstanceUID = "2.25.7734"
+    ds.SourceImageSequence = [ref]
+    cleaned = Anonymizer().apply(ds)
+    ref = cleaned.SourceImageSequence[0]
+    assert ref.ReferencedSOPClassUID == cleaned.SOPClassUID
+    assert ref.ReferencedSOPInstanceUID != "2.25.7734" and cleaned.PixelData == pixels
+
+
 def _unchanged(ds):
     data = ds.PixelData
     cleaned = Anonymizer().apply(deepcopy(ds))

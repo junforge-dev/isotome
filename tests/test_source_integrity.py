@@ -411,6 +411,38 @@ def test_anonymous_standard_units_and_mapping_names_remain_usable(tmp_path, unit
     assert clean.RealWorldValueMappingSequence[0].LUTLabel == 'ELECTRON_DENSITY'
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("with_header", [False, True])
+@pytest.mark.parametrize("iterate", [False, True])
+def test_deflated_pixels_are_read_from_the_decompressed_dataset(tmp_path, stream, with_header, iterate):
+    from contextlib import nullcontext
+    from isotome_core.pixel_codecs import decode_pixels, iter_decoded_pixels
+    from tests.test_ordinary_multiframe import clip
+
+    ds, pixels = clip(bits=16)
+    ds.PatientName = "SYNTHETIC"
+    ds.file_meta.TransferSyntaxUID = pydicom.uid.DeflatedExplicitVRLittleEndian
+    path = tmp_path / "study.dcm"
+    ds.save_as(path, enforce_file_format=True)
+    original = path.read_bytes()
+    header = pydicom.dcmread(path, stop_before_pixels=True) if with_header else None
+    out = pydicom.Dataset()
+    with path.open("rb") if stream else nullcontext(path) as source:
+        if iterate:
+            frames = iter_decoded_pixels(source, header=header, indices=[2, 0], ds_out=out,
+                                         specific_tags=[0x00080060])
+            np.testing.assert_array_equal(list(frames), pixels[[2, 0]])
+            assert out.Modality == ds.Modality
+        else:
+            np.testing.assert_array_equal(decode_pixels(source, header=header, index=1, ds_out=out), pixels[1])
+        if stream:
+            assert not source.closed
+    assert out.Rows == ds.Rows and out.Columns == ds.Columns and "PixelData" not in out
+    assert "PatientName" not in out
+    assert out.file_meta.TransferSyntaxUID == pydicom.uid.DeflatedExplicitVRLittleEndian
+    assert original == path.read_bytes()
+
+
 @pytest.mark.parametrize("with_header", [False, True])
 def test_mixed_vr_is_readable_through_an_open_source(with_header):
     from io import BytesIO

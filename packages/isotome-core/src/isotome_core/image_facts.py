@@ -120,7 +120,9 @@ def pixel_identity_flag(ds, keyword: str) -> str:
         if isinstance(item, bytes):
             item = item.decode("ascii", errors="replace")
         flags.extend(v.strip().upper() for v in str(item or "").split("\\"))
-    if "YES" in flags:
+    # A misplaced NUL inside a multi-value CS must not hide a warning.
+    # Apply this recovery only to YES, never to certify an ambiguous NO.
+    if any(v.replace("\x00", "").strip() == "YES" for v in flags):
         return "YES"
     return "NO" if flags == ["NO"] else ""
 
