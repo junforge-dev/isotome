@@ -2,6 +2,7 @@
 from hashlib import file_digest, sha256
 from itertools import product
 import json
+from math import prod
 from pathlib import Path
 import sys
 
@@ -64,6 +65,94 @@ def load_source(path):
     return image, affine, source.GetSize()
 
 
+# The inference ROI limits activations, but MONAI first resamples the entire
+# volume. A 995 x 995 x 697 double-precision affine grid can use 36 GiB.
+GRID_LIMIT = 2 * 1024**2
+
+
+def _grid_blocks(shape, limit):
+    """Yield disjoint contiguous tiles, keeping the fastest axes intact when possible."""
+    steps = []
+    for length in reversed(shape):
+        step = min(length, max(1, limit))
+        steps.insert(0, step)
+        limit //= step
+    for start in product(*(range(0, n, step) for n, step in zip(shape, steps))):
+        yield tuple(slice(i, min(i + step, n)) for i, step, n in zip(start, steps, shape))
+
+
+def _resampled_blocks(image, xform, shape):
+    import torch
+    from monai.networks import to_norm_affine
+    from torch.nn import functional as F
+
+    source = image.as_tensor()
+    if xform is None:
+        for block in _grid_blocks(shape, GRID_LIMIT):
+            yield block, source[(0, *block)]
+        return
+
+    # The pinned Spacingd uses MONAI's double-precision AffineTransform with
+    # reverse indexing. Normalize against the *whole* output once. Generating
+    # per-tile affines instead would change interpolation near tile boundaries.
+    theta = to_norm_affine(xform[None], source.shape[1:], shape, align_corners=False)
+    matrix = theta[:, [2, 1, 0]][:, :, [2, 1, 0, 3]].transpose(1, 2)
+    source = source[None].double().contiguous()
+    # Use PyTorch's own sample centers, including its singleton-axis behavior.
+    identity = torch.eye(4, dtype=torch.float64)
+    axes = [F.affine_grid(identity[None, :3], (1, 1, 1, 1, n), align_corners=False)[0, 0, 0, :, 0]
+            for n in shape]
+    for block in _grid_blocks(shape, GRID_LIMIT):
+        z, y, x = (axis[part] for axis, part in zip(axes, block))
+        base = torch.empty((len(z), len(y), len(x), 4), dtype=torch.float64)
+        base[..., 0] = x
+        base[..., 1] = y[:, None]
+        base[..., 2] = z[:, None, None]
+        base[..., 3] = 1
+        grid = torch.bmm(base.view(1, -1, 4), matrix).view(1, len(z), len(y), len(x), 3)
+        values = F.grid_sample(source, grid, mode="bilinear", padding_mode="border", align_corners=False)
+        yield block, values[0, 0].float()
+
+
+def _preprocess(image, transform):
+    """Keep the verified bundle's orientation, output grid and intensity mapping."""
+    import torch
+    from monai.data import MetaTensor
+    from monai.data.utils import AFFINE_TOL
+    from monai.transforms.utils_pytorch_numpy_unification import allclose
+    from monai.utils import LazyAttr
+
+    orientation, spacing, scale, ensure = transform.transforms
+    oriented = orientation({"image": image})["image"]
+    # Lazy spacing needs a recorded operation even in a worker launched with
+    # MONAI_TRACE_TRANSFORM=0. Limit this override to the planner.
+    with spacing.spacing_transform.sp_resample.trace_transform(True):
+        plan = spacing({"image": oriented}, lazy=True)["image"]
+    if not isinstance(plan, MetaTensor) or len(plan.pending_operations) != 1:
+        raise ValueError("Missing lung model spacing transform")
+    shape = tuple(int(n) for n in plan.peek_pending_shape())
+    if prod(shape) <= GRID_LIMIT:
+        return transform({"image": oriented}, start=1)["image"]
+
+    affine = plan.peek_pending_affine()
+    xform = plan.pending_operations[-1][LazyAttr.AFFINE]
+    # Spacingd records a lazy transform even when the eager resampler would
+    # keep the input unchanged. Honor both comparisons used by SpatialResample.
+    if shape == tuple(oriented.shape[1:]) and (
+        allclose(oriented.affine, affine, atol=AFFINE_TOL)
+        or allclose(xform, np.eye(4), atol=AFFINE_TOL)
+    ):
+        affine = oriented.affine
+        xform = None
+    output = torch.empty((1, *shape), dtype=torch.float32)
+    for block, value in _resampled_blocks(oriented, xform, shape):
+        # Apply the configured scale and clip after the same float32 conversion
+        # as the full-volume resampler, without full-size intermediate copies.
+        output[(0, *block)] = scale({"image": value[None]})["image"][0]
+    result = MetaTensor(output, affine=affine)
+    return ensure({"image": result})["image"]
+
+
 def run(root, request):
     import torch
     import monai
@@ -86,7 +175,7 @@ def run(root, request):
     # Orientationd, Spacingd, ScaleIntensityRanged and EnsureTyped transforms.
     parser["preprocessing#transforms"] = parser["preprocessing#transforms"][3:]
     image, affine, size = load_source(root / "source.nrrd")
-    image = parser.get_parsed_content("preprocessing")({"image": image})["image"]
+    image = _preprocess(image, parser.get_parsed_content("preprocessing"))
     # Cap the activation memory per window. Avoid padding short axes all the
     # way to the cap when a long, narrow volume needs sliding inference.
     patch = [min(cap, ((n + step - 1) // step) * step)
@@ -105,7 +194,10 @@ def run(root, request):
     event("stage", stage="running")
     sliding = any(n > limit for n, limit in zip(image.shape[1:], patch))
     with torch.inference_mode():
-        predictions = detector([image.as_tensor().to(device)], use_inferer=sliding)[0]
+        # The detector accepts a single batch tensor. Its list path builds
+        # a second full-size padded volume even for this batch of one.
+        batch = image.as_tensor().unsqueeze(0).to(device)
+        predictions = detector(batch, use_inferer=sliding)[0]
     event("stage", stage="validating")
     model_lps = RAS_TO_LPS @ image.affine.cpu().numpy()
     candidates = []
