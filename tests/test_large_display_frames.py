@@ -147,9 +147,14 @@ def test_texture_packing_matches_integer_codes_and_validity(mode):
     np.testing.assert_array_equal(rgba[..., 3], finite.astype("u1") * 255)
 
 
-@pytest.mark.parametrize("mode", ["window", "texture", "rescale", "rescale-padded"])
+@pytest.mark.parametrize("mode", ["window", "texture", "texture-grid", "rescale", "rescale-padded"])
 def test_large_frame_temporary_memory_does_not_scale_like_float64_copies(mode):
     samples = np.arange(1536 * 2048, dtype="f4").reshape(1536, 2048)
+    if mode == "texture-grid":
+        samples %= 65536
+        # Include one fractional sample, forcing the mixed path over mostly
+        # integer coordinates. Its temporary indices must still be bounded.
+        samples[-1, -1] = 111.9998
     samples[20, 0] = np.nan
     if mode.startswith("rescale"):
         from pydicom.dataset import Dataset
@@ -166,8 +171,8 @@ def test_large_frame_temporary_memory_does_not_scale_like_float64_copies(mode):
     try:
         before = tracemalloc.get_traced_memory()[0]
         tracemalloc.reset_peak()
-        if mode == "texture":
-            result = pack_scalar(samples)[0]
+        if mode.startswith("texture"):
+            result = pack_scalar(samples, integer_grid=mode == "texture-grid")[0]
         elif mode.startswith("rescale"):
             result = DicomLoader.rescale_pixels(stored, ds)
         else:

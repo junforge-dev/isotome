@@ -1,5 +1,6 @@
 """Display-only scalar interpolation. Quantitative arrays are never modified."""
 from dataclasses import dataclass
+from math import ceil, floor
 import numpy as np
 from isotome_core.model import WindowLevel
 from isotome_core.dicom_loader import DicomLoader, display_rows
@@ -18,16 +19,49 @@ class ScalarDisplayFrame:
     voi_lut_function: str = 'LINEAR_EXACT'
 
 
-def pack_scalar(pixels):
+def _grid_codes(block, finite, origin, units, integral):
+    if integral:
+        # The range pass proved that each valid sample is an integer in
+        # bounds. Skip the float64 scaling and rounding pass.
+        valid = block if finite.all() else np.where(finite, block, origin)
+        codes = np.subtract(valid, origin, dtype=np.int32, casting="unsafe")
+        codes *= units
+        return codes
+
+    scaled = np.subtract(block, origin, dtype=np.float64)
+    if not finite.all():
+        scaled[~finite] = 0.
+    scaled *= units
+    np.rint(scaled, out=scaled)
+    codes = scaled.astype(np.int32, order='C')
+
+    # Preserve the side of the boundary, including in the inverted display.
+    # A value just below 112 and one equal to 112 must not share its code.
+    edge = ((codes & (units - 1)) == 0) & finite
+    if edge.any():
+        near = np.flatnonzero(edge)
+        values = codes.ravel()
+        diff = block.ravel()[near] - (values[near] / units + origin)
+        values[near] += np.sign(diff).astype(np.int32)
+    return codes
+
+
+def pack_scalar(pixels, *, integer_grid=False):
     """24-bit normalized RGB plus validity alpha; decode before interpolating.
 
-    At a 65536 HU range quantization is under .004 HU. This is a display texture,
-    never a replacement for measurement samples. Nearest texture filtering is
+    This display texture must never replace measurement samples. Nearest filtering is
     required because carrying between packed bytes is not linear.
+
+    With integer_grid, samples in [-65536, 65535] spanning at least one
+    unit get an exact code for each integer. Fractional samples remain
+    within one code step (span / 16777215) and on the same side of each
+    integer. The returned span covers the codes and can exceed the observed
+    range. Decoding remains affine. Other inputs keep the default encoding.
     """
     # Get the global range once. Masked selection over a whole 4K frame
     # would otherwise allocate two extra copies on the GUI thread.
     lower, upper = float("inf"), -float("inf")
+    integral = integer_grid
     for rows in display_rows(pixels):
         block = pixels[rows]
         finite = np.isfinite(block)
@@ -36,20 +70,33 @@ def pack_scalar(pixels):
         if block.size:
             lower = min(lower, float(block.min()))
             upper = max(upper, float(block.max()))
+            if integral and block.dtype.kind == 'f':
+                integral = lower.is_integer() and upper.is_integer() and np.equal(block, np.trunc(block)).all()
     if lower > upper:
         lower = upper = 0.
     span = max(upper-lower, 1e-20)
+    units = 0
+    if integer_grid and span >= 1 and -65536 <= lower and upper <= 65535:
+        # Binary spacing makes both the origin and the code step exact on
+        # float32 renderers. Reserve a code for the upper endpoint too.
+        lower = float(floor(lower))
+        extent = ceil(upper) - int(lower)
+        units = 1 << (24 - extent.bit_length())
+        span = 16777215 / units
     rgba = np.empty((*pixels.shape, 4), dtype=np.uint8)
     for rows in display_rows(pixels):
         block, out = pixels[rows], rgba[rows]
         finite = np.isfinite(block)
-        scaled = np.asarray(np.subtract(block, lower, dtype=np.float64))
-        scaled[~finite] = 0.
-        scaled /= span
-        np.clip(scaled, 0., 1., out=scaled)
-        scaled *= 16777215
-        np.rint(scaled, out=scaled)
-        codes = scaled.astype(np.uint32)
+        if units:
+            codes = _grid_codes(block, finite, int(lower), units, integral)
+        else:
+            scaled = np.asarray(np.subtract(block, lower, dtype=np.float64))
+            scaled[~finite] = 0.
+            scaled /= span
+            np.clip(scaled, 0., 1., out=scaled)
+            scaled *= 16777215
+            np.rint(scaled, out=scaled)
+            codes = scaled.astype(np.uint32)
         out[..., 0] = codes >> 16
         out[..., 1] = codes >> 8
         out[..., 2] = codes
