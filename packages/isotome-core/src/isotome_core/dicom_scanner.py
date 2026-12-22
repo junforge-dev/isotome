@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator, cast
 
-from isotome_core.ct import ct_energy_kev, ct_frame_domains, ct_series_error, volume_domain
+from isotome_core.ct import ct_energy_kev, ct_frame_domains, ct_series_error, has_voi_declaration, volume_domain
 from isotome_core.mr import read_mr_parameters
 from isotome_core.pet_timing import pet_scan_start_candidate
 from isotome_core.pet import pet_2d_support_error
@@ -296,6 +296,8 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
         ct_hu_supported=domain == "HU",
         ct_hu_pixels=hu_pixels,
+        ct_hu_without_voi=(hu_pixels and sop_class_uid == pydicom.uid.CTImageStorage
+                           and not has_voi_declaration(dataset)),
         image_facts=facts,
         burned_in_annotation=(facts.burned_in if facts else pixel_identity_flag(dataset, "BurnedInAnnotation")),
         recognizable_visual_features=(facts.recognizable if facts else

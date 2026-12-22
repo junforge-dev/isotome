@@ -120,6 +120,8 @@ class DicomInstanceMeta:
     # reread of that damaged file. This is not a change to the image itself.
     repaired_observation: str = field(default="", repr=False, compare=False)
     patient_id_scope: PatientScope = field(default=(), repr=False)
+    # A presentation hint, independent of the source's identity and geometry.
+    ct_hu_without_voi: bool = field(default=False, repr=False, compare=False)
 
     @property
     def file_identity(self) -> tuple[str, ...]:

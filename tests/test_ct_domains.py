@@ -27,6 +27,37 @@ def image():
     return d
 
 
+@pytest.mark.parametrize("variant,missing", [
+    ("absent", True), ("center", True), ("empty", True), ("width", True),
+    ("pair", False), ("table", False), ("other_units", False), ("other_sop", False),
+])
+def test_scan_distinguishes_classic_hu_without_voi(tmp_path, variant, missing):
+    from pydicom.uid import SecondaryCaptureImageStorage
+    from isotome_core.dicom_scanner import _read_instance
+
+    ds = image()
+    ds.SeriesInstanceUID = generate_uid()
+    ds.RescaleSlope, ds.RescaleIntercept = 1, -1024
+    ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+    ds.RescaleType = "US" if variant == "other_units" else "HU"
+    if variant == "other_sop":
+        ds.SOPClassUID = SecondaryCaptureImageStorage
+    elif variant == "table":
+        ds.VOILUTSequence = [item(LUTDescriptor=[2, 0, 16], LUTData=b"\0\0\xff\xff")]
+    if variant in ("center", "pair", "empty"):
+        ds.WindowCenter = 40
+    if variant in ("width", "pair", "empty"):
+        ds.WindowWidth = None if variant == "empty" else 400
+    path = tmp_path / "slice.dcm"
+    ds.PixelData = bytes(12)
+    ds.save_as(path, enforce_file_format=True)
+    for header in (ds, dcmread(path, stop_before_pixels=True)):
+        raw_lut = header.get_item(0x00283010)
+        record = _read_instance(path, header)
+        assert record.ct_hu_without_voi is missing
+        assert header.get_item(0x00283010) is raw_lut
+
+
 @pytest.mark.parametrize("declaration,burned,identifiable", [
     (None, "", False), ("NO", "NO", False), (" YES", "YES", True),
     (["NO", "YES"], "YES", True), (["NO", "NO"], "", False),

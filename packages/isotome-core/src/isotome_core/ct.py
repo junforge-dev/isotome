@@ -147,6 +147,17 @@ def _is_section(dataset) -> bool:
     return is_enhanced_ct(dataset) or str(dataset.get("NumberOfFrames", 1)) == "1"
 
 
+def has_voi_declaration(dataset: Dataset) -> bool:
+    """Check top-level WC/WW or a LUT without decoding the table during a scan."""
+    def present(tag):
+        item = dataset.get_item(tag)
+        if item is None:
+            return False
+        return bool(item.length) if item.is_raw else not item.is_empty
+
+    return ((present(0x00281050) and present(0x00281051)) or present(0x00283010))
+
+
 def ct_frame_domains(dataset: Dataset) -> tuple[str, bool]:
     """Return the volume domain and plane HU eligibility in a single header pass.
 
