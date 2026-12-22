@@ -13,6 +13,69 @@ from isotome_core.local_import import (
 )
 
 
+@pytest.mark.parametrize("directory", [False, True])
+def test_typed_import_source_may_not_change_kind_before_preparation(tmp_path, monkeypatch, directory):
+    from isotome_core import local_import
+
+    target = tmp_path / "choice"
+    if directory:
+        target.write_bytes(b"new file")
+    else:
+        target.mkdir()
+        (target / "unselected.dcm").touch()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("must not enumerate or decode a substituted source")
+
+    monkeypatch.setattr(local_import, "_iter_visible_files", unexpected)
+    monkeypatch.setattr(_Preparation, "input", unexpected)
+    choice = local_import.LocalImportSource(str(target), directory)
+    store = LocalImportStore(tmp_path / "cache")
+    with pytest.raises(ImportErrorDetail) as caught:
+        store.prepare([choice])
+    assert str(target) not in str(caught.value)
+    assert not store.accepted_archives
+
+
+def test_typed_and_ordinary_import_sources_keep_order_and_deduplicate(tmp_path):
+    from isotome_core import local_import
+
+    first = tmp_path / "first.dcm"
+    folder = tmp_path / "series"
+    other = folder / "other.dcm"
+    folder.mkdir()
+    first.touch()
+    other.touch()
+    store = LocalImportStore(tmp_path / "cache")
+    assert store.prepare([
+        local_import.LocalImportSource(str(first), False),
+        local_import.LocalImportSource(str(folder), True),
+        first, str(folder),
+    ]) == (first.resolve(), other.resolve())
+    with pytest.raises(ImportErrorDetail):
+        store.prepare([first, local_import.LocalImportSource(str(first), True)])
+
+
+def test_unavailable_picked_source_hides_file_details(tmp_path, monkeypatch):
+    from isotome_core import local_import
+    from pathlib import Path
+
+    selected = (tmp_path / "not-for-display.dcm").resolve()
+    selected.touch()
+    stat = Path.stat
+
+    def unavailable(path, *args, **kwargs):
+        if path == selected:
+            raise PermissionError(str(selected))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", unavailable)
+    with pytest.raises(ImportErrorDetail) as caught:
+        LocalImportStore().prepare([local_import.LocalImportSource(str(selected), False)])
+    assert selected.name not in str(caught.value)
+    assert caught.value.__suppress_context__
+
+
 def make_zip(path, *, mixed=False):
     files = []
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:

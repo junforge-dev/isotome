@@ -27,6 +27,20 @@ class ImportErrorDetail(ValueError):
     """User-readable import error without patient paths or archive member names."""
 
 
+@dataclass(frozen=True, slots=True)
+class LocalImportSource:
+    """A path picked as a file or as a directory, including on retry."""
+
+    path: str
+    directory: bool
+
+    def __fspath__(self):
+        return self.path
+
+    def accepts(self, mode):
+        return stat.S_ISDIR(mode) if self.directory else stat.S_ISREG(mode)
+
+
 class _SevenZipInput(io.BufferedReader):
     """Only limit compressed payload reads. Headers require exact-length reads."""
 
@@ -214,13 +228,23 @@ class LocalImportStore:
             result, seen = [], set()
             for value in paths:
                 preparation.check()
-                path = Path(value).expanduser().resolve()
+                try:
+                    path = Path(value).expanduser().resolve()
+                    if path in seen and not isinstance(value, LocalImportSource):
+                        continue
+                    mode = path.stat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    raise ImportErrorDetail(_msg('text.0195')) from None
+                except (OSError, ValueError):
+                    raise ImportErrorDetail(_msg('text.0545')) from None
+                # Dispatch on this same observation. A second is_dir() can
+                # turn a selected file into a recursive walk after a rename.
+                if isinstance(value, LocalImportSource) and not value.accepts(mode):
+                    raise ImportErrorDetail(_msg('text.0545'))
                 if path in seen:
                     continue
                 seen.add(path)
-                if not path.exists():
-                    raise ImportErrorDetail(_msg('text.0195'))
-                if path.is_dir():
+                if stat.S_ISDIR(mode):
                     def unreadable(error):
                         raise ImportErrorDetail(_msg('text.0196')) from error
                     def checkpoint():
@@ -235,7 +259,7 @@ class LocalImportStore:
                             continue
                         if not file.is_symlink():
                             result.extend(preparation.input(file, 0))
-                elif path.is_file():
+                elif stat.S_ISREG(mode):
                     result.extend(preparation.input(path, 0))
                 else:
                     raise ImportErrorDetail(_msg('text.0197'))
