@@ -65,7 +65,11 @@ Patient ID, local issuer and available [issuer qualifiers](https://dicom.nema.or
 
 ## Anonymous DICOM copies
 
-[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) checks the native pixel length, RLE segments, frame indexes and JPEG metadata before changing any tags. If it raises `export.pixelLength` or `export.compressedMetadata`, stop the export and discard the staged batch. Legacy zero padding is accepted. Review the pixels for visible text and recognizable features before sharing. [Tests](tests/test_anonymous_pixel_bounds.py)
+[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) checks the native pixel layout, RLE segments, frame indexes and JPEG metadata before changing any tags. On `export.pixelLength`, `export.compressedMetadata` or `export.unusedBits`, stop the export and discard the staged batch.
+
+For JPEG-family copies the compressed frame dimensions, component count and precision must agree with the image header. JPEG 2000 and HTJ2K also encode the sign of each component. During reading, a decoded monochrome sample outside the declared range stops the frame with `codec.sampleRange` before rescaling.
+
+When copying native or RLE integer pixels, the unused bits must be zero throughout an instance or consistently sign-extended for signed samples. This conservative export rule can reject readable images. [DICOM PS3.5 §8.1.1](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/chapter_8.html) leaves the contents of unused bits unspecified. The check preserves the original pixel bytes on success. Review the image for visible text and recognizable features before sharing. [Tests](tests/test_anonymous_pixel_bounds.py)
 
 ## Installation
 

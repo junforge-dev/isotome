@@ -1,5 +1,6 @@
 """Image comments must not hitch a ride in unchanged anonymized Pixel Data."""
 from copy import deepcopy
+from struct import pack
 
 import numpy as np
 import pydicom
@@ -10,7 +11,7 @@ import pytest
 from isotome_core.codec_check import htj2k_sample
 from isotome_core.dicom_anonymizer import Anonymizer
 from isotome_core.errors import IsotomeValueError
-from isotome_core.pixel_codecs import decode_pixels
+from isotome_core.pixel_codecs import decode_pixels, iter_decoded_pixels, PixelDecodeError
 from tests.test_source_integrity import write_ct
 
 
@@ -39,6 +40,100 @@ def _reject(ds, stream):
         Anonymizer().apply(ds)
     assert caught.value.code == "export.compressedMetadata" and _PRIVATE.decode() not in str(caught.value)
     assert ds.PatientID == "TEST-42" and ds.PixelData == before and "PatientIdentityRemoved" not in ds
+
+
+@pytest.mark.parametrize("syntax", [uid.JPEGLSLossless, uid.JPEG2000Lossless, *_HT])
+@pytest.mark.parametrize("field", ["precision", "rows", "columns", "samples", "high-bit"])
+def test_anonymous_copy_requires_consistent_compressed_samples(tmp_path, syntax, field):
+    ds = _sample(tmp_path, syntax)
+    stream, = generate_frames(ds.PixelData, number_of_frames=1)
+    if field == "precision":
+        ds.BitsStored -= 1
+        ds.HighBit -= 1
+    elif field == "rows":
+        ds.Rows -= 1
+    elif field == "columns":
+        ds.Columns -= 1
+    elif field == "samples":
+        ds.SamplesPerPixel = 3
+    else:
+        ds.HighBit += 1
+    _reject(ds, stream)
+
+
+@pytest.mark.parametrize("syntax", [uid.JPEGLSLossless, uid.JPEG2000Lossless])
+def test_anonymous_copy_checks_precision_of_each_compressed_frame(tmp_path, syntax):
+    first = _sample(tmp_path, syntax)
+    second = pydicom.dcmread(tmp_path / "input")
+    second.Rows = second.Columns = 64
+    second.PixelRepresentation, second.BitsStored, second.HighBit = 0, 16, 15
+    samples = np.arange(4096, dtype="<u2").reshape(64, 64)
+    samples[::2, 1::3] |= 0x8000
+    second.PixelData = samples.tobytes()
+    second.compress(syntax, generate_instance_uid=False)
+    second.BurnedInAnnotation = second.RecognizableVisualFeatures = "NO"
+    clean = Anonymizer().apply(deepcopy(second))
+    np.testing.assert_array_equal(decode_pixels(clean), samples)
+    a, = generate_frames(first.PixelData, number_of_frames=1)
+    b, = generate_frames(second.PixelData, number_of_frames=1)
+    first.NumberOfFrames = 2
+    first.PixelData = encapsulate([a, a], fragments_per_frame=2)
+    assert Anonymizer().apply(deepcopy(first)).PixelData == first.PixelData
+    first.PixelData = encapsulate([a, b], fragments_per_frame=2)
+    before = first.PixelData
+    with pytest.raises(IsotomeValueError) as caught:
+        Anonymizer().apply(first)
+    assert caught.value.code == "export.compressedMetadata"
+    assert first.PixelData == before and "PatientIdentityRemoved" not in first
+
+    # Returning values above the declared range would propagate them
+    # directly into HU scaling, reconstruction and rendered exports.
+    good = np.arange(4096, dtype="<u2").reshape(64, 64)
+    path = tmp_path / "private-input.dcm"
+    first.save_as(path, enforce_file_format=True)
+    for source in (first, path):
+        np.testing.assert_array_equal(decode_pixels(source, index=0), good)
+        for options in ({"index": 1}, {}):
+            with pytest.raises(PixelDecodeError, match="codec.sampleRange") as error:
+                decode_pixels(source, **options)
+            assert "private-input" not in str(error.value)
+        frames = iter_decoded_pixels(source)
+        np.testing.assert_array_equal(next(frames), good)
+        with pytest.raises(PixelDecodeError, match="codec.sampleRange"):
+            next(frames)
+        with pytest.raises(PixelDecodeError, match="codec.sampleRange"):
+            next(iter_decoded_pixels(source, indices=[1]))
+
+
+@pytest.mark.parametrize("syntax", [uid.JPEG2000Lossless, *_HT])
+def test_jpeg2000_sample_sign_must_match_before_copy(tmp_path, syntax):
+    ds = _sample(tmp_path, syntax)
+    ds.PixelRepresentation ^= 1
+    stream, = generate_frames(ds.PixelData, number_of_frames=1)
+    _reject(ds, stream)
+
+
+def test_jpeg2000_checks_all_components_and_accounts_for_nonzero_origin(tmp_path):
+    ds = pydicom.dcmread(write_ct(tmp_path / "input", 0))
+    ds.PatientID = "TEST-42"
+    ds.BurnedInAnnotation = ds.RecognizableVisualFeatures = "NO"
+    ds.Rows = ds.Columns = 64
+    ds.PixelRepresentation, ds.BitsStored, ds.HighBit = 0, 12, 11
+    ds.SamplesPerPixel = 3
+    ds.PhotometricInterpretation, ds.PlanarConfiguration = "RGB", 0
+    samples = (np.arange(64 * 64 * 3, dtype="<u2") % 4096).reshape(64, 64, 3)
+    ds.PixelData = samples.tobytes()
+    ds.compress(uid.JPEG2000Lossless, generate_instance_uid=False)
+    clean = Anonymizer().apply(deepcopy(ds))
+    np.testing.assert_array_equal(clean.pixel_array, samples)
+    stream, = generate_frames(ds.PixelData, number_of_frames=1)
+    assert stream[2:4] == b"\xff\x51" and stream[42:51:3] == b"\x0b" * 3
+    # A translated grid can still describe the same number of samples.
+    shifted = (stream[:8] + pack(">4I", 192, 128, 128, 64) + stream[24:32]
+               + pack(">2I", 128, 64) + stream[40:])
+    ds.PixelData = encapsulate([shifted])
+    assert Anonymizer().apply(deepcopy(ds)).PixelData == ds.PixelData
+    _reject(ds, stream[:48] + b"\x0f" + stream[49:])
 
 
 @pytest.mark.parametrize("syntax", [uid.JPEGLSLossless, uid.JPEG2000Lossless, *_HT])

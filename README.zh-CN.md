@@ -65,7 +65,11 @@ DIMSE C-GET 为经典 CT、MR 分别保留常规传输语法和三种独立的 H
 
 ## 匿名 DICOM 副本
 
-[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) 会在更改标签前核对未压缩像素的长度、RLE 各段、帧索引和 JPEG 系列的附加信息。遇到 `export.pixelLength` 或 `export.compressedMetadata` 时，调用方应停止发布并丢弃本批暂存副本。旧文件的全零补齐可保留。该检查无法识别像素内的文字或人物特征，分享前仍需人工核对。[测试](tests/test_anonymous_pixel_bounds.py)
+[`Anonymizer.apply`](packages/isotome-core/src/isotome_core/dicom_anonymizer.py) 会在更改标签前核对未压缩像素布局、RLE 各段、帧索引和 JPEG 系列的附加信息。遇到 `export.pixelLength`、`export.compressedMetadata` 或 `export.unusedBits` 时，调用方应停止导出并丢弃本批暂存副本。
+
+复制 JPEG 系列影像时，逐帧核对压缩数据和影像头声明的尺寸、分量数和精度。JPEG 2000 与 HTJ2K 还核对各分量的符号。读取单通道压缩影像时，若样本超出声明范围，会在灰度换算前返回 `codec.sampleRange`。
+
+复制未压缩或 RLE 整数影像时，同一实例的未使用位须全为零，有符号影像也可统一使用符号扩展。[DICOM PS3.5 §8.1.1](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/chapter_8.html) 未规定这些位的内容，部分可正常显示的影像也可能被拒绝匿名导出。通过检查后会保留原像素字节。分享前仍需人工核对画面中的文字和人物特征。[测试](tests/test_anonymous_pixel_bounds.py)
 
 ## 安装与集成
 

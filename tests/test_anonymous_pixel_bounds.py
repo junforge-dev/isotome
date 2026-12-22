@@ -32,6 +32,122 @@ def _reject(ds, code="export.compressedMetadata"):
     assert "PatientIdentityRemoved" not in ds
 
 
+@pytest.mark.parametrize("syntax", [uid.ExplicitVRLittleEndian, uid.ExplicitVRBigEndian, uid.RLELossless])
+@pytest.mark.parametrize("allocated,stored", [(8, 6), (16, 12), (16, 8), (16, 7), (32, 20)])
+@pytest.mark.parametrize("mode", ["unsigned", "low", "sign"])
+def test_anonymous_copy_checks_undeclared_planes_across_frames(tmp_path, syntax, allocated, stored, mode):
+    ds = pydicom.dcmread(write_ct(tmp_path / "planes", 0))
+    ds.BitsAllocated, ds.BitsStored, ds.HighBit = allocated, stored, stored - 1
+    ds.PixelRepresentation = int(mode != "unsigned")
+    ds.NumberOfFrames = 2
+    dtype = f"<u{allocated // 8}"
+    # The sign is always set in these samples. Mixing zero fill and sign
+    # extension also carries a signal, even if every word alone looks normal.
+    low = np.arange(32, dtype=np.uint64) | (1 << (stored - 1))
+    spare = (1 << allocated) - (1 << stored)
+    if mode == "sign":
+        low |= spare
+
+    def encode(words):
+        sample = deepcopy(ds)
+        sample.PixelData = words.astype(dtype).tobytes()
+        if syntax == uid.RLELossless:
+            # Use complete byte planes. Some encoders reduce to one byte
+            # for <= 8 stored bits and refuse 32-bit cells altogether.
+            frames = []
+            for frame in words.reshape(2, 4, 4):
+                planes = np.moveaxis(frame.astype(dtype).view("u1").reshape(4, 4, -1), -1, 0)[::-1]
+                count = len(planes)
+                header = pack("<16I", count, *(64 + 20 * i for i in range(count)), *([0] * (15 - count)))
+                frames.append(header + b"".join(b"\x03" + row.tobytes() for p in planes for row in p))
+            sample.file_meta.TransferSyntaxUID = syntax
+            sample.PixelData = encapsulate(frames)
+        else:
+            sample.file_meta.TransferSyntaxUID = syntax
+            if syntax == uid.ExplicitVRBigEndian:
+                sample["PixelData"].VR = "OW"
+                sample.PixelData = np.frombuffer(sample.PixelData, "<u2").byteswap().tobytes()
+        return sample
+
+    _unchanged(encode(low))
+    low[-16:] ^= spare if mode != "unsigned" else 1 << (allocated - 1)
+    _reject(encode(low), "export.unusedBits")
+
+
+@pytest.mark.parametrize("syntax", [uid.ExplicitVRLittleEndian, uid.RLELossless])
+def test_anonymous_copy_checks_lowest_spare_bit_of_last_color_component(tmp_path, syntax):
+    ds = pydicom.dcmread(write_ct(tmp_path / "color", 0))
+    ds.SamplesPerPixel, ds.PhotometricInterpretation, ds.PlanarConfiguration = 3, "RGB", 0
+    ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 12, 11, 0
+    words = np.arange(48, dtype="<u2")
+    words[-1] |= 1 << 12
+    ds.PixelData = words.tobytes()
+    if syntax == uid.RLELossless:
+        ds.compress(syntax, encoding_plugin="pydicom", generate_instance_uid=False)
+    _reject(ds, "export.unusedBits")
+
+
+@pytest.mark.parametrize("syntax", [uid.ExplicitVRLittleEndian, uid.RLELossless])
+@pytest.mark.parametrize("stored", [7, 8, 12, 15])
+def test_sign_extension_matches_each_sample_across_literal_repeat_and_block_boundaries(tmp_path, syntax, stored):
+    ds = pydicom.dcmread(write_ct(tmp_path / "signed", 0))
+    ds.Rows, ds.Columns = 257, 259
+    values = np.resize(np.array([-1, 5, -63, 0, 3, -8, -8, -8, -8], dtype="<i2"), (257, 259))
+    values[:3] = 1  # No choice between zero fill and sign extension yet.
+
+    def encode(words):
+        sample = deepcopy(ds)
+        # Compress full words, including the high bits hidden by the reader.
+        sample.PixelData = words.tobytes()
+        if syntax == uid.RLELossless:
+            sample.compress(syntax, encoding_plugin="pydicom", generate_instance_uid=False)
+        sample.BitsStored, sample.HighBit = stored, stored - 1
+        return sample
+
+    _unchanged(encode(values))
+    for index in (32767, 32768, 65535, 65536, values.size - 1):
+        changed = values.copy().view("<u2")
+        changed.flat[index] ^= (1 << 16) - (1 << stored)
+        _reject(encode(changed), "export.unusedBits")
+
+
+@pytest.mark.parametrize("syntax", [uid.ExplicitVRLittleEndian, uid.ExplicitVRBigEndian])
+@pytest.mark.parametrize("rows", [1, 3])
+def test_one_bit_checks_only_padding_after_last_frame(tmp_path, syntax, rows):
+    ds = pydicom.dcmread(write_ct(tmp_path / "one", 0))
+    ds.Rows, ds.Columns, ds.NumberOfFrames = rows, 11, 2
+    ds.BitsAllocated = ds.BitsStored = 1
+    ds.HighBit, ds.PixelRepresentation = 0, 0
+    ds.file_meta.TransferSyntaxUID = syntax
+    ds["PixelData"].VR = "OW"
+    count = rows * 11 * 2
+    cells = bytearray(np.packbits(np.ones(count, "u1"), bitorder="little").tobytes())
+    cells += bytes(len(cells) % 2)
+    for bad in (False, True):
+        if bad:
+            cells[(count - 1) // 8] |= 0x80
+        ds.PixelData = (bytes(cells) if syntax != uid.ExplicitVRBigEndian
+                        else np.frombuffer(cells, "<u2").byteswap().tobytes())
+        if bad:
+            _reject(ds, "export.unusedBits")
+        else:
+            _unchanged(ds)
+
+
+@pytest.mark.parametrize("keyword,value", [
+    ("HighBit", 15), ("BitsStored", 17), ("BitsStored", 0),
+    ("PixelRepresentation", 2), ("HighBit", None), ("BitsStored", None),
+])
+def test_anonymous_copy_requires_an_unambiguous_integer_layout(tmp_path, keyword, value):
+    ds = pydicom.dcmread(write_ct(tmp_path / "layout", 0))
+    ds.BitsStored, ds.HighBit = 12, 11
+    if value is None:
+        del ds[keyword]
+    else:
+        setattr(ds, keyword, value)
+    _reject(ds, "export.pixelLength")
+
+
 @pytest.mark.parametrize("syntax", uid.UncompressedTransferSyntaxes)
 def test_native_rejects_bytes_past_last_frame_but_accepts_old_zero_fill(tmp_path, syntax):
     ds = pydicom.dcmread(write_ct(tmp_path / "native", 0))
@@ -56,6 +172,7 @@ def test_native_length_uses_the_encoded_layout(tmp_path, bits, channels, photo, 
     ds.Rows, ds.Columns, ds.NumberOfFrames = rows, cols, frames
     ds.SamplesPerPixel, ds.PhotometricInterpretation = channels, photo
     ds.BitsAllocated = ds.BitsStored = bits
+    ds.HighBit, ds.PixelRepresentation = bits - 1, 0
     ds.PixelData = b"\x01" * nbytes + bytes(nbytes % 2)
     _unchanged(ds)
     ds.PixelData += _MARKER
@@ -66,6 +183,7 @@ def test_native_big_endian_odd_word_swaps_the_pad_and_last_sample(tmp_path):
     ds = pydicom.dcmread(write_ct(tmp_path / "native", 0))
     ds.file_meta.TransferSyntaxUID = uid.ExplicitVRBigEndian
     ds.Rows, ds.Columns, ds.BitsAllocated = 1, 3, 8
+    ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 8, 7, 0
     ds["PixelData"].VR = "OW"
     ds.PixelData = b"\x02\x01\x00\x03"
     _unchanged(ds)

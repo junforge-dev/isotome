@@ -20,6 +20,18 @@ DATA = Path(__file__).parent / "htj2k"
 RAMP = np.arange(4096, dtype=np.uint16).reshape(64, 64)
 
 
+@pytest.mark.parametrize("syntax", [HTJ2KLossless, HTJ2KLosslessRPCL, HTJ2K])
+def test_reject_out_of_range_decoded_ht_samples(syntax):
+    ds = htj2k_sample(syntax)
+    # HT codestream still encodes 12-bit samples. A declaration suggesting
+    # 11 bits must not allow the high-magnitude values into measurements.
+    ds.BitsStored, ds.HighBit = 11, 10
+    with pytest.raises(codecs.PixelDecodeError, match="codec.sampleRange"):
+        codecs.decode_pixels(ds)
+    with pytest.raises(codecs.PixelDecodeError, match="codec.sampleRange"):
+        next(codecs.iter_decoded_pixels(ds))
+
+
 @pytest.mark.parametrize("syntax,flag,expected", [
     (HTJ2K, "01", True), (HTJ2K, "00", False), (HTJ2K, None, False),
     (HTJ2KLossless, "01", True), (HTJ2KLosslessRPCL, "01", True),

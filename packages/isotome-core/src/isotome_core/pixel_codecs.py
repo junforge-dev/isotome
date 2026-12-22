@@ -123,8 +123,22 @@ def native_rgb_layout(stream, header, size):
     return stream.tell(), options
 
 
+def _check_samples(values, header, uid):
+    # A JPEG-family decoder may use the precision of the compressed frame
+    # even if the DICOM header says otherwise. Never mask those samples or
+    # turn them into plausible HU by applying a slope and intercept.
+    if header.SamplesPerPixel == 1:
+        bits = int(header.BitsStored)
+        if 0 < bits < values.dtype.itemsize * 8:
+            low = -(1 << (bits - 1)) if header.PixelRepresentation else 0
+            if int(values.min()) < low or int(values.max()) >= low + (1 << bits):
+                raise PixelDecodeError("codec.sampleRange", syntax=uid.name, bits=bits)
+    return values
+
+
 def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
-    options, uid = decoder_options(_header(source, header))
+    header = _header(source, header)
+    options, uid = decoder_options(header)
     try:
         if native_rgb is not None:
             offset, pixel_options = native_rgb
@@ -132,26 +146,28 @@ def decode_pixels(source, *, header=None, native_rgb=None, **kwargs):
             # Use the same decoder, validation and planar handling as pixel_array.
             return get_decoder(uid).as_array(source, validate=True, **pixel_options, **kwargs)[0]
         try:
-            return pixel_array(source, **options, **kwargs)
+            values = pixel_array(source, **options, **kwargs)
         except ValueError:
             dataset = _dataset_fallback(source, kwargs)
             if dataset is None:
                 raise
-            return pixel_array(dataset, **options, **kwargs)
-    except (OSError, MemoryError):
+            values = pixel_array(dataset, **options, **kwargs)
+        return _check_samples(values, header, uid) if options else values
+    except (OSError, MemoryError, PixelDecodeError):
         raise
     except Exception as exc:
         raise PixelDecodeError("codec.failed", syntax=uid.name) from exc
 
 
 def iter_decoded_pixels(source, *, header=None, **kwargs):
-    options, uid = decoder_options(_header(source, header))
+    header = _header(source, header)
+    options, uid = decoder_options(header)
     yielded = False
     try:
         try:
             for frame in iter_pixels(source, **options, **kwargs):
                 yielded = True
-                yield frame
+                yield _check_samples(frame, header, uid) if options else frame
         except ValueError:
             # Never duplicate already emitted frames after a later failure.
             if yielded:
@@ -159,8 +175,9 @@ def iter_decoded_pixels(source, *, header=None, **kwargs):
             dataset = _dataset_fallback(source, kwargs)
             if dataset is None:
                 raise
-            yield from iter_pixels(dataset, **options, **kwargs)
-    except (OSError, MemoryError):
+            for frame in iter_pixels(dataset, **options, **kwargs):
+                yield _check_samples(frame, header, uid) if options else frame
+    except (OSError, MemoryError, PixelDecodeError):
         raise
     except Exception as exc:
         raise PixelDecodeError("codec.failed", syntax=uid.name) from exc
