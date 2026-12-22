@@ -62,66 +62,85 @@ def unpack_scalar(rgba, lower, span):
     return np.where(rgba[...,3] > 0, lower+codes.astype(np.float64)*(span/16777215),np.nan)
 
 
+def _sample_axis(source, count):
+    """Pixel-center grid with integer weights summing to 2 * count."""
+    scale = 2 * count
+    grid = (2 * np.arange(count, dtype=np.intp) + 1) * source - count
+    np.clip(grid, 0, (source - 1) * scale, out=grid)
+    left, remainder = np.divmod(grid, scale)
+    right = np.minimum(left + 1, source - 1)
+    weight = remainder.astype(np.float64)
+    return left, right, scale - weight, weight
+
+
 def resample_display(frame, width, height):
     """Pixel-center aligned bilinear sampling before VOI/LUT, in bounded strips."""
     pixels = frame.pixels
     rows, columns = pixels.shape
     binary = frame.voi_lut_function == "LINEAR" and frame.window.width <= 1
-    native = type(pixels) is np.ndarray and pixels.dtype == np.float32
-    if native and not binary and (columns, rows) == (width, height):
+    if (columns, rows) == (width, height):
         gray = DicomLoader.apply_window(
             pixels, frame.window, frame.inverted, minimum_width=1e-9,
             voi_lut_function=frame.voi_lut_function)
         return apply_color_map(gray, frame.color_map)
-    x = np.clip((np.arange(width)+.5)*columns/width-.5,0,columns-1)
-    y = np.clip((np.arange(height)+.5)*rows/height-.5,0,rows-1)
-    x0, y0 = x.astype(np.intp), y.astype(np.intp)
-    x1, y1 = np.minimum(x0+1,columns-1), np.minimum(y0+1,rows-1)
-    wx, wy = (x-x0).astype(np.float32), (y-y0).astype(np.float32)
-    wx_left = 1 - wx
-    # One linear gather is substantially cheaper than a pair of broadcast
-    # indices on a native plane. Never flatten a strided view by copying it.
-    flat = None
-    if native and pixels.flags.c_contiguous:
-        flat = pixels.reshape(-1)
-    # All four finite weights sum to one within float32 error, well above
-    # the coverage threshold. Don't scan a large source for a small thumbnail.
-    full_coverage = (flat is not None and not binary and pixels.size <= 4 * width * height
-                     and all(np.isfinite(pixels[block]).all() for block in display_rows(pixels)))
-    out = np.empty((height,width),dtype=np.uint8)
-    # Interpolate signed distance to the threshold so a flat patch exactly
-    # on it cannot flip between black and white due to weight rounding.
-    window = WindowLevel(0.5, 1.0) if binary else frame.window
-    for start in range(0,height,64):
-        end = min(start+64,height)
-        a, b = y0[start:end,None], y1[start:end,None]
-        wy_chunk = wy[start:end,None]
-        values = np.zeros((end-start,width),dtype=np.float64 if binary else np.float32)
-        coverage = None if full_coverage else np.zeros_like(values)
-        # Materialize one neighbour at a time. Keep the original products
-        # and addition order, including for narrow windows near a threshold.
-        wy_top = 1 - wy_chunk
-        for iy, ix, dy, dx in ((a, x0, wy_top, wx_left), (a, x1, wy_top, wx),
-                               (b, x0, wy_chunk, wx_left), (b, x1, wy_chunk, wx)):
-            sample = flat[iy * columns + ix] if flat is not None else pixels[iy, ix]
-            weight = dy * dx
-            if coverage is None:
-                # Advanced indexing produced a private float32 buffer.
-                sample *= weight
-                values += sample
-                continue
-            valid = np.isfinite(sample)
-            if binary:
-                sample = sample.astype(np.float64) - (frame.window.center - 0.5)
-            if flat is not None and valid.all():
-                values += sample * weight
-                coverage += weight
+
+    # Four rounded float32 products can turn a uniform patch into visible
+    # noise at a narrow window. Accumulate unnormalised weights in float64,
+    # then divide once. At up to 4096 x 4096 the common divisor uses at most
+    # 27 bits, leaving room for a 24-bit source significand.
+    x0, x1, left, right = _sample_axis(columns, width)
+    y0, y1, top, bottom = _sample_axis(rows, height)
+    scale = 4 * width * height
+    # For binary windows and sources with more than 24 significant bits,
+    # accumulate distances to the window center to retain tiny differences.
+    recenter = (binary or pixels.dtype.itemsize > 4
+                or (pixels.dtype.itemsize == 4 and pixels.dtype.kind in "iu"))
+    window = WindowLevel(0., frame.window.width) if recenter else frame.window
+    out = np.empty((height, width), dtype=np.uint8)
+
+    def blend(a, b, ia, ib, up, down):
+        horizontal = a * left
+        horizontal += b * right
+        result = horizontal[ia]
+        result *= up
+        result += horizontal[ib] * down
+        return result
+
+    # Reuse the horizontal pass across rows when enlarging. For thumbnails
+    # gather just the two source rows per output line, even on strided planes.
+    # Keep up to 24K output samples and twice as many input samples per strip.
+    strip = min(64, max(1, (24 * 1024) // width))
+    flat = pixels.reshape(-1) if pixels.flags.c_contiguous else None
+    for start in range(0, height, strip):
+        end = min(start + strip, height)
+        up, down = top[start:end, None], bottom[start:end, None]
+        first, stop = y0[start], y1[end - 1] + 1
+        if stop - first <= 2 * (end - start):
+            ia, ib = y0[start:end] - first, y1[start:end] - first
+            rows_in = pixels[first:stop]
+            a, b = rows_in[:, x0], rows_in[:, x1]
+        else:
+            lines = np.concatenate([y0[start:end], y1[start:end]])[:, None]
+            ia = slice(None, end - start)
+            ib = slice(end - start, None)
+            if flat is not None:
+                offsets = lines * columns
+                a, b = flat[offsets + x0], flat[offsets + x1]
             else:
-                values += np.where(valid, sample, 0) * weight
-                coverage += valid * weight
-        if coverage is not None:
-            values[coverage < .99999] = np.nan
+                a, b = pixels[lines, x0], pixels[lines, x1]
+        if recenter:
+            a = np.subtract(a, frame.window.center, dtype=np.float64)
+            b = np.subtract(b, frame.window.center, dtype=np.float64)
+        coverage = None
+        valid_a, valid_b = np.isfinite(a), np.isfinite(b)
+        if not (valid_a.all() and valid_b.all()):
+            coverage = blend(valid_a, valid_b, ia, ib, up, down)
+            coverage[coverage < scale * .99999] = np.nan
+            a[~valid_a] = 0
+            b[~valid_b] = 0
+        values = blend(a, b, ia, ib, up, down)
+        values /= scale if coverage is None else coverage
         out[start:end] = DicomLoader.apply_window(
             values, window, frame.inverted, minimum_width=1e-9,
             voi_lut_function=frame.voi_lut_function)
-    return apply_color_map(out,frame.color_map)
+    return apply_color_map(out, frame.color_map)
