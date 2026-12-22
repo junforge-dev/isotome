@@ -28,6 +28,7 @@ from isotome_core.model.dicom_core import (
     DicomVolume,
     VolumeGeometry,
 )
+from isotome_core.volume_read_ahead import volume_read_ahead
 from isotome_core.volume_storage import empty_voxel_grid as _allocate_volume
 
 logger = logging.getLogger(__name__)
@@ -521,8 +522,11 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     representative_meta: InstanceDisplayMeta | None = None
     lossy_history = False
 
+    hint = volume_read_ahead(instances, modality)
     for index, instance in enumerate(instances):
         check_render_cancelled()
+        if hint is not None and not hint(index):
+            hint = None
         dataset, modality_pixels = loader.read_frame(instance.path, instance.frame_index,
                                                      expected_instance=instance)
         lossy_history = lossy_history or has_lossy_history(dataset)
