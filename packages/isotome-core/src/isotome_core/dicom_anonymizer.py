@@ -27,11 +27,26 @@ _OVERLAY_LAYOUT = frozenset({
 })
 
 
+def _check_pixel_declarations(dataset):
+    # PS3.3 C.7.6.1: both are optional, single-valued YES/NO codes.
+    # Retaining arbitrary CS text (also in nested references) can itself
+    # identify a person. Never infer NO from a missing or empty declaration.
+    for tag in (0x00280301, 0x00280302):
+        if tag not in dataset:
+            continue
+        element = dataset[tag]
+        value = element.value
+        if element.VR != "CS" or not (element.is_empty or (
+                isinstance(value, str) and value.strip(" ").upper() in {"YES", "NO", ""})):
+            raise IsotomeValueError("export.pixelDeclaration")
+
+
 def check_pixel_identity(dataset):
     if pixel_identity_flag(dataset, "BurnedInAnnotation") == "YES":
         raise ValueError(_msg('text.0155'))
     if pixel_identity_flag(dataset, "RecognizableVisualFeatures") == "YES":
         raise ValueError(_msg('text.0156'))
+    _check_pixel_declarations(dataset)
     # PS3.3 C.9.2 stores an overlay separately with one allocated bit at
     # position zero. Damaged legacy images may lack either or both markers.
     # Stripping the overlay tags would leave its text in untouched Pixel Data.
@@ -258,8 +273,10 @@ class Anonymizer:
     def _clean(self, dataset, *, root=False):
         # Only the root pixels passed the source checks. A retained reference
         # must not carry an unchecked image. Discarded icons never reach here.
-        if not root and any(tag in dataset for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009)):
-            raise IsotomeValueError("export.pixelLength")
+        if not root:
+            if any(tag in dataset for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009)):
+                raise IsotomeValueError("export.pixelLength")
+            _check_pixel_declarations(dataset)
         # (0028,2000) is opaque to ordinary DICOM text cleaning. An ICC
         # description may identify its source, while dropping the profile can
         # change the colors. Check every retained item, not discarded icons.

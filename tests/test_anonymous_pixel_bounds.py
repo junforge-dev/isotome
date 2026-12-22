@@ -16,6 +16,52 @@ from tests.test_source_integrity import write_ct
 _MARKER = b"SYNTHETIC-000001"
 
 
+@pytest.mark.parametrize("keyword", ["BurnedInAnnotation", "RecognizableVisualFeatures"])
+@pytest.mark.parametrize("vr,value", [
+    ("CS", "SYNTHETIC_781"), ("CS", ["NO", "SYNTHETIC_781"]),
+    ("CS", ["NO", "NO"]), ("OB", b"SYNTHETIC_781\0"),
+])
+@pytest.mark.parametrize("nested", [False, True])
+def test_pixel_flags_cannot_retain_uncontrolled_text(tmp_path, keyword, vr, value, nested):
+    from isotome_core.dicom_anonymizer import check_pixel_identity
+
+    path = write_ct(tmp_path / "study", 0)
+    ds = pydicom.dcmread(path)
+    if nested:
+        ds.SourceImageSequence = [pydicom.Dataset()]
+        target = ds.SourceImageSequence[0]
+        target.ReferencedSOPClassUID = ds.SOPClassUID
+        target.ReferencedSOPInstanceUID = "2.25.7734"
+    else:
+        target = ds
+    target.add_new(keyword, vr, value)
+    ds.save_as(path, enforce_file_format=True)
+    before = path.read_bytes()
+    if not nested:
+        header = pydicom.dcmread(path, stop_before_pixels=True)
+        with pytest.raises(IsotomeValueError, match="export.pixelDeclaration"):
+            check_pixel_identity(header)
+    source = pydicom.dcmread(path)
+    with pytest.raises(IsotomeValueError) as caught:
+        Anonymizer().apply(source)
+    assert caught.value.code == "export.pixelDeclaration"
+    assert "SYNTHETIC" not in str(caught.value) and "PatientIdentityRemoved" not in source
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", [None, "", " NO ", "NO"])
+def test_empty_or_clear_pixel_flags_and_discarded_icons_still_export(tmp_path, value):
+    ds = pydicom.dcmread(write_ct(tmp_path / "study", 0))
+    ds.BurnedInAnnotation = ds.RecognizableVisualFeatures = value
+    ds.IconImageSequence = [pydicom.Dataset()]
+    ds.IconImageSequence[0].BurnedInAnnotation = "SYNTHETIC_781"
+    data = ds.PixelData
+    clean = Anonymizer().apply(ds)
+    assert clean.PatientIdentityRemoved == "YES" and clean.PixelData == data
+    assert "IconImageSequence" not in clean
+    assert clean.BurnedInAnnotation == clean.RecognizableVisualFeatures == value
+
+
 @pytest.mark.parametrize("keyword", ["PixelData", "FloatPixelData", "DoubleFloatPixelData"])
 @pytest.mark.parametrize("container", ["ReferencedImageSequence", "SourceImageSequence",
                                       "IconImageSequence", "OriginalAttributesSequence"])
