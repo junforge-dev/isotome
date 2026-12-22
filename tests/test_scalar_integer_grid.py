@@ -64,3 +64,30 @@ def test_strided_mixed_values_across_row_blocks(low, high):
     np.testing.assert_array_equal(np.floor(restored[valid]), np.floor(pixels[valid]))
     np.testing.assert_array_equal(np.ceil(restored[valid]), np.ceil(pixels[valid]))
     assert np.max(np.abs(restored[valid] - pixels[valid])) <= span / 16777215
+
+
+@pytest.mark.parametrize("dtype", ["f4", ">f8"])
+def test_sparse_fractions_do_not_gather_integral_pixels(dtype, monkeypatch):
+    # A resampled border in the last strip must not turn every interior
+    # pixel into a candidate for boundary correction.
+    samples = np.full((519, 1024), 112, dtype=dtype)[::-1, ::-1]
+    samples[0, :3] = [-1024, 3522, np.nan]
+    samples[-1, :3] = [111.9998, 112.0002, 112.25]
+    samples.flags.writeable = False
+    counts = []
+    find = np.flatnonzero
+
+    def record(mask):
+        indices = find(mask)
+        counts.append(indices.size)
+        return indices
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "flatnonzero", record)
+        rgba, lower, span = pack_scalar(samples, integer_grid=True)
+
+    assert sum(counts) <= 3
+    decoded = unpack_scalar(rgba, lower, span)
+    np.testing.assert_array_equal(np.floor(decoded), np.floor(samples))
+    np.testing.assert_array_equal(np.ceil(decoded), np.ceil(samples))
+    np.testing.assert_allclose(decoded, samples, rtol=0, atol=span / 16777215)

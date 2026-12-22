@@ -38,6 +38,11 @@ def _grid_codes(block, finite, origin, units, integral):
     # Preserve the side of the boundary, including in the inverted display.
     # A value just below 112 and one equal to 112 must not share its code.
     edge = ((codes & (units - 1)) == 0) & finite
+    if not edge.any():
+        return codes
+    # Exact integers never need correction. Gathering them would create
+    # several full-strip arrays for a single fractional sample elsewhere.
+    edge &= block != np.trunc(block)
     if edge.any():
         near = np.flatnonzero(edge)
         values = codes.ravel()
