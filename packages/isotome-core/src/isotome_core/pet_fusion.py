@@ -80,21 +80,65 @@ def geometry_fingerprint(volume):
     return sha256(json.dumps(asdict(volume.geometry), sort_keys=True).encode()).hexdigest()
 
 
-def registration_document(ct, pet, ct_for, pet_for, matrix, pivot):
-    return dict(version=1, direction="PET_LPS_TO_CT_LPS", ctSeriesUID=ct.series_uid,
-                petSeriesUID=pet.series_uid, ctFrameOfReferenceUID=ct_for,
-                petFrameOfReferenceUID=pet_for, ctGeometry=geometry_fingerprint(ct),
-                petGeometry=geometry_fingerprint(pet), matrix=rigid_matrix(matrix).tolist(),
-                pivot=np.asarray(pivot, dtype=float).tolist())
+def _registration_source(volume, series):
+    """Identify source frames and their scalar grid independently of paths and display units."""
+    if volume.series_uid != series.series_instance_uid or not series.instances:
+        raise ValueError(_msg("results.changedSource"))
+    # Include both SOP UIDs. Do not serialize file revisions or a collision key
+    # assigned by one particular import. Files may have moved or been reordered.
+    frames = sorted(json.dumps((
+        i.study_instance_uid, i.patient_id, i.patient_id_issuer, i.patient_id_scope, i.patient_name,
+        i.sop_instance_uid, i.media_storage_sop_instance_uid or i.sop_instance_uid,
+        i.frame_index, i.image_position_patient,
+    ), separators=(",", ":"), allow_nan=False) for i in series.instances)
+    pixels = volume.source_pixels if volume.source_pixels is not None else volume.modality_pixels
+    # A change of window or SUV display must not change the identity. Use
+    # decoded values rather than container bytes or a path-dependent cache key.
+    if pixels.ndim != 3 or not pixels.size or pixels.dtype.kind not in "iuf":
+        raise ValueError(_msg("results.changedSource"))
+    dtype = pixels.dtype.newbyteorder("<")
+    digest = sha256(json.dumps((volume.series_uid, frames, pixels.shape, dtype.str),
+                               separators=(",", ":")).encode())
+    if pixels.flags.c_contiguous and pixels.dtype == dtype:
+        digest.update(memoryview(pixels).cast("B"))
+    else:
+        for plane in pixels:
+            digest.update(memoryview(np.ascontiguousarray(plane, dtype=dtype)).cast("B"))
+    return digest.hexdigest()
 
 
-def load_registration_document(document, expected):
-    if not isinstance(document, dict):
+def registration_document(ct, pet, ct_for, pet_for, matrix, pivot, *, ct_series=None, pet_series=None):
+    """Pass both scanned series for source-checked v2. The six-argument API is legacy v1."""
+    if (ct_series is None) != (pet_series is None):
+        raise ValueError(_msg("results.changedSource"))
+    result = dict(version=1, direction="PET_LPS_TO_CT_LPS", ctSeriesUID=ct.series_uid,
+                  petSeriesUID=pet.series_uid, ctFrameOfReferenceUID=ct_for,
+                  petFrameOfReferenceUID=pet_for, ctGeometry=geometry_fingerprint(ct),
+                  petGeometry=geometry_fingerprint(pet), matrix=rigid_matrix(matrix).tolist(),
+                  pivot=np.asarray(pivot, dtype=float).tolist())
+    if ct_series is not None:
+        result.update(version=2, ctSource=_registration_source(ct, ct_series),
+                      petSource=_registration_source(pet, pet_series))
+    return result
+
+
+def load_registration_document(document, expected, *, allow_legacy=False):
+    if not isinstance(document, dict) or type(document.get("version")) is not int:
         raise ValueError(_msg('text.0265'))
-    for key in ("version", "direction", "ctSeriesUID", "petSeriesUID",
+    version = document["version"]
+    if version not in (1, 2) or (version == 1 and ("ctSource" in document or "petSource" in document)):
+        raise ValueError(_msg('text.0265'))
+    if version != expected["version"] and not (allow_legacy and version == 1 and expected["version"] == 2):
+        raise ValueError(_msg('text.0266', value1="version"))
+    for key in ("direction", "ctSeriesUID", "petSeriesUID",
                 "ctFrameOfReferenceUID", "petFrameOfReferenceUID", "ctGeometry", "petGeometry"):
         if document.get(key) != expected.get(key):
             raise ValueError(_msg('text.0266', value1=key))
+    if version == 2:
+        for key in ("ctSource", "petSource"):
+            digest = document.get(key)
+            if not isinstance(digest, str) or len(digest) != 64 or digest != expected.get(key):
+                raise ValueError(_msg('text.0266', value1=key))
     pivot = np.asarray(document.get("pivot"), dtype=float)
     if pivot.shape != (3,) or not np.isfinite(pivot).all():
         raise ValueError(_msg('text.0267'))
