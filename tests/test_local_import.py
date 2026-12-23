@@ -249,6 +249,48 @@ def test_interruption_rolls_back_only_current_input(tmp_path, monkeypatch, reaso
     assert store._archive_sources == {old.parent: previous.resolve()}
 
 
+def test_observe_outer_archive_before_any_extraction(tmp_path):
+    inner = tmp_path / "inner.zip"
+    make_zip(inner)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    outer = inputs / "without-extension"
+    with zipfile.ZipFile(outer, "w") as archive:
+        archive.write(inner, "nested.zip")
+    plain = inputs / "image.dcm"
+    plain.write_bytes(b"plain")
+    cache = tmp_path / "work"
+    store = LocalImportStore(cache)
+    seen = []
+
+    def observe(path):
+        assert not cache.exists()
+        seen.append(path)
+
+    files = store.prepare([inputs, outer], before_archive=observe)
+    assert seen == [outer.resolve()]
+    assert plain.resolve() in files and len(files) == 25
+    assert {store.source_for(p) for p in files} == {plain.resolve(), outer.resolve()}
+
+
+def test_archive_check_failure_discards_only_the_current_batch(tmp_path):
+    prior, first, last = [tmp_path / name for name in ("prior.zip", "first.zip", "last.zip")]
+    for path in (prior, first, last):
+        make_zip(path)
+    store = LocalImportStore(tmp_path / "work")
+    saved = store.prepare([prior])
+
+    def reject(path):
+        if path == last.resolve():
+            raise OSError("source changed")
+
+    with pytest.raises(OSError, match="source changed"):
+        store.prepare([first, last], before_archive=reject)
+    assert store.accepted_archives == (prior.resolve(),)
+    assert all(file.is_file() for file in saved)
+    assert len(list(store.root.iterdir())) == 1
+
+
 def test_nested_zip_charges_total_once_per_extraction_and_tracks_outer_origin(tmp_path):
     inner = tmp_path / "inner.zip"
     files = make_zip(inner)

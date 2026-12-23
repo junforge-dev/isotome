@@ -221,8 +221,13 @@ class LocalImportStore:
         finally:
             self._pending_archives = None
 
-    def prepare(self, paths, *, cancelled=lambda: False, progress=lambda message: None):
-        preparation = _Preparation(self, cancelled, progress)
+    def prepare(self, paths, *, cancelled=lambda: False, progress=lambda message: None, before_archive=None):
+        """Call before_archive(path) once per outer archive before extracting it.
+
+        The observer runs on the importing thread. An exception aborts the batch
+        and removes its new extractions. Nested archives share the outer source.
+        """
+        preparation = _Preparation(self, cancelled, progress, before_archive)
         try:
             preparation.report(_msg('text.0194'), force=True)
             result, seen = [], set()
@@ -273,8 +278,9 @@ class LocalImportStore:
 
 
 class _Preparation:
-    def __init__(self, store, cancelled, progress):
+    def __init__(self, store, cancelled, progress, before_archive=None):
         self.store, self.cancelled, self.progress = store, cancelled, progress
+        self.before_archive = before_archive
         self.created, self.seen = [], set()
         self._copied_headers = {}
         self._last_parent = None
@@ -360,6 +366,9 @@ class _Preparation:
             return [path]
         if depth >= self.store.limits.max_depth:
             raise ImportErrorDetail(_msg('text.0205'))
+        if depth == 0 and self.before_archive is not None:
+            self.before_archive(path)
+            self.check()
         root = Path(tempfile.mkdtemp(prefix="archive-", dir=self.store.root))
         self.created.append(root)
         self.store._register_archive(root, path)
