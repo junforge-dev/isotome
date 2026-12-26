@@ -214,9 +214,10 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
     read = _header_reader(dataset)
     study_uid = _as_str(read("StudyInstanceUID"))
     series_uid = _as_str(read("SeriesInstanceUID"))
-    sop_instance_uid = _as_str(read("SOPInstanceUID"))
+    sop_instance_uid = read("SOPInstanceUID")
 
-    if not series_uid or not sop_instance_uid:
+    # A list of UIDs must never become a single source identity via str().
+    if not series_uid or not isinstance(sop_instance_uid, str) or not sop_instance_uid.strip():
         return None
 
     image_position = _as_float_tuple(
@@ -274,7 +275,7 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         rows=_as_int(read("Rows")),
         columns=_as_int(read("Columns")),
         transfer_syntax=_transfer_syntax_name(dataset),
-        sop_instance_uid=sop_instance_uid,
+        sop_instance_uid=str(sop_instance_uid),
         media_storage_sop_instance_uid=_as_str(
             getattr(getattr(dataset, "file_meta", None), "MediaStorageSOPInstanceUID", "")
         ).strip(),
@@ -470,10 +471,17 @@ def _expand_frames(file_path, dataset, revision):
             raise ValueError("Invalid image type or sequence VR")
     base = _read_instance(file_path, dataset, revision=revision)
     if base is None or not base.rows or not base.columns:
-        # Part 10 file meta alone can survive truncation. Non-image objects
-        # such as reports do not need a pixel matrix and remain inspectable.
-        sop = dataset.get("SOPClassUID") or getattr(dataset.file_meta, "MediaStorageSOPClassUID", None)
-        if "Image Storage" in getattr(sop, "name", ""):
+        # A damaged image may lose its class or even both dimensions. Look
+        # only at the top level so a nested icon does not flag a report.
+        sop = dataset.get("SOPClassUID")
+        media = getattr(dataset.file_meta, "MediaStorageSOPClassUID", None)
+        image_class = any("Image Storage" in getattr(uid, "name", "") for uid in (sop, media))
+        # Only infer an image from the pixel module when the mandatory
+        # identity was lost. Non-image objects can have ancillary pixel tags.
+        pixel_layout = (("Rows" in dataset and "Columns" in dataset)
+                        or all(tag in dataset for tag in ("SamplesPerPixel", "PhotometricInterpretation",
+                                                          "BitsAllocated")))
+        if image_class or (base is None and pixel_layout):
             raise ValueError("Missing image identity or matrix")
     if base is None:
         return ()

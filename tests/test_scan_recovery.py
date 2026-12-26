@@ -8,6 +8,7 @@ import pytest
 from isotome_core import dicom_scanner
 from isotome_core.errors import IsotomeValueError
 from isotome_core.series_import import merge_import_snapshot
+from isotome_core.volume_manager import VolumeBuildError, VolumeManager
 from isotome_pacs.client import PacsError
 from tests.test_pacs_completed_scan import LocalClient, receive
 from tests.test_source_integrity import scan, write_ct
@@ -66,6 +67,66 @@ def test_conflicts_after_bad_header_still_reject_batch(tmp_path):
              write_ct(tmp_path / 'other', 2, patient='different')]
     with pytest.raises(IsotomeValueError, match='import.conflictingSeries'):
         scan(paths)
+
+
+@pytest.mark.parametrize("bad_index", [0, 1, 2])
+@pytest.mark.parametrize("damage_kind", [
+    "no-class", "unknown-class", "multiple-uids", "no-class-or-matrix", "ordinary",
+])
+def test_damaged_pixel_matrix_must_leave_a_gap_even_without_a_named_image_class(
+        tmp_path, bad_index, damage_kind):
+    paths = [write_ct(tmp_path / str(i), i, value=(i + 1) * 111) for i in range(3)]
+    broken = paths[bad_index]
+    original = broken.read_bytes()
+    ds = pydicom.dcmread(broken)
+    if damage_kind == "multiple-uids":
+        ds.SOPInstanceUID = ["2.25.10", "2.25.11"]
+    else:
+        del ds.SOPInstanceUID
+        if damage_kind in ("no-class", "no-class-or-matrix"):
+            del ds.SOPClassUID
+            del ds.file_meta.MediaStorageSOPClassUID
+        if damage_kind == "no-class-or-matrix":
+            del ds.Rows
+            del ds.Columns
+        if damage_kind == "unknown-class":
+            ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = "2.25.123"
+    ds.save_as(broken, enforce_file_format=False)
+    for order in (paths, paths[::-1]):
+        source = scan(order)
+        assert source.unreadable_file_count == 1
+        series, = merge_import_snapshot(source, {}).series
+        assert [i.path for i in series.instances] == [p for p in paths if p != broken]
+        assert len(series.unreadable_instances) == 1
+        with pytest.raises(VolumeBuildError, match="import.incompleteSeries"):
+            VolumeManager().get_or_build(series)
+
+    broken.write_bytes(original)
+    restored, = merge_import_snapshot(scan(paths), {}).series
+    assert not restored.unreadable_instances
+    volume = VolumeManager().get_or_build(restored)
+    assert volume.modality_pixels[:, 0, 0].tolist() == [111, 222, 333]
+
+
+def test_nonimage_without_matrix_does_not_poison_adjacent_ct(tmp_path):
+    paths = [write_ct(tmp_path / str(i), i) for i in range(3)]
+    ds = pydicom.dcmread(paths[0])
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = pydicom.uid.BasicTextSRStorage
+    ds.Modality = 'SR'
+    icon = pydicom.Dataset()
+    icon.Rows = icon.Columns = 4
+    ds.IconImageSequence = [icon]
+    for field in ('SOPInstanceUID', 'Rows', 'Columns', 'PixelData', 'BitsAllocated',
+                  'BitsStored', 'HighBit', 'PhotometricInterpretation', 'PixelRepresentation',
+                  'SamplesPerPixel'):
+        del ds[field]
+    report = tmp_path / 'nonimage'
+    ds.save_as(report, enforce_file_format=False)
+    source = scan([report, *paths])
+    series, = source.series
+    assert source.skipped_file_count == 1
+    assert not series.unreadable_instances
+    assert VolumeManager().get_or_build(series).modality_pixels.shape[0] == 3
 
 
 @pytest.mark.parametrize('field', ['vr', 'deflate'])
