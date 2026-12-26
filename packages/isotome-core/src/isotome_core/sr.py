@@ -235,10 +235,7 @@ def _build_sr_measurement_group_item(
                     content_items.append(numeric_item)
 
     for quantity in measurement.quantities or ():
-        value = Dataset()
-        value.NumericValue = f"{quantity.value:.12g}"
-        value.FloatingPointValue = quantity.value
-        value.MeasurementUnitsCodeSequence = _unit_code_sequence(quantity.unit, coding_scheme=coding_scheme)
+        value = _measured_value(quantity.value, quantity.unit, coding_scheme)
         numeric = Dataset()
         numeric.RelationshipType = "CONTAINS"
         numeric.ValueType = "NUM"
@@ -353,6 +350,25 @@ def _ellipse_outline_points(
     return [*points, points[0]]
 
 
+def _measured_value(number: float, unit: str | None, coding_scheme: str) -> Dataset:
+    """Preserve the double and fit the corresponding DS in its 16-byte field."""
+    number = float(number)
+    if not math.isfinite(number):
+        raise IsotomeValueError("sr.invalidQuantity", message="SR measurement must be finite")
+
+    # A sign, a leading zero or a three-digit exponent can push .12g past
+    # the DS limit. Rounding near the largest double can also overflow.
+    for precision in range(12, 0, -1):
+        text = format(number, f".{precision}g")
+        if len(text) <= 16 and math.isfinite(float(text)):
+            value = Dataset()
+            value.NumericValue = text
+            value.FloatingPointValue = number
+            value.MeasurementUnitsCodeSequence = _unit_code_sequence(unit, coding_scheme=coding_scheme)
+            return value
+    raise IsotomeValueError("sr.invalidQuantity", message="SR measurement cannot be represented")
+
+
 def _build_numeric_content_item(label: str, *, coding_scheme: str) -> Dataset | None:
     match = MEASUREMENT_LABEL_VALUE_PATTERN.search(label)
     if match is None:
@@ -365,9 +381,9 @@ def _build_numeric_content_item(label: str, *, coding_scheme: str) -> Dataset | 
         return None
 
     concept_name = label[: match.start()].strip(" :-") or "Measurement Value"
-    measured_value = Dataset()
-    measured_value.NumericValue = f"{numeric_value:.12g}"
-    measured_value.MeasurementUnitsCodeSequence = _unit_code_sequence(unit_text, coding_scheme=coding_scheme)
+    if not math.isfinite(numeric_value):
+        return None
+    measured_value = _measured_value(numeric_value, unit_text, coding_scheme)
 
     item = Dataset()
     item.RelationshipType = "CONTAINS"
