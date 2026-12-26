@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import cos, isfinite, radians, sin, sqrt
+from math import cos, hypot, isfinite, radians, sin, sqrt
 from typing import Sequence
 
 
@@ -86,6 +86,13 @@ def displayed_image_edge_labels(
 
     column_direction = orientation[:3]
     row_direction = orientation[3:]
+    # DICOM PS3.3 C.7.6.2.1.1 requires an orthonormal pair. Tolerate
+    # rounding in DS fields but never derive even one edge from a bad pair.
+    if (abs(hypot(*column_direction) - 1.0) > 1e-4
+            or abs(hypot(*row_direction) - 1.0) > 1e-4
+            or abs(sum(x * y for x, y in zip(column_direction, row_direction))) > 1e-4):
+        return ImageEdgeDirectionLabels()
+
     angle = radians(rotation_degrees % 360.0)
     cosine = cos(angle)
     sine = sin(angle)
