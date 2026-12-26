@@ -29,7 +29,10 @@ class PacsImportResult:
 def _name_forms(name):
     # PACS lists may show only one representation and replace PN component
     # separators with spaces. Never use a matching name to override an ID.
-    return {label for form in str(name or "").split("=")
+    pn = str(name or "")
+    if pn.count("=") > 2 or "\\" in pn:
+        raise PacsError(_msg("pacs.invalidPatient"))
+    return {label for form in pn.split("=")
             if (label := " ".join(normalize("NFC", form).replace("^", " ").split()).casefold())}
 
 
@@ -38,8 +41,8 @@ class _ImportPatients:
 
     def __init__(self, selections, selected_study):
         self._owners = {}
-        self._selected_names = _name_forms((selected_study or {}).get("patientName"))
-        self._selected_has_id = bool(str((selected_study or {}).get("patientId") or "").strip())
+        self._common_names: dict[str, set[str]] = {}
+        self._name_without_id: set[str] = set()
         for row in selections:
             study = row["studyUid"]
             if selected_study is not None and study != selected_study["uid"]:
@@ -50,16 +53,30 @@ class _ImportPatients:
                     self._add_row(study, selected_study)
             self._add_row(study, row)
 
-    def _add(self, study, patient_id, issuer, scope):
+    def _add(self, study, patient_id, issuer, scope, name):
         if study not in self._owners:
             raise PacsError(_msg("dimse.invalidResponse"))
         if scope is None or not isinstance(patient_id, str) or not isinstance(issuer, str):
             raise PacsError(_msg("pacs.invalidPatient"))
         try:
-            # Check names only against the user-selected study below.
+            # Query rows can have only one writing system. Compare PN forms
+            # below without weakening the patient ID or issuer requirements.
             self._owners[study].add(patient_id, issuer, scope, "")
         except ValueError:
             raise PacsError(_msg("pacs.patientConflict")) from None
+        forms = _name_forms(name)
+        if forms:
+            # Keep the intersection even while all IDs agree. A later record
+            # without an ID must not join incompatible names through an alias.
+            common = self._common_names.get(study)
+            if common is None:
+                self._common_names[study] = common = forms
+            else:
+                common.intersection_update(forms)
+            if not patient_id.strip():
+                self._name_without_id.add(study)
+            if study in self._name_without_id and not common:
+                raise PacsError(_msg("pacs.unconfirmedPatient"))
 
     def _add_row(self, study, row):
         scope = row.get("patientIdScope", ())
@@ -69,20 +86,21 @@ class _ImportPatients:
                 scope = tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in scope)
             except (TypeError, ValueError):
                 raise PacsError(_msg("pacs.invalidPatient")) from None
-        self._add(study, row.get("patientId", ""), row.get("patientIdIssuer", ""), scope)
+        name = row.get("patientNameForms") or row.get("patientName")
+        if name is not None and not isinstance(name, str):
+            raise PacsError(_msg("pacs.invalidPatient"))
+        self._add(study, row.get("patientId", ""), row.get("patientIdIssuer", ""), scope, name)
 
     def check_instance(self, study, row):
-        if row.keys() & {"00100020", "00100021", "00100022", "00100024"}:
+        if row.keys() & {"00100010", "00100020", "00100021", "00100022", "00100024"}:
             self._add_row(study, query_patient(row))
 
     def check_header(self, dataset):
+        if "PatientName" in dataset and dataset["PatientName"].VM > 1:
+            raise PacsError(_msg("pacs.invalidPatient"))
         patient_id = dataset.get("PatientID") or ""
         self._add(dataset.get("StudyInstanceUID"), patient_id,
-                  dataset.get("IssuerOfPatientID") or "", patient_id_scope(dataset))
-        if self._selected_names and not (self._selected_has_id and patient_id.strip()):
-            actual = _name_forms(dataset.get("PatientName"))
-            if actual and actual.isdisjoint(self._selected_names):
-                raise PacsError(_msg("pacs.unconfirmedPatient"))
+                  dataset.get("IssuerOfPatientID") or "", patient_id_scope(dataset), dataset.get("PatientName"))
 
 
 def import_series(client: DicomWebClient | DimseClient, selections: list[dict], root: Path, progress,

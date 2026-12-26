@@ -85,9 +85,34 @@ def value(row: dict, tag: str) -> str:
     return " / ".join(str(v) for v in values)
 
 
+def _query_name(row: dict) -> str:
+    """Retain all PN representations for comparison, independent of the display label."""
+    field = row.get("00100010", {})
+    if not isinstance(field, dict):
+        raise PacsError(_msg("pacs.invalidPatient"))
+    values = field.get("Value", [])
+    if values in ([], [None]):
+        return ""
+    if not isinstance(values, list) or len(values) != 1:
+        raise PacsError(_msg("pacs.invalidPatient"))
+    item = values[0]
+    if isinstance(item, dict):
+        # DICOM JSON encodes one group for each writing system. Some archives
+        # instead return the original backslash-free PN as one text value.
+        components = [item.get(key) for key in ("Alphabetic", "Ideographic", "Phonetic")]
+        if any(c is not None and (not isinstance(c, str) or "=" in c) for c in components):
+            raise PacsError(_msg("pacs.invalidPatient"))
+        item = "=".join(c or "" for c in components).rstrip("=")
+    if not isinstance(item, str) or "\\" in item or item.count("=") > 2:
+        raise PacsError(_msg("pacs.invalidPatient"))
+    return item.strip()
+
+
 def query_patient(row: dict) -> dict:
-    """Only keep explicit ID fields. A displayed PN is not a stable identifier."""
+    """Keep identifiers and optional name evidence separate. A name never confirms an ID."""
     fields = {}
+    if name := _query_name(row):
+        fields["patientNameForms"] = name
     for tag, field in (("00100020", "patientId"), ("00100021", "patientIdIssuer")):
         values = row.get(tag, {}).get("Value", [])
         if not values or values == [None]:
@@ -123,8 +148,10 @@ def _check_parent(row, study, series=None):
 
 def study_row(row: dict) -> dict:
     """Both transports return DICOM JSON for the same study-level fields."""
-    return {"uid": uid(value(row, "0020000D")), "patientName": value(row, "00100010"),
-            "patientId": "", **query_patient(row), "date": value(row, "00080020"),
+    patient = query_patient(row)
+    labels = (part.replace("^", " ").strip() for part in patient.get("patientNameForms", "").split("="))
+    return {"uid": uid(value(row, "0020000D")), "patientName": next(filter(None, labels), ""),
+            "patientId": "", **patient, "date": value(row, "00080020"),
             "description": value(row, "00081030"), "modality": value(row, "00080061"),
             "accession": value(row, "00080050"), "seriesCount": value(row, "00201206")}
 
