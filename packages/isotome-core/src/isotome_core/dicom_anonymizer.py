@@ -16,7 +16,9 @@ from isotome_core.confidentiality_profile import BASIC_PROFILE_ACTIONS
 from isotome_core.encoded_metadata import check_encoded_metadata
 from isotome_core.image_facts import pixel_identity_flag
 from isotome_core.errors import IsotomeValueError
-from isotome_core.patient_identity import PatientEvidence, patient_id_scope
+from isotome_core.patient_identity import (
+    PatientEvidence, can_link_patient_across_studies, is_linkable_uid, patient_id_scope,
+)
 
 
 # Plane layout attributes in repeating groups, including retired plane
@@ -144,7 +146,7 @@ def _short_id(mapping, value, prefix):
 
 def _study_key(study, series, sop):
     if study:
-        return "study", str(study)
+        return ("study", str(study)) if is_linkable_uid(study) else ("unverified", str(study))
     if series:
         return "series", str(series)
     return "instance", str(sop or generate_uid())
@@ -162,6 +164,7 @@ class Anonymizer:
         self._codes = {}
         self._patients = {}
         self._study_owners = {}
+        self._unverified_studies = {}
         self._study_ids = {}
         self._shared_ids = set()
         self.patient_id = self._new_patient_id()
@@ -170,7 +173,13 @@ class Anonymizer:
     def _new_patient_id():
         return "ANON-" + generate_uid().split(".")[-1][-16:]
 
-    def _observe(self, study, pid, issuer, scope, name):
+    def _observe(self, study, series, pid, issuer, scope, name):
+        # A reused malformed UID would be remapped to one valid-looking UID
+        # by _clean. A second series cannot safely inherit that association.
+        if study[0] == "unverified":
+            series = str(series or "")
+            if self._unverified_studies.setdefault(study, series) != series:
+                raise IsotomeValueError("import.conflictingSeries")
         if scope is None:
             raise IsotomeValueError("import.conflictingSeries")
         if study not in self._study_owners:
@@ -182,14 +191,14 @@ class Anonymizer:
     def register_instance(self, instance):
         """Preflight a scanned batch before assigning any pseudonyms."""
         study = _study_key(instance.study_instance_uid, instance.series_instance_uid, instance.sop_instance_uid)
-        self._observe(study, instance.patient_id, instance.patient_id_issuer,
+        self._observe(study, instance.series_instance_uid, instance.patient_id, instance.patient_id_issuer,
                       instance.patient_id_scope, instance.patient_name)
 
     def register_patient(self, dataset):
         """Preflight a header. No source dataset is retained or modified."""
         study = _study_key(dataset.get("StudyInstanceUID"), dataset.get("SeriesInstanceUID"),
                            dataset.get("SOPInstanceUID"))
-        owner = self._observe(study, str(dataset.get("PatientID") or ""),
+        owner = self._observe(study, dataset.get("SeriesInstanceUID"), str(dataset.get("PatientID") or ""),
                               str(dataset.get("IssuerOfPatientID") or ""), patient_id_scope(dataset),
                               str(dataset.get("PatientName") or ""))
         return study, owner
@@ -208,7 +217,7 @@ class Anonymizer:
                     raise IsotomeValueError("import.conflictingSeries")
                 del self._patients[key]
             return alias
-        link = owner.complete and bool(key[0]) and study[0] == "study"
+        link = owner.complete and study[0] == "study" and can_link_patient_across_studies(*key[:3])
         if link and key in self._patients:
             alias = self._patients[key]
             self._shared_ids.add(alias)

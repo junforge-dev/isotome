@@ -25,7 +25,7 @@ from isotome_core.model import (
     PixelSpacing,
 )
 from isotome_core.errors import IsotomeValueError
-from isotome_core.patient_identity import patient_id_scope
+from isotome_core.patient_identity import is_linkable_uid, patient_id_scope
 from isotome_core.header_recovery import coalesce_observations, matches_header, observe_header
 from isotome_core.source_identity import (
     SourceFrameIndex, file_revision, require_consistent_series, require_unique_series_studies,
@@ -924,9 +924,15 @@ def _link_cross_series_phases(
 
 
 def _same_phase_owner(candidates):
-    owners = {(i.patient_id, i.patient_id_issuer, i.patient_id_scope, i.patient_name)
+    # A repeated placeholder is neither a shared study nor a coordinate system.
+    # Compare every source, including later slices with a missing UID.
+    owners = {(i.patient_id, i.patient_id_issuer, i.patient_id_scope, i.patient_name,
+               i.study_instance_uid, i.frame_of_reference_uid)
               for _, series in candidates for i in series.instances}
-    return len(owners) == 1 and next(iter(owners))[2] is not None
+    if len(owners) != 1:
+        return False
+    _, _, scope, _, study, frame = next(iter(owners))
+    return scope is not None and is_linkable_uid(study) and is_linkable_uid(frame)
 
 
 def _apply_cross_series_group(

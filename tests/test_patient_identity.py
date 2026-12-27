@@ -76,14 +76,15 @@ def test_unspecified_id_type_is_neither_a_match_nor_a_conflict(tmp_path, kind):
 
 
 @pytest.mark.parametrize("variation", ["other", "later", "same"])
-def test_names_can_veto_automatic_grouping_even_if_local_numbers_match(tmp_path, variation):
+@pytest.mark.parametrize("issuer", ["", "SITE"])
+def test_names_can_veto_automatic_grouping_even_if_local_numbers_match(tmp_path, variation, issuer):
     files = []
     mapper = Anonymizer()
     aliases = []
     for phase in range(1, 4):
         for z in range(2):
             files.append(tmp_path / f"{phase}-{z}")
-            ds = stamp(files[-1], z, None, issuer="", study="2.25.41",
+            ds = stamp(files[-1], z, None, issuer=issuer, study="2.25.41",
                        series=f"2.25.{15 + phase}", description=f"CT Phase {phase}")
             other = phase == 2 and (variation == "other" or (variation == "later" and z == 1))
             ds.PatientName = "Example^B" if other else "Example^A"
@@ -93,7 +94,7 @@ def test_names_can_veto_automatic_grouping_even_if_local_numbers_match(tmp_path,
                 # not be hidden behind a single anonymous identifier.
                 ds.StudyInstanceUID = f"2.25.{60+z}"
                 aliases.append(mapper.apply(ds).PatientID)
-    assert (aliases[0] == aliases[1]) == (variation != "later")
+    assert (aliases[0] == aliases[1]) == (bool(issuer) and variation != "later")
     rows = scan(files).series
     assert [s.phase_count for s in rows] == [3 if variation == "same" else 0] * 3
     assert sum(s.patient_id_scope is None for s in rows) == int(variation == "later")
@@ -110,6 +111,30 @@ def test_incomplete_or_mixed_authority_never_forms_a_4d_cycle(tmp_path, missing,
             stamp(paths[-1], z, None if missing == z else site,
                   series=f"2.25.{15+phase}", description=f"CT Phase {phase}")
     assert [s.phase_count for s in scan(paths).series] == [0 if other or missing is not None else 3] * 3
+
+
+@pytest.mark.parametrize("study, frame, expected", [
+    ("0", "2.25.68", 0), ("0.0", "2.25.68", 0), ("", "2.25.68", 0),
+    ("2.25.4", "0.0", 0), ("2.25.4", "2.25.68", 3),
+])
+@pytest.mark.parametrize("modality", ["CT", "PT"])
+def test_distinct_phase_series_need_common_study_and_spatial_reference(tmp_path, study, frame, expected, modality):
+    paths = []
+    for phase in (1, 2, 3):
+        for z in range(2):
+            paths.append(tmp_path / f"{phase}-{z}")
+            ds = stamp(paths[-1], z, None, patient="UNKNOWN", issuer="", study=study,
+                       series=f"2.25.{15+phase}", description=f"{modality} Phase {phase}")
+            ds.Modality = modality
+            ds.FrameOfReferenceUID = frame
+            ds.TemporalPositionIdentifier = phase
+            ds.NumberOfTemporalPositions = 3
+            if modality == "PT":
+                ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID = pydicom.uid.PositronEmissionTomographyImageStorage
+            ds.save_as(paths[-1], enforce_file_format=True)
+    records = scan(paths).series
+    assert [len(s.instances) for s in records] == [2] * 3
+    assert [s.phase_count for s in records] == [expected] * 3
 
 
 @pytest.mark.parametrize("last", ["malformed", "absent", "same"])
@@ -182,6 +207,76 @@ def test_batch_scope_is_order_independent_and_partial_study_cannot_link_two_othe
     ids = [mapper.apply(ds).PatientID for ds in inputs]
     assert ids[1] == ids[2] and ids[3] == ids[4]
     assert len(set(ids)) == 4
+
+
+@pytest.mark.parametrize("patient, distinct", [
+    ("", True), (" 0000 ", True), ("UnKnoWn", True), ("n/a", True), ("Anonymous", True),
+    ("未知", True), ("Anônimo", True), ("Ano\u0302nimo", True), ("DE-IDENTIFIED", True), ("ANON", True), ("?", True),
+    ("0001", False), ("ANON-19482710", False), ("UNKNOWN-01", False),
+])
+@pytest.mark.parametrize("preflight", [False, True])
+def test_anonymous_aliases_use_patient_evidence_not_placeholders(tmp_path, patient, distinct, preflight):
+    sources = []
+    for i, (study, series) in enumerate(((1, 1), (2, 2), (1, 3))):
+        ds = stamp(tmp_path / str(i), i, study=f"2.25.{study}", series=f"2.25.{series + 10}")
+        ds.PatientID = patient
+        ds.PatientName = "Example^Name"
+        sources.append(ds)
+    mapper = Anonymizer()
+    if preflight:
+        for ds in reversed(sources):
+            mapper.register_patient(ds)
+    a, b, c = [mapper.apply(ds).PatientID for ds in sources]
+    assert a == c
+    assert (a != b) == distinct
+
+
+@pytest.mark.parametrize("issuer, authority, linked", [
+    ("", None, False), ("UNKNOWN", None, False), ("0000", None, False),
+    ("", "2.25.81", True), ("", "0.0", False), ("", "TEST", False),
+    ("LOCAL", "0.0", False), ("Hospital A", None, True),
+])
+def test_local_number_alone_does_not_link_anonymous_studies(tmp_path, issuer, authority, linked):
+    mapper = Anonymizer()
+    ids = []
+    for i in range(2):
+        ds = stamp(tmp_path / str(i), i, authority, patient="00001", issuer=issuer,
+                   study=f"2.25.{i + 1}", series=f"2.25.{i + 11}")
+        ds.TypeOfPatientID = "TEXT"
+        ds.PatientName = "Example^Name"
+        ids.append(mapper.apply(ds).PatientID)
+    assert (ids[0] == ids[1]) == linked
+
+
+@pytest.mark.parametrize("patient", ["Unknown", "000", "Anonymous"])
+def test_placeholder_does_not_override_conflicting_names_in_anonymous_study(tmp_path, patient):
+    mapper = Anonymizer()
+    for index in range(2):
+        ds = stamp(tmp_path / str(index), index, patient=patient, series=f"2.25.{10 + index}")
+        ds.PatientName = "A^Test" if index == 0 else ""
+        mapper.register_patient(ds)
+    conflict = stamp(tmp_path / "conflict", 3, patient=patient, series="2.25.13")
+    conflict.PatientName = "B^Test"
+    with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+        mapper.register_patient(conflict)
+
+
+@pytest.mark.parametrize("study", ["", "0", "0.0"])
+def test_placeholder_study_cannot_link_anonymous_series_without_a_patient_number(tmp_path, study):
+    mapper = Anonymizer()
+
+    def source(i, series):
+        return stamp(tmp_path / str(i), i, patient="UNKNOWN", study=study, series=f"2.25.{series}")
+
+    first = mapper.apply(source(0, 10))
+    second = mapper.apply(source(1, 10))
+    assert first.PatientID == second.PatientID
+    if study:
+        # Remapping a repeated all-zero UID to one new study would retain the false link.
+        with pytest.raises(IsotomeValueError, match="import.conflictingSeries"):
+            mapper.apply(source(2, 11))
+    else:
+        assert mapper.apply(source(2, 11)).PatientID != first.PatientID
 
 
 def test_streaming_anonymizer_rejects_late_collision_after_two_studies_shared_an_id(tmp_path):
