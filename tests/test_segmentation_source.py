@@ -114,6 +114,37 @@ def test_mismatched_mask_grid_cannot_be_reused_or_exported(tmp_path, wide_source
     assert not (tmp_path / "bad.nrrd").exists()
 
 
+@pytest.mark.parametrize("field", [
+    "StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID", "FrameOfReferenceUID",
+])
+@pytest.mark.parametrize("placeholder", ["0", "0.0"])
+def test_segmentation_sources_cannot_turn_placeholders_into_references(source_files, field, placeholder):
+    paths, uid = source_files
+    for path in paths:
+        ds = pydicom.dcmread(path)
+        setattr(ds, field, placeholder)
+        ds.save_as(path, enforce_file_format=True)
+        if field == "SOPInstanceUID":
+            break
+    with pytest.raises(ValueError):
+        load_segmentation_source(paths, series_uid=placeholder if field == "SeriesInstanceUID" else uid)
+
+
+@pytest.mark.parametrize("field", ["SOPInstanceUID", "SeriesInstanceUID"])
+def test_reimport_rejects_segmentation_with_unassigned_uid(source_files, tmp_path, field):
+    paths, uid = source_files
+    src = load_segmentation_source(paths, series_uid=uid)
+    r, e = mask_record(src.volume, np.ones((1, 2, 3), dtype=bool), [1, 2, 2], name="Region")
+    seg, _ = dicom_results.build_segmentation(dicom_results.SegmentResult(r, e, src.instances), {})
+    path = tmp_path / "mask.dcm"
+    seg.save_as(path, enforce_file_format=True)
+    assert len(read_segmentation(path, src.volume, src.instances)[0]) == 1
+    setattr(seg, field, "0.0")
+    seg.save_as(path, enforce_file_format=True)
+    with pytest.raises(ValueError):
+        read_segmentation(path, src.volume, src.instances)
+
+
 def test_registered_source_and_sparse_refs_select_complete_native_grid(source_files):
     paths, uid = source_files
     ref = pydicom.dcmread(paths[1], stop_before_pixels=True).SOPInstanceUID

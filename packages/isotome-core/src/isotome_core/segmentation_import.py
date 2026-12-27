@@ -11,7 +11,7 @@ from isotome_core.dicom_results import source_headers, segment_display_color
 from isotome_core.dicom_scanner import DicomFolderScanner, stack_phase_key
 from isotome_core.model import DicomInstanceMeta, DicomSeriesRecord, DicomVolume
 from isotome_core.source_identity import file_revision
-from isotome_core.patient_identity import patient_id_scope
+from isotome_core.patient_identity import is_linkable_uid, patient_id_scope
 from isotome_core.volume_manager import VolumeManager
 from isotome_core.segmentation_masks import mask_record, native_mask_mapping
 from isotome_core.utils import MAX_MASK_VOXELS
@@ -68,7 +68,7 @@ def load_segmentation_source(paths, *, series_uid, phase_identifier=None,
     if not 0 < voxels <= max_voxels or voxels > MAX_MASK_VOXELS:
         raise ValueError(_msg("seg.tooLarge"))
     headers = source_headers(record.instances, {})
-    if not all(UID(str(h.get("FrameOfReferenceUID", ""))).is_valid for h in headers):
+    if not all(is_linkable_uid(h.get("FrameOfReferenceUID")) for h in headers):
         raise ValueError(_msg("results.invalidReferenceUID"))
     volume = VolumeManager().get_or_build(record)
     if revisions != tuple(file_revision(path) for path in paths):
@@ -152,8 +152,8 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
         or ds.get("BitsStored") != 1
         or ds.get("HighBit") != 0
         or ds.get("PixelRepresentation") != 0
-        or not str(ds.get("SOPInstanceUID", ""))
-        or not UID(str(ds.SOPInstanceUID)).is_valid
+        or not is_linkable_uid(ds.get("SOPInstanceUID"))
+        or not is_linkable_uid(ds.get("SeriesInstanceUID"))
     ):
         raise ValueError(_msg("seg.invalidGeometry"))
     descriptions = {int(d.SegmentNumber): d for d in ds.get("SegmentSequence", [])}
@@ -168,7 +168,7 @@ def read_segmentation(path, volume, instances, *, phase=None, cancelled=lambda: 
     first = sources[0]
     if (
         str(ds.get("StudyInstanceUID", "")) != str(first.StudyInstanceUID)
-        or not UID(str(ds.get("FrameOfReferenceUID", ""))).is_valid
+        or not is_linkable_uid(ds.get("FrameOfReferenceUID"))
         or any(
             str(ds.FrameOfReferenceUID) != str(s.get("FrameOfReferenceUID", ""))
             for s in sources

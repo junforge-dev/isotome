@@ -25,7 +25,7 @@ from pydicom.uid import UID, generate_uid
 from isotome_core.messages import message as _msg
 from isotome_core.segmentation_masks import mask_extent_aligned
 from isotome_core.source_identity import check_frame_identity, file_revision
-from isotome_core.patient_identity import patient_id_scope
+from isotome_core.patient_identity import is_linkable_uid, patient_id_scope
 from isotome_core.utils import MAX_MASK_VOXELS
 from isotome_core.model.measure import (
     AngleMeasurement,
@@ -127,7 +127,7 @@ def source_headers(instances, cache):
                 "SOPInstanceUID",
                 "SOPClassUID",
             ):
-                if not UID(str(dataset.get(key, ""))).is_valid:
+                if not is_linkable_uid(dataset.get(key)):
                     raise ValueError(_msg("results.invalidSource"))
             # Type 2 attributes are allowed to be empty, never fabricated.
             for key in (
@@ -284,7 +284,7 @@ def _segment_description(result, number, product_name):
 
 def _source_frame_uid(sources):
     frame_uids = [source.get("FrameOfReferenceUID") for source in sources]
-    if any(not isinstance(uid, UID) or not uid.is_valid for uid in frame_uids):
+    if any(not isinstance(uid, UID) or not is_linkable_uid(uid) for uid in frame_uids):
         raise ValueError(_msg("results.invalidReferenceUID"))
     if len(set(frame_uids)) != 1:
         raise ValueError(_msg("results.mixedReferenceUID"))
