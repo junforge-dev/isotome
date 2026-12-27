@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from unicodedata import normalize
 
 from isotome_core.dicom_scanner import DicomFolderScanner
-from isotome_core.patient_identity import PatientEvidence, patient_id_scope
+from isotome_core.patient_identity import PatientEvidence, is_linkable_patient_id, patient_id_scope
 from isotome_core.series_import import merge_import_snapshot
 from isotome_core.model import DicomFolderScanSnapshot
 from isotome_pacs.client import DicomWebClient, PacsError, check_cancel, query_patient
@@ -42,7 +42,7 @@ class _ImportPatients:
     def __init__(self, selections, selected_study):
         self._owners = {}
         self._common_names: dict[str, set[str]] = {}
-        self._name_without_id: set[str] = set()
+        self._name_without_reliable_id: set[str] = set()
         for row in selections:
             study = row["studyUid"]
             if selected_study is not None and study != selected_study["uid"]:
@@ -67,15 +67,15 @@ class _ImportPatients:
         forms = _name_forms(name)
         if forms:
             # Keep the intersection even while all IDs agree. A later record
-            # without an ID must not join incompatible names through an alias.
+            # without a reliable ID must not bridge conflicting names.
             common = self._common_names.get(study)
             if common is None:
                 self._common_names[study] = common = forms
             else:
                 common.intersection_update(forms)
-            if not patient_id.strip():
-                self._name_without_id.add(study)
-            if study in self._name_without_id and not common:
+            if not is_linkable_patient_id(patient_id):
+                self._name_without_reliable_id.add(study)
+            if study in self._name_without_reliable_id and not common:
                 raise PacsError(_msg("pacs.unconfirmedPatient"))
 
     def _add_row(self, study, row):

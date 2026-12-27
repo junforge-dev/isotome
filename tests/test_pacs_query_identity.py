@@ -104,6 +104,44 @@ def test_name_disagreement_can_veto_a_transfer_but_never_override_an_id(tmp_path
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize('patient', ['Unknown', '000', 'Anonymous', 'n/a', '0001'])
+@pytest.mark.parametrize('stage', ['series', 'instance', 'file', 'alternative'])
+def test_placeholder_does_not_excuse_conflicting_query_names(tmp_path, patient, stage):
+    download = []
+    alias = 'Other^Reader'
+
+    class NamedWeb(DicomWebClient):
+        def __init__(self):
+            self.profile = SimpleNamespace(protocol='dicomweb')
+            self.cancel = Event()
+
+        def instance_uids(self, study, series, *, check_patient):
+            row = pydicom.Dataset()
+            row.PatientID = patient
+            row.PatientName = alias if stage == 'instance' else 'Example^Name'
+            check_patient(study, row.to_json_dict())
+            return [f'{series}.1']
+
+        def download_instance(self, study, series, sop, target):
+            download.append(sop)
+            ds = pydicom.dcmread(write_ct(target, 0, patient=patient, study=study, series=series))
+            ds.PatientName = alias if stage == 'file' else 'Alternate=Example^Name'
+            ds.save_as(target, enforce_file_format=True)
+
+    selected = dict(uid=STUDY, patientId=patient, patientName='EXAMPLE NAME')
+    series = dict(uid=SERIES, studyUid=STUDY, patientId=patient,
+                  patientName=alias if stage == 'series' else '')
+    if patient != '0001' and stage != 'alternative':
+        with pytest.raises(PacsError, match='pacs.unconfirmedPatient'):
+            import_series(NamedWeb(), [series], tmp_path, lambda *_: None, selected_study=selected)
+        assert bool(download) == (stage == 'file')
+    else:
+        result = import_series(NamedWeb(), [series], tmp_path, lambda *_: None, selected_study=selected)
+        assert result.snapshot.series[0].patient_id == patient
+        result.discard()
+    assert not list(tmp_path.iterdir())
+
+
 def test_query_issuer_evidence_is_checked_across_distinct_series(tmp_path):
     other = '2.25.16'
     rows = [dict(uid=SERIES, studyUid=STUDY, patientIdIssuer='ONE'), dict(uid=other, studyUid=STUDY)]
