@@ -6,6 +6,7 @@ import math
 import numpy as np
 
 from isotome_core.model.dicom_core import VolumeGeometry
+from isotome_core.source_identity import require_consistent_series
 from isotome_core.model.ui_models import DicomSeriesRecord
 from isotome_core.model.dicom_types import WindowLevel
 from isotome_core.model.volume_models import VOLUME_DIRECTIONS
@@ -161,6 +162,9 @@ def regular_slice_grid(series: DicomSeriesRecord) -> tuple[np.ndarray, float]:
     # per-frame identifier cannot be checked against its neighbors.
     if any(i.patient_id_scope is None for i in instances):
         raise ValueError(_msg("import.invalidPatientAuthority"))
+    require_consistent_series(instances)
+    if len({i.frame_of_reference_uid for i in instances}) > 1:
+        raise ValueError(_msg("text.0151"))
     if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR" for i in instances):
         raise ValueError(_msg("viewer.colorVolumeUnsupported"))
     if len(instances) < 2:

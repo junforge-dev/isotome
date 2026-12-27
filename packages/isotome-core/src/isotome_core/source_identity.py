@@ -176,14 +176,24 @@ def check_frame_identity(instance: DicomInstanceMeta, dataset):
 def require_consistent_series(instances):
     """Reject contradictory evidence, including conflicts hidden by a blank first value."""
     evidence = PatientEvidence()
-    modality = None
+    first = None
     for instance in instances:
-        # DICOM PS3.3 A.1.2.3. Grouping and calibration depend on modality.
-        # A blank must not acquire the code of whichever file sorted first.
-        code = instance.modality.strip().upper()
-        if modality is not None and modality != code:
-            raise IsotomeValueError("import.conflictingSeries")
-        modality = code
+        # Standalone callers can pass a preassembled stack without the
+        # scanner's (study, series) partition. Compare original identifiers,
+        # since the display UID can legitimately refer to an MR subgroup.
+        if first is None:
+            first = instance
+        else:
+            if (instance.study_instance_uid != first.study_instance_uid
+                    or instance.series_instance_uid != first.series_instance_uid
+                    or (instance.modality != first.modality
+                        and instance.modality.strip().upper() != first.modality.strip().upper())):
+                raise IsotomeValueError("import.conflictingSeries")
+            # Identical evidence has no further effect. Check every slice but
+            # parse repeated issuer qualifiers only once on uniform stacks.
+            if (instance.patient_id == first.patient_id and instance.patient_id_issuer == first.patient_id_issuer
+                    and instance.patient_id_scope == first.patient_id_scope and instance.patient_name == first.patient_name):
+                continue
         evidence.add(instance.patient_id, instance.patient_id_issuer,
                      instance.patient_id_scope, instance.patient_name)
 

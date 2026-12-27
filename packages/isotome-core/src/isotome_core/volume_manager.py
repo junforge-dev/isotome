@@ -14,7 +14,7 @@ from isotome_core.ct import ct_volume_domain, volume_domain
 from isotome_core.pixel_calibration import fallback_calibration, invalid_scalar_rescale, scalar_domain_issue
 from isotome_core.dicom_loader import DicomLoader, has_lossy_history, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
-from isotome_core.source_identity import FileRevision, check_source_revision, file_revision
+from isotome_core.source_identity import FileRevision, check_source_revision, file_revision, require_consistent_series
 from isotome_core.pet_grid import PetGridPlan, plan_pet_grid, resample_pet_planes
 from isotome_core.model import (
     DicomInstanceMeta,
@@ -311,6 +311,8 @@ class VolumeManager:
             from isotome_core.pet import validate_pet_2d_series
             if any(i.patient_id_scope is None for i in series.instances):
                 raise VolumeBuildError(_msg("import.invalidPatientAuthority"))
+            # Resampled PET bypasses the regular grid validator.
+            require_consistent_series(series.instances)
             validate_pet_2d_series(series)
             grid = plan_pet_grid(orientation, [item.image_position_patient for item in series.instances])
             return grid.order, grid.slice_spacing, grid

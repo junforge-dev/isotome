@@ -137,6 +137,54 @@ def test_distinct_phase_series_need_common_study_and_spatial_reference(tmp_path,
     assert [s.phase_count for s in records] == [expected] * 3
 
 
+@pytest.mark.parametrize("pet", [False, True], ids=["ct", "pet"])
+@pytest.mark.parametrize("field", [
+    "PatientID", "IssuerOfPatientID", "authority", "placeholder", "later-name",
+    "StudyInstanceUID", "SeriesInstanceUID", "FrameOfReferenceUID", "same", "alias",
+])
+def test_assembled_volume_checks_all_sources_before_combining(tmp_path, pet, field):
+    from isotome_core.dicom_scanner import _build_series_record, _read_instance
+    from isotome_core.errors import error_code
+    from isotome_core.volume_manager import VolumeBuildError, VolumeManager
+    from isotome_core.volume_view import validate_volume_series
+
+    paths = []
+    for z in range(4):
+        path = tmp_path / str(z)
+        paths.append(path)
+        patient = "UNKNOWN" if field in ("placeholder", "later-name") else "0001"
+        ds = stamp(path, z, "2.25.82" if field == "authority" and z == 3 else "2.25.81", patient=patient)
+        ds.PatientName = "" if field == "later-name" and not z else "Example^A"
+        if pet:
+            ds.Modality = "PT"
+            ds.SeriesType = ["STATIC", "IMAGE"]
+            ds.Units = "BQML"
+            ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID = pydicom.uid.PositronEmissionTomographyImageStorage
+        if z == 3:
+            if field in ("placeholder", "later-name", "alias"):
+                ds.PatientName = "Example^B"
+            elif field not in ("same", "authority"):
+                setattr(ds, field, "2.25.66")
+        ds.save_as(path, enforce_file_format=True)
+
+    # A client can create a record directly without calling the folder scanner.
+    record = _build_series_record([_read_instance(path) for path in paths])
+    manager = VolumeManager()
+    for action in (lambda: validate_volume_series(record),
+                   lambda: manager.validate_reconstruction_grid(record, allow_resampled_pet=True),
+                   lambda: manager.get_or_build(record)):
+        if field in ("same", "alias"):
+            action()
+        else:
+            with pytest.raises((ValueError, VolumeBuildError)) as error:
+                action()
+            assert error_code(error.value) == (
+                "text.0151" if field == "FrameOfReferenceUID" else "import.conflictingSeries")
+            assert manager.get_volume(record.series_instance_uid) is None
+    if field in ("same", "alias"):
+        assert manager.get_volume(record.series_instance_uid).modality_pixels.shape == (4, 4, 4)
+
+
 @pytest.mark.parametrize("last", ["malformed", "absent", "same"])
 def test_reconstruction_distinguishes_malformed_and_missing_issuer_types(tmp_path, last):
     from isotome_core.errors import error_code
