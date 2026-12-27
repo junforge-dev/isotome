@@ -76,6 +76,11 @@ class FallbackCalibration:
 
 
 def fallback_calibration(dataset) -> FallbackCalibration:
+    if str(dataset.get("Modality", "")).upper() == "CT":
+        # Used only as a windowing key for CT outside the HU domain. CT
+        # value display and volume eligibility still go through ct.py.
+        from isotome_core.ct import ct_uses_stored_values
+        return FallbackCalibration(fallback_unit(dataset), "", not ct_uses_stored_values(dataset))
     return FallbackCalibration(fallback_unit(dataset), str(dataset.get("Units") or "").strip(),
                                not invalid_scalar_rescale(dataset))
 

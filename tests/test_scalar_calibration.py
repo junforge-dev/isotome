@@ -195,3 +195,20 @@ def test_generic_phases_are_jointly_eligible_only_with_consistent_units(tmp_path
         assert series.supports_four_d is not different
         # Giving up 4D must not discard valid volumes for each independent phase.
         assert VolumeManager().get_or_build(series).modality_pixels.shape == (3, 2, 3)
+
+
+def test_unreconstructable_ct_planes_keep_distinct_display_domains(tmp_path):
+    def change(d, _, z):
+        # Two declared calibration domains plus a broken version of the
+        # first must be distinguishable even when all fail the CT volume test.
+        d.RescaleType = "mg/mL" if z == 1 else "Bq/ml"
+        if z == 2:
+            del d.RescaleSlope
+
+    series, = make_cycle(tmp_path, change=change, count=1)
+    domains = {i.instance_number: i.fallback_calibration for i in series.instances}
+    assert len(set(domains.values())) == 3
+    assert domains[1].unit == "Bq/ml" and domains[1].valid
+    assert domains[2].unit == "mg/mL" and domains[2].valid
+    assert not domains[3].valid
+    assert not any(i.ct_hu_pixels for i in series.instances)

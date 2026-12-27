@@ -295,8 +295,10 @@ def _read_instance(file_path: Path, dataset=None, *, revision=None) -> DicomInst
         patient_id_scope=patient_id_scope(dataset),
         sop_class_uid=sop_class_uid,
         invalid_pet_mr_rescale=modality in ("PT", "MR") and invalid_pet_mr_rescale(dataset),
+        # Keep non-HU CT window scales distinct even when neither plane
+        # is eligible for spatial reconstruction. HU and PET have separate paths.
         fallback_calibration=(fallback_calibration(dataset)
-                              if not facts and modality.upper() not in ("CT", "PT") else None),
+                              if not facts and not hu_pixels and modality.upper() != "PT" else None),
         ct_hu_supported=domain == "HU",
         ct_hu_pixels=hu_pixels,
         ct_hu_without_voi=(hu_pixels and sop_class_uid == pydicom.uid.CTImageStorage
