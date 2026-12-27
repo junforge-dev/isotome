@@ -1,5 +1,4 @@
 """Non-destructive 3D selection and table suppression masks."""
-from bisect import bisect_left
 
 import numpy as np
 
@@ -233,61 +232,163 @@ def _fill_holes(mask):
     return mask | ~np.isin(labels, exterior)
 
 
-def bed_keep_mask(volume):
-    """CT body envelope: remove thin supports, retain substantial body components.
+def _short_runs(occupied: np.ndarray, limit: int) -> np.ndarray:
+    """Keep only complete runs at most limit pixels long along the first axis."""
+    # Find each (limit + 1) window, then spread the marks back over the
+    # full window. Neither end of a long run can become a thin candidate.
+    counts = np.cumsum(occupied, axis=0, dtype=np.int32)
+    counts[limit + 1:] -= counts[:-limit - 1]
+    long = counts > limit
+    back = counts[::-1]
+    np.cumsum(long[::-1], axis=0, dtype=np.int32, out=back)
+    back[limit + 1:] -= back[:-limit - 1]
+    return occupied & (counts == 0)
 
-    Work in the acquisition plane nearest patient transverse (including axis
-    permutations and reversed axes). A 5 mm opening separates thin table/body
-    contacts; component shape rejects broad flat supports. Fill enclosed air
-    spaces so lung/airway voxels remain available to every transfer function.
-    This is a display heuristic, not anatomical segmentation.
+
+def _bridge_contacts(hits: np.ndarray) -> np.ndarray:
+    """Join narrow gaps between observations on the same support row."""
+    width = hits.shape[1]
+    gap = max(1, round(width * .08))
+    x = np.arange(width, dtype=np.int32)
+    left = np.maximum.accumulate(np.where(hits, x, -width), axis=1)
+    right = np.minimum.accumulate(np.where(hits, x, 2 * width)[:, ::-1], axis=1)[:, ::-1]
+    return right - left <= gap + 1
+
+
+def _mark_plate(envelope, eligible, result):
+    height, width = envelope.shape
+    # A broad thin sheet must be visible in the uncut silhouette. This
+    # rejects the tangents and intensity transitions inside a thick object.
+    hits = eligible & _short_runs(envelope, max(2, round(height * .10)))
+    if np.count_nonzero(hits.any(axis=0)) < .45 * width:
+        return
+    band = _bridge_contacts(hits)
+    # Adjacent steps in a curved sheet belong together. This dilation only
+    # groups evidence. It must not widen the actual suppression region.
+    connected = band.copy()
+    connected[1:] |= band[:-1]
+    connected[:-1] |= band[1:]
+    connected[:, 1:] |= band[:, :-1]
+    connected[:, :-1] |= band[:, 1:]
+    labels = _labels(connected)
+    rows, cols = np.nonzero(hits)
+    ids = labels[rows, cols]
+    counts = np.bincount(ids)
+    accepted = np.zeros(int(labels.max()) + 1, dtype=bool)
+    for label in np.flatnonzero((counts >= .45 * width) & (counts <= .09 * width * height)):
+        check_render_cancelled()
+        part = ids == label
+        if np.unique(cols[part]).size < .45 * width:
+            continue
+        y = rows[part]
+        if np.ptp(y) + 1 > .19 * height or .38 * height < np.median(y) + .5 < .62 * height:
+            continue
+        accepted[label] = True
+    result |= accepted[labels] & band
+
+
+def _table_projection(counts, samples):
+    # Material and soft-density material must persist at the same physical
+    # locations. A bright core is never a proxy for the outline of a body.
+    occupied = counts[0] >= .60 * samples
+    eligible = occupied & (counts[1] >= .55 * samples)
+    envelope = _fill_holes(occupied)
+    check_render_cancelled()
+    mask = np.zeros_like(occupied)
+    _mark_plate(envelope, eligible, mask)
+    _mark_plate(envelope.T, eligible.T, mask.T)
+    return mask
+
+
+def ct_table_regions(planes, *, require_subject=False):
+    """Yield (depth slice, local suppression mask) on a transverse CT HU stack.
+
+    Only suppress persistent thin external supports. Keep high-density voxels,
+    air spaces, padding and ambiguous disconnected material. Results describe
+    the display only. The input grid is never used as scratch storage.
     """
+    n, h, w = planes.shape
+    if n < 1 or min(h, w) < 8:
+        if require_subject:
+            raise ValueError(_msg('text.0131'))
+        return
+    check_render_cancelled()
+    # Symmetric cuts give identical decisions when the stack is reversed.
+    # Count each voxel once. Scratch scales with plane size, not stack depth.
+    sections = min(6, max(1, n // 36))
+    if n % 2 and sections % 2 == 0:
+        sections -= 1
+    cuts = [round(i * n / sections) for i in range(sections + 1)]
+    chunk = max(1, (2 << 20) // (h * w))
+    total = np.zeros((2, h, w), dtype=np.int32)
+    parts = []
+    for start, end in zip(cuts, cuts[1:]):
+        counts = np.zeros_like(total)
+        for i in range(start, end, chunk):
+            check_render_cancelled()
+            block = planes[i:min(i + chunk, end)]
+            material = (block >= -745) & np.isfinite(block)
+            counts[0] += material.sum(axis=0, dtype=np.int32)
+            material &= block < 350
+            counts[1] += material.sum(axis=0, dtype=np.int32)
+        total += counts
+        parts.append(_table_projection(counts, end - start))
+    main = parts[0] if sections == 1 else _table_projection(total, n)
+    # Require a distinct, substantial subject outside all proposed sheets.
+    # Never blank an isolated thin input, even if it spans the field.
+    if not main.any() and not require_subject:
+        return
+    other = (total[0] > 0) & ~main
+    if not _box_filter(other, (2, 2), False).any():
+        if require_subject:
+            raise ValueError(_msg('text.0131'))
+        return
+    if not main.any():
+        return
+    margin = max(3, round(.035 * min(h, w)))
+    nearby = _box_filter(main, (margin, margin), True) if sections > 1 else None
+    for start, end, part in zip(cuts, cuts[1:], parts):
+        check_render_cancelled()
+        # A local section can recover a gently changing edge of a global
+        # support, not invent another plate elsewhere in the same field.
+        band = main
+        if nearby is not None:
+            tracked = part & nearby
+            if np.count_nonzero(tracked) >= .5 * np.count_nonzero(main):
+                band = tracked
+        area = int(np.count_nonzero(band))
+        if area == 0:
+            continue
+        for i in range(start, end, chunk):
+            check_render_cancelled()
+            sl = slice(i, min(i + chunk, end))
+            block = planes[sl]
+            remove = (block >= -745) & (block < 350)
+            remove &= band
+            # A table may stop before the volume ends. Never transfer the
+            # label to a small separate object at the same in-plane position.
+            remove[remove.sum(axis=(1, 2)) < .55 * area] = False
+            if remove.any():
+                yield sl, remove
+
+
+def bed_keep_mask(volume):
+    """Non-destructive display mask on the plane nearest patient transverse."""
     g = volume.geometry
     directions = (g.slice_index_direction_patient, g.row_index_direction_patient,
                   g.column_index_direction_patient)
     axis = int(np.argmax(np.abs(np.asarray(directions)[:, 2])))
-    spacings = np.array((g.slice_spacing, g.row_spacing, g.column_spacing))
-    in_plane = np.delete(spacings, axis)
-    radii = tuple(max(1, int(np.ceil(5/s))) for s in in_plane)
+    in_plane = np.delete((g.slice_spacing, g.row_spacing, g.column_spacing), axis)
     planes = np.moveaxis(volume.modality_pixels, axis, 0)
-    # Constant-false erosion cannot keep a component if even the opening
-    # kernel cannot fit. Avoid padding a tiny, finely spaced scan to that size.
-    if any(2*r + 1 > n for r, n in zip(radii, planes.shape[1:])):
+    # Require enough physical coverage to distinguish subject and support.
+    if any((n - 1) * s < 10 for n, s in zip(planes.shape[1:], in_plane)):
         raise ValueError(_msg('text.0131'))
     check_render_cancelled()
     result = empty_voxel_grid(volume.modality_pixels.shape, dtype=bool)
     masks = np.moveaxis(result, axis, 0)
-    found = []
-    for index, plane in enumerate(planes):
+    for i in range(0, len(planes), 16):
         check_render_cancelled()
-        tissue = plane > -500
-        # Fill lungs before erosion, otherwise a thin thoracic wall may vanish.
-        envelope = _fill_holes(tissue)
-        check_render_cancelled()
-        labels = _labels(_box_filter(envelope, radii, False))
-        components = []
-        for label in np.unique(labels):
-            check_render_cancelled()
-            if label == 0:
-                continue
-            coords = np.nonzero(labels == label)
-            extent = np.array([np.ptp(c)+1 for c in coords]) * in_plane
-            area = len(coords[0])*np.prod(in_plane)
-            if area >= 40 and min(extent) >= 6 and max(extent)/min(extent) <= 8:
-                components.append((int(label), area))
-        if not components:
-            continue
-        largest = max(area for _, area in components)
-        keep = np.isin(labels, [label for label, area in components if area >= largest*0.01])
-        masks[index] = _fill_holes(_box_filter(keep, radii, True))
-        found.append(index)
-    if not found:
-        raise ValueError(_msg('text.0131'))
-    # At the ends of a scan the body can be too small to survive opening.
-    # Use the nearest valid envelope to avoid restoring the table on those slices.
-    for index in set(range(len(planes))) - set(found):
-        check_render_cancelled()
-        pos = bisect_left(found, index)
-        nearest = min(found[max(0, pos-1):pos+1], key=lambda other: abs(other-index))
-        masks[index] = masks[nearest]
+        masks[i:i + 16] = True
+    for sl, remove in ct_table_regions(planes, require_subject=True):
+        np.logical_not(remove, out=masks[sl])
     return result
