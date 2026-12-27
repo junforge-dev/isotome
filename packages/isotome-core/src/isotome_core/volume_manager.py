@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from isotome_core.ct import ct_volume_domain, volume_domain
-from isotome_core.pixel_calibration import invalid_pet_mr_rescale
+from isotome_core.pixel_calibration import fallback_calibration, invalid_scalar_rescale, scalar_domain_issue
 from isotome_core.dicom_loader import DicomLoader, has_lossy_history, source_voi
 from isotome_core.render_cancellation import check_render_cancelled
 from isotome_core.source_identity import FileRevision, check_source_revision, file_revision
@@ -32,6 +32,13 @@ from isotome_core.volume_read_ahead import volume_read_ahead
 from isotome_core.volume_storage import empty_voxel_grid as _allocate_volume
 
 logger = logging.getLogger(__name__)
+
+
+def fallback_volume_issue(series: DicomSeriesRecord) -> str:
+    """Return a message key before allocating a volume, even for a sorted preview."""
+    if series.modality.upper() in ("CT", "PT"):
+        return ""
+    return scalar_domain_issue(series.instances, mr=series.modality.upper() == "MR")
 
 
 class VolumeBuildError(RuntimeError):
@@ -275,6 +282,8 @@ class VolumeManager:
         cls._validate_instances(series.instances)
         if any(i.image_facts for i in series.instances):
             raise VolumeBuildError(_msg("basic.twoDOnly"))
+        if issue := fallback_volume_issue(series):
+            raise VolumeBuildError(_msg(issue))
         if any(i.invalid_pet_mr_rescale for i in series.instances):
             raise VolumeBuildError(_msg("pixel.invalidRescale"))
         if any(i.samples_per_pixel > 1 or i.photometric_interpretation == "PALETTE COLOR"
@@ -522,6 +531,7 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
     representative_meta: InstanceDisplayMeta | None = None
     lossy_history = False
 
+    fallback_domain = None
     hint = volume_read_ahead(instances, modality)
     for index, instance in enumerate(instances):
         check_render_cancelled()
@@ -531,7 +541,7 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
                                                      expected_instance=instance)
         lossy_history = lossy_history or has_lossy_history(dataset)
 
-        if invalid_pet_mr_rescale(dataset):
+        if invalid_scalar_rescale(dataset):
             raise VolumeBuildError(_msg("pixel.invalidRescale"))
         if modality_pixels.ndim != 2:
             raise VolumeBuildError(
@@ -550,9 +560,16 @@ def _read_volume_frames(instances: tuple[DicomInstanceMeta, ...], modality: str,
         )
         if modality == "CT" and ct_volume_domain(dataset) != volume_domain(instance):
             raise VolumeBuildError(_msg("ct.unsupportedUnits"))
+        if modality not in ("CT", "PT"):
+            # Units (e.g. NM counts) may be present without RescaleType.
+            # Missing evidence cannot stand in for a declared physical unit.
+            domain = fallback_calibration(dataset)
+            if fallback_domain is not None and domain != fallback_domain:
+                raise VolumeBuildError(_msg("mr.mixedUnits" if modality == "MR" else "pixel.mixedUnits"))
+            fallback_domain = domain
         value_metas.append(value_meta)
         if index == 0:
-            if value_meta.source_unit == "BQML":
+            if modality == "PT" and value_meta.source_unit == "BQML":
                 source_pixels = _allocate_volume(shape)
             if modality == "PT":
                 _, source_meta, _ = loader.to_display_values(

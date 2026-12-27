@@ -13,7 +13,7 @@ import numpy as np
 from isotome_core.ct import classic_ct_value_meta, ct_rescale, ct_uses_stored_values, validate_ct_dataset
 from isotome_core.enhanced_frames import is_enhanced_ct
 from isotome_core.model.dicom_types import VoiLut
-from isotome_core.pixel_calibration import invalid_pet_mr_rescale, linear_rescale
+from isotome_core.pixel_calibration import apply_modality_transform, fallback_unit, invalid_scalar_rescale, linear_rescale
 from isotome_core.mr import MR_MINIMUM_WINDOW, automatic_mr_window, read_mr_parameters, validate_mr_dataset
 from isotome_core.pet_quantification import pet_dose, pet_mapping_representable, radiopharmaceutical_item, safe_float
 from isotome_core.render_cancellation import check_render_cancelled
@@ -103,7 +103,7 @@ def _presentation_window(dataset, samples):
     # Preserve 8-bit captures and the relative brightness of different cine
     # frames. An auto range per frame would change the apparent signal.
     bits = int(dataset.BitsStored)
-    if dataset.get("ModalityLUTSequence"):
+    if dataset.get("ModalityLUTSequence") and not invalid_scalar_rescale(dataset):
         bits = int(dataset.ModalityLUTSequence[0].LUTDescriptor[2])
         if bits not in (8, 16):
             raise ValueError(_msg("viewer.frameLayoutUnsupported"))
@@ -111,8 +111,8 @@ def _presentation_window(dataset, samples):
     else:
         low = -float(1 << (bits - 1)) if int(dataset.PixelRepresentation) else 0.
         high = low + (1 << bits) - 1
-        if "RescaleSlope" in dataset and "RescaleIntercept" in dataset:
-            slope, intercept = float(dataset.RescaleSlope), float(dataset.RescaleIntercept)
+        if transform := linear_rescale(dataset):
+            slope, intercept = transform
             low, high = sorted((low * slope + intercept, high * slope + intercept))
     if not isfinite(high - low) or not isfinite(high + low) or high <= low:
         raise ValueError(_msg("pixel.invalidSamples"))
@@ -121,7 +121,7 @@ def _presentation_window(dataset, samples):
 
 def source_voi(dataset, *, numeric_range=False) -> tuple[WindowLevel | None, str]:
     """Return a valid source WC/WW pair and its DICOM window function."""
-    if ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset):
+    if ct_uses_stored_values(dataset) or invalid_scalar_rescale(dataset):
         return None, "LINEAR_EXACT"
     center = _optional_float(getattr(dataset, "WindowCenter", None))
     width = _optional_float(getattr(dataset, "WindowWidth", None))
@@ -144,7 +144,7 @@ def source_voi_lut(dataset, *, prefer_lut: bool = False) -> VoiLut | None:
     sequence = getattr(dataset, "VOILUTSequence", None)
     if not sequence or str(dataset.get("Modality", "")).upper() in {"PT", "PET"}:
         return None
-    if (ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset)
+    if (ct_uses_stored_values(dataset) or invalid_scalar_rescale(dataset)
             or (not prefer_lut and source_voi(dataset)[0] is not None)):
         return None
     if str(dataset.get("PhotometricInterpretation", "")).upper() not in {"MONOCHROME1", "MONOCHROME2"}:
@@ -630,7 +630,6 @@ class DicomLoader:
     def rescale_pixels(stored: np.ndarray, dataset: FileDataset) -> np.ndarray:
         from isotome_core.image_facts import presentation_header
         dataset = presentation_header(dataset)
-        from pydicom.pixels import apply_modality_lut
         from isotome_core.color_image import is_color
         if is_color(dataset):
             return np.ascontiguousarray(stored)
@@ -643,18 +642,20 @@ class DicomLoader:
             dataset._isotome_ct_stored = stored.copy()
         pet_range = modality == "PT" and bool(dataset.get("RealWorldValueMappingSequence"))
         lower, upper = float("inf"), float("-inf")
-        use_stored = ct_uses_stored_values(dataset) or invalid_pet_mr_rescale(dataset)
+        use_stored = ct_uses_stored_values(dataset) or invalid_scalar_rescale(dataset)
         transform = None if use_stored else linear_rescale(dataset)
         with np.errstate(over="ignore", invalid="ignore"):
             if transform is not None:
                 values = _linear_pixels(stored, *transform)
             else:
                 # Preserve LUT precedence and unsupported-transform handling.
-                transformed = stored if use_stored else apply_modality_lut(stored, dataset)
+                transformed = stored if use_stored else apply_modality_transform(stored, dataset)
                 values = np.asarray(transformed, dtype=np.float32)
         if bounds is not None and (not values.flags.writeable or np.may_share_memory(values, stored)):
             values = values.copy()
-        validate = modality in ("CT", "PT", "MR") and not use_stored
+        # Untransformed integer samples are always finite. Avoid scanning
+        # all pixels again on ordinary display-only images and clips.
+        validate = not use_stored and (transform is not None or stored.dtype.kind not in "iu")
         if validate and transform is not None and stored.dtype.kind in "iu" and stored.itemsize <= 2:
             # Bound every possible input before skipping the extra image pass.
             # 2**127 leaves nearly a factor of two for rounding below float32 max.
@@ -702,7 +703,7 @@ class DicomLoader:
                 values, meta = quantitative_values(dataset, modality_pixels)
                 return values, meta, 1.0
             return modality_pixels, classic_ct_value_meta(dataset), 1.0
-        if invalid_pet_mr_rescale(dataset):
+        if invalid_scalar_rescale(dataset):
             # Keep browsing possible. Never promote stored integers to
             # declared physical units. PET RWVM is independently calibrated.
             raw = PixelUnitOption("source", "a.u.", "a.u.", 1.0)
@@ -720,18 +721,13 @@ class DicomLoader:
                 unit="a.u.", unit_id="source", quantification="unavailable",
                 warning=_msg("pixel.invalidRescale"), unit_options=options if modality == "PT" else ()), 1.0
         if modality == "MR":
-            source_unit = _optional_str(getattr(dataset, "RescaleType", None))
-            unit = source_unit if source_unit and source_unit.upper() not in ("US", "UNSPECIFIED") else "a.u."
+            lut = dataset.get("ModalityLUTSequence")
+            source_unit = _optional_str(lut[0].get("ModalityLUTType") if lut else dataset.get("RescaleType"))
+            unit = fallback_unit(dataset) or "a.u."
             return modality_pixels, PixelValueMeta(unit=unit, source_unit=source_unit), 1.0
         if modality != "PT":
-            rescale_type = _optional_str(
-                getattr(dataset, "RescaleType", None)
-            )
-            return modality_pixels, PixelValueMeta(
-                unit=rescale_type or "",
-                source_unit=rescale_type,
-                quantification="native",
-            ), 1.0
+            unit = fallback_unit(dataset)
+            return modality_pixels, PixelValueMeta(unit=unit, source_unit=unit or None), 1.0
 
         units = (_optional_str(getattr(dataset, "Units", None)) or "").upper()
         suv_type = _optional_str(getattr(dataset, "SUVType", None))
@@ -991,6 +987,8 @@ class DicomLoader:
         presentation = _presentation_window(dataset, modality_pixels)
         if presentation is not None:
             return presentation
+        if modality != "CT" and modality_pixels is not None:
+            return automatic_mr_window(modality_pixels)
         return DicomLoader.normalize_window(
             WindowLevel(center=40.0, width=400.0),
             minimum_width=minimum_width,

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from isotome_core.cine_timing import CineTiming
     from isotome_core.image_facts import ImageFacts
+    from isotome_core.pixel_calibration import FallbackCalibration
 
 from isotome_core.model.dicom_models import (
     MprPlane,
@@ -122,6 +123,7 @@ class DicomInstanceMeta:
     patient_id_scope: PatientScope = field(default=(), repr=False)
     # A presentation hint, independent of the source's identity and geometry.
     ct_hu_without_voi: bool = field(default=False, repr=False, compare=False)
+    fallback_calibration: "FallbackCalibration | None" = field(default=None, repr=False)
 
     @property
     def file_identity(self) -> tuple[str, ...]:
@@ -242,8 +244,13 @@ class DicomSeriesRecord:
             domains = {volume_domain(i) for i in instances}
             if "" in domains or len(domains) != 1:
                 return False
-        elif any(i.number_of_frames != 1 for i in instances):
-            return False
+        else:
+            if any(i.number_of_frames != 1 or i.image_facts for i in instances):
+                return False
+            from isotome_core.pixel_calibration import scalar_domain_issue
+            if scalar_domain_issue((i for phase in self.phases for i in phase.instances),
+                                   mr=self.modality.upper() == "MR"):
+                return False
 
         phase_lengths = {len(phase.instances) for phase in self.phases}
         if len(phase_lengths) != 1 or next(iter(phase_lengths)) < 2:
