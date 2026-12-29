@@ -94,9 +94,12 @@ class RetainedCodeGuard:
                             self._remember(key)
 
     def observe(self, dataset, tags=_ALL):
-        for tag in tags.intersection(dataset.keys()):
-            element = dataset[tag]
-            self.remember(element.value, name=element.VR == "PN")
+        # Read the unmodified tree first. An identifier inside a removed
+        # sequence can also occur in a code retained in a different file.
+        # Only the identifiers are evidence here, never the discarded codes.
+        for element in dataset.iterall():
+            if element.tag in tags:
+                self.remember(element.value, name=element.VR == "PN")
 
     def check(self, element):
         if element.VR != "CS":

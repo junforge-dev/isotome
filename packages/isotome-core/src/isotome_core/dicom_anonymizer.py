@@ -291,7 +291,6 @@ class Anonymizer:
             if any(tag in dataset for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009)):
                 raise IsotomeValueError("export.pixelLength")
             _check_pixel_declarations(dataset)
-            self._code_guard.observe(dataset)
         # (0028,2000) is opaque to ordinary DICOM text cleaning. An ICC
         # description may identify its source, while dropping the profile can
         # change the colors. Check every retained item, not discarded icons.

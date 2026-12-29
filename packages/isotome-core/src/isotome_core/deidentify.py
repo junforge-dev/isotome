@@ -166,14 +166,15 @@ def deidentify_dataset(
     selected = {key for key in field_keys if key in DEIDENTIFY_CLEAR_TAGS_BY_FIELD}
     active_uid_map = uid_map or {}
 
+    guard = code_guard if code_guard is not None else RetainedCodeGuard()
+    protected = guard.selected_tags(selected)
+    if protected:
+        guard.observe(dataset, protected)
+
     if "privateTags" in selected:
         remove_private_tags(dataset)
 
-    guard = code_guard if code_guard is not None else RetainedCodeGuard()
-    protected = guard.selected_tags(selected)
     for nested_dataset in walk_datasets(dataset):
-        if protected:
-            guard.observe(nested_dataset, protected)
         if "patientIdentity" in selected:
             _replace_if_present(nested_dataset, _PATIENT_NAME_TAG, patient_name_replacement)
             _replace_if_present(nested_dataset, _PATIENT_ID_TAG, patient_token)

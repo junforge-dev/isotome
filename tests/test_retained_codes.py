@@ -208,3 +208,62 @@ def test_malformed_retained_technical_vr_cannot_hide_a_selected_id(tmp_path, vr,
     ds.add_new('ViewPosition', vr, value)
     with pytest.raises(IsotomeValueError, match=r'^export\.identifyingCode$'):
         deidentify_dataset(ds, field_keys=['patientIdentity'], patient_token='ANON')
+
+
+@pytest.mark.parametrize('previous', [True, False])
+@pytest.mark.parametrize('order', ['same', 'identity-first', 'code-first'])
+def test_identifiers_from_removed_sequences_still_protect_retained_codes(tmp_path, previous, order):
+    evidence = image(tmp_path)
+    del evidence.PatientID, evidence.PatientName
+    coded = evidence if order == 'same' else deepcopy(evidence)
+    identity = Dataset()
+    identity.PatientID = MARKER
+    if previous:
+        original = Dataset()
+        original.ModifiedAttributesSequence = [identity]
+        evidence.OriginalAttributesSequence = [original]
+    else:
+        evidence.OtherPatientIDsSequence = [identity]
+    coded.ImageType.append(MARKER)
+    first, last = (coded, evidence) if order == 'code-first' else (evidence, coded)
+    cleaner = Anonymizer()
+    if order != 'same':
+        cleaner.apply(first)
+    with pytest.raises(IsotomeValueError, match=r'^export\.identifyingCode$') as exc:
+        cleaner.apply(last)
+    assert MARKER not in repr(exc.value)
+    assert last.get('PatientIdentityRemoved') != 'YES'
+
+
+@pytest.mark.parametrize('code_first', [True, False])
+def test_selected_guard_observes_evidence_before_removing_an_item(tmp_path, code_first):
+    from isotome_core.retained_codes import RetainedCodeGuard
+
+    evidence = image(tmp_path)
+    del evidence.PatientID
+    coded = deepcopy(evidence)
+    identity = Dataset()
+    identity.PatientID = MARKER
+    evidence.add_new(0x00111011, 'SQ', [identity])
+    coded.ImageType.append(MARKER)
+    first, last = (coded, evidence) if code_first else (evidence, coded)
+    kwargs = dict(field_keys=['patientIdentity', 'privateTags'], patient_token='ANON',
+                  code_guard=RetainedCodeGuard())
+    unselected = deepcopy(last)
+    deidentify_dataset(first, **kwargs)
+    with pytest.raises(IsotomeValueError, match=r'^export\.identifyingCode$'):
+        deidentify_dataset(last, **kwargs)
+    deidentify_dataset(unselected, field_keys=['privateTags'], patient_token='ANON')
+    assert 0x00111011 not in unselected
+
+
+def test_discarded_code_without_identity_has_no_effect(tmp_path):
+    ds = image(tmp_path)
+    history = Dataset()
+    history.PatientID = 'PRIOR_002'
+    history.ImageType = ['ORIGINAL', 'PRIMARY', 'AXIAL', MARKER]
+    ds.OtherPatientIDsSequence = [history]
+    pixels = ds.PixelData
+    Anonymizer().apply(ds)
+    assert ds.PatientIdentityRemoved == 'YES' and ds.PixelData == pixels
+    assert 'OtherPatientIDsSequence' not in ds
