@@ -9,6 +9,8 @@ from pydicom.multival import MultiValue
 from pydicom.sequence import Sequence
 from pydicom.tag import Tag
 
+from isotome_core.retained_codes import RetainedCodeGuard
+
 DEIDENTIFY_CLEAR_TAGS_BY_FIELD: dict[str, set[int]] = {
     "patientIdentity": {
         0x00100021,  # Issuer of Patient ID
@@ -20,6 +22,7 @@ DEIDENTIFY_CLEAR_TAGS_BY_FIELD: dict[str, set[int]] = {
         0x00101060,  # Patient's Mother's Birth Name
         0x00101080,  # Military Rank
         0x00101081,  # Branch of Service
+        0x00101090,  # Medical Record Locator
         0x00102150,  # Country of Residence
         0x00102152,  # Region of Residence
         0x00102154,  # Patient's Telephone Numbers
@@ -157,6 +160,7 @@ def deidentify_dataset(
     patient_token: str,
     uid_map: dict[str, str] | None = None,
     patient_name_replacement: str = "ANONYMIZED",
+    code_guard: RetainedCodeGuard | None = None,
 ) -> None:
     """Apply selected attribute-level de-identification rules to a pydicom Dataset in place."""
     selected = {key for key in field_keys if key in DEIDENTIFY_CLEAR_TAGS_BY_FIELD}
@@ -165,7 +169,11 @@ def deidentify_dataset(
     if "privateTags" in selected:
         remove_private_tags(dataset)
 
+    guard = code_guard if code_guard is not None else RetainedCodeGuard()
+    protected = guard.selected_tags(selected)
     for nested_dataset in walk_datasets(dataset):
+        if protected:
+            guard.observe(nested_dataset, protected)
         if "patientIdentity" in selected:
             _replace_if_present(nested_dataset, _PATIENT_NAME_TAG, patient_name_replacement)
             _replace_if_present(nested_dataset, _PATIENT_ID_TAG, patient_token)
@@ -183,5 +191,8 @@ def deidentify_dataset(
     # PS3.3 C.7.1.1: attribute selection alone does not establish pixel de-identification.
     for keyword in ("PatientIdentityRemoved", "DeidentificationMethod", "DeidentificationMethodCodeSequence"):
         dataset.pop(keyword, None)
+    if protected:
+        for element in dataset.iterall():
+            guard.check(element)
     if "uids" in selected:
         _sync_file_meta(dataset, active_uid_map)

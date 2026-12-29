@@ -16,6 +16,7 @@ from isotome_core.confidentiality_profile import BASIC_PROFILE_ACTIONS
 from isotome_core.encoded_metadata import check_encoded_metadata
 from isotome_core.image_facts import pixel_identity_flag
 from isotome_core.errors import IsotomeValueError
+from isotome_core.retained_codes import RetainedCodeGuard
 from isotome_core.patient_identity import (
     PatientEvidence, can_link_patient_across_studies, is_linkable_uid, patient_id_scope,
 )
@@ -156,6 +157,7 @@ class Anonymizer:
     """One mapping per export preserves all in-series instance references."""
 
     def __init__(self):
+        self._code_guard = RetainedCodeGuard()
         self._uids = {}
         self._stacks = {}
         self._kernels = {}
@@ -190,12 +192,15 @@ class Anonymizer:
 
     def register_instance(self, instance):
         """Preflight a scanned batch before assigning any pseudonyms."""
+        self._code_guard.remember(instance.patient_id)
+        self._code_guard.remember(instance.patient_name, name=True)
         study = _study_key(instance.study_instance_uid, instance.series_instance_uid, instance.sop_instance_uid)
         self._observe(study, instance.series_instance_uid, instance.patient_id, instance.patient_id_issuer,
                       instance.patient_id_scope, instance.patient_name)
 
     def register_patient(self, dataset):
         """Preflight a header. No source dataset is retained or modified."""
+        self._code_guard.observe(dataset)
         study = _study_key(dataset.get("StudyInstanceUID"), dataset.get("SeriesInstanceUID"),
                            dataset.get("SOPInstanceUID"))
         owner = self._observe(study, dataset.get("SeriesInstanceUID"), str(dataset.get("PatientID") or ""),
@@ -286,6 +291,7 @@ class Anonymizer:
             if any(tag in dataset for tag in (0x7FE00010, 0x7FE00008, 0x7FE00009)):
                 raise IsotomeValueError("export.pixelLength")
             _check_pixel_declarations(dataset)
+            self._code_guard.observe(dataset)
         # (0028,2000) is opaque to ordinary DICOM text cleaning. An ICC
         # description may identify its source, while dropping the profile can
         # change the colors. Check every retained item, not discarded icons.
@@ -347,6 +353,8 @@ class Anonymizer:
                 element.value = ""
             elif element.VR in _FREE_TEXT_VRS:
                 element.value = "ANONYMIZED"
+            else:
+                self._code_guard.check(element)
 
     def apply(self, dataset):
         check_pixel_identity(dataset)
